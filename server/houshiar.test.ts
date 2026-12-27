@@ -67,6 +67,27 @@ it("loads authenticated models before the Houshiar instance becomes available", 
   } finally { await instance.dispose(); }
 });
 
+it("loads and refreshes the public catalog without authorizing chat", async () => {
+  const ids = ["cx/gpt-6.2-sol[x0.8]", "kc/~google/gemini-helium-latest[x1.5]"];
+  const fetchModels = vi.spyOn(houshiarTransport, "fetchHoushiarDirect").mockImplementation(async () =>
+    new UndiciResponse(JSON.stringify({ data: ids.map(id => ({ id })) })));
+  const child = vi.spyOn(ClaudeDriver, "create");
+  const instance = await OpenAICompatDriver.create({
+    instanceId: "houshiar", displayName: "Houshiar", enabled: true,
+    config: OpenAICompatDriver.decodeConfig({ apiKeyEnv: "HOUSHIAR_API_KEY" }), environment: { HOUSHIAR_API_KEY: "" },
+  });
+  try {
+    expect(instance.models.options.map(row => row.id)).toEqual(ids);
+    expect(child.mock.calls[0][0].config.requireApiKey).toBe(true);
+    expect(child.mock.calls[0][0].environment.ANTHROPIC_API_KEY).toBe("");
+    ids.push("cx/gpt-6.1-terra[x0.4]");
+    await instance.refreshModels?.();
+    expect(instance.models.options.map(row => row.id)).toEqual(ids);
+    expect(fetchModels.mock.calls).toHaveLength(2);
+    for (const [, init] of fetchModels.mock.calls) expect(init.headers).toBeUndefined();
+  } finally { await instance.dispose(); }
+});
+
 it("adopts a key entered in the generic form only when it was saved for Houshiar", () => {
   const cfg = instanceConfigs({ openaiCompat: { url: "https://api.houshiar-ai.ir/v1", key: "fixture-migrated-key" } });
   expect(cfg.houshiar.config).toMatchObject({ key: "fixture-migrated-key", apiKeyEnv: "HOUSHIAR_API_KEY" });

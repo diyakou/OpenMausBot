@@ -355,7 +355,7 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
     };
 
     const fetchModels = async () => {
-      if (!apiKey) return;
+      if (!apiKey && !houshiar) return;
       if (ollamaCandidate && await listOllama()) return;
       if (config.managedModels) return;
       let responseReceived = false;
@@ -397,7 +397,7 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
         }
         const response = await (houshiar ? fetchHoushiarDirect : fetch)(`${config.url}/models`, {
           redirect: "error",
-          headers: { authorization: `Bearer ${apiKey}` },
+          headers: apiKey ? { authorization: `Bearer ${apiKey}` } : undefined,
           signal: AbortSignal.timeout(8_000),
         });
         if (!response.ok) {
@@ -483,7 +483,7 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
         if (houshiar) console.warn(`[Houshiar models] GET /v1/models: ${responseReceived && error instanceof SyntaxError ? "invalid JSON" : houshiarModelFetchFailure(error)}`);
       }
     };
-    const loading = apiKey ? Promise.all([
+    const loading = apiKey || houshiar ? Promise.all([
       config.model ? null : freeTier().then((free) => {
         if (free && catalog === seeded) catalog = freeFallbackCatalog(seeded);
       }),
@@ -504,7 +504,6 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
     let firstGlmList: Promise<unknown> | null = glm && loading ? loading.finally(() => { firstGlmList = null; }) : null;
 
     if (houshiar) {
-      if (!apiKey) console.info("[Houshiar models] GET /v1/models skipped: no model API key configured");
       await loading;
       const models = catalog.options.length ? catalog.options.map((option) => option.id) : ["auto"];
       const claude = await ClaudeDriver.create({
@@ -519,9 +518,8 @@ export const OpenAICompatDriver: ProviderDriver<OpenAICompatConfig> = {
       return {
         ...claude,
         get models() { return catalog; },
-        get modelsUnconfirmed() { return Boolean(apiKey) && catalog.options.length === 0; },
+        get modelsUnconfirmed() { return catalog.options.length === 0; },
         refreshModels: async () => {
-          if (!apiKey) return;
           await fetchModels();
           if (catalog.options.length) models.splice(0, models.length, ...catalog.options.map((option) => option.id));
         },
