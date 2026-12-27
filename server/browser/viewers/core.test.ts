@@ -1,14 +1,15 @@
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterAll, afterEach, describe, expect, it } from "vitest";
+import { afterAll, afterEach, describe, expect, it, vi } from "vitest";
 
 import { removeTempDir } from "../../testing/cleanup.ts";
 import { BrowserService } from "../service.ts";
+import type { DesktopDisplay } from "../desktop/displays.ts";
 import type { HoldLimits } from "../hold.ts";
 import { FakeBackend, FakeChrome, type FakeDocument } from "../testing/fake-chrome.ts";
 import { personUrl } from "../dispatch.ts";
-import { profileDir } from "../chrome/profile.ts";
+import { mergePreferences, profileDir } from "../chrome/profile.ts";
 import { ACK_PACE_MS, SETTLE_MS, type ViewerOutput } from "./core.ts";
 import { fillPage, MIN_WINDOW_WIDTH, requestedSize, UNATTACHED_VIEWPORT, viewportFor } from "./viewport.ts";
 
@@ -33,12 +34,12 @@ const same = (expected: unknown) => (actual: unknown) => JSON.stringify(actual) 
 
 const PAGE: FakeDocument = { title: "Page", text: "hello", elements: [{ role: "textbox", name: "Name", selector: "#name", editable: true, box: [10, 10, 200, 30] }] };
 
-type WatchOptions = { owner?: string; size?: { width: number; height: number }; maxWidth?: number; maxHeight?: number; pace?: "hi" | "lo"; ack?: boolean; authPrompts?: boolean; pointer?: boolean };
+type WatchOptions = { owner?: string; size?: { width: number; height: number }; maxWidth?: number; maxHeight?: number; pace?: "hi" | "lo"; ack?: boolean; authPrompts?: boolean; pointer?: boolean; frames?: boolean };
 
-async function setup({ pageLimit = null, document = PAGE, holdLimits }: { pageLimit?: { width: number; height: number } | null; document?: FakeDocument; holdLimits?: HoldLimits } = {}) {
+async function setup({ pageLimit = null, document = PAGE, holdLimits, display = null }: { pageLimit?: { width: number; height: number } | null; document?: FakeDocument; holdLimits?: HoldLimits; display?: DesktopDisplay | null } = {}) {
   const dataDir = mkdtempSync(join(tmpdir(), "omb-viewers-"));
   folders.push(dataDir);
-  const backend = new FakeBackend(() => new FakeChrome({ documents: () => ({ ...document, elements: document.elements.map((element) => ({ ...element })) }) }), { pageLimit });
+  const backend = new FakeBackend(() => new FakeChrome({ documents: () => ({ ...document, elements: document.elements.map((element) => ({ ...element })) }) }), { pageLimit, display });
   const service = new BrowserService({ dataDir, backend: () => backend, maxRunning: 4, idleMs: () => 600_000, takeoverMs: 200, ...(holdLimits ? { holdLimits } : {}) });
   services.push(service);
   const target = { session: "bot-a", key: "bot:a" };
@@ -46,7 +47,7 @@ async function setup({ pageLimit = null, document = PAGE, holdLimits }: { pageLi
   await call("agent_browser_open", { url: "https://example.com/" });
   const watch = async (options: WatchOptions = {}) => {
     const outputs: ViewerOutput[] = [];
-    const viewer = await service.attachViewer(target, { owner: options.owner ?? "local-owner", canOperate: true, maxWidth: options.maxWidth ?? 3200, maxHeight: options.maxHeight ?? 2000, pace: options.pace ?? "hi", authPrompts: options.authPrompts === true, ...(options.pointer === false ? { pointer: false } : {}), ...(options.size ? { size: options.size } : {}) }, (output) => {
+    const viewer = await service.attachViewer(target, { owner: options.owner ?? "local-owner", canOperate: true, maxWidth: options.maxWidth ?? 3200, maxHeight: options.maxHeight ?? 2000, pace: options.pace ?? "hi", authPrompts: options.authPrompts === true, ...(options.pointer === false ? { pointer: false } : {}), ...(options.frames === false ? { frames: false } : {}), ...(options.size ? { size: options.size } : {}) }, (output) => {
       outputs.push(output);
       if (output.type === "frame" && options.ack !== false) output.ack();
     });
@@ -68,6 +69,35 @@ describe("the page fills the panel", () => {
     expect(chrome().viewport).toEqual({ width: 1280, height: 960 });
     await viewer.close();
     await until(() => chrome().viewport, same(UNATTACHED_VIEWPORT));
+  });
+
+  it("sends no pictures to a view whose person sees the window on a remote desktop, and keeps its hold and tabs", async () => {
+    const { watch, chrome, page } = await setup();
+    const pictured = await watch();
+    const desktop = await watch({ frames: false });
+    await until(() => pictured.outputs, (seen) => seen.some((output) => output.type === "frame"));
+    expect(desktop.outputs.some((output) => output.type === "control")).toBe(true);
+    expect(desktop.outputs.some((output) => output.type === "tabs")).toBe(true);
+    await desktop.viewer.input({ type: "takeControl" });
+    await until(() => desktop.viewer.controlState().controlling, (controlling) => controlling);
+    expect(desktop.outputs.filter((output) => output.type === "frame")).toEqual([]);
+    const casts = chrome().sentTo(page()).filter((sent) => sent.method === "Page.startScreencast").length;
+    await pictured.viewer.close();
+    expect(chrome().sentTo(page()).filter((sent) => sent.method === "Page.startScreencast").length).toBe(casts);
+    await desktop.viewer.close();
+  });
+
+  it("leaves a window on a private display as it is: the person sees that display, not a page sized to their panel", async () => {
+    const display: DesktopDisplay = { number: 21, socket: "/d21/rfb", env: { DISPLAY: ":21", XAUTHORITY: "/d21/Xauthority" }, size: { width: 1280, height: 800 }, wrap: { command: "/usr/bin/bwrap", args: ["--"] }, exited: new Promise(() => {}), release: async () => {} };
+    const { watch, chrome, page } = await setup({ display });
+    const before = { ...chrome().window };
+    const { viewer } = await watch({ size: { width: 1600, height: 1000 } });
+    await viewer.input({ type: "resize", width: 400, height: 750 });
+    await viewer.input({ type: "takeControl" });
+    await viewer.input({ type: "zoom", factor: 1.5 });
+    expect(chrome().window).toEqual(before);
+    expect(page().emulated ?? null).toBeNull();
+    await viewer.close();
   });
 
   it("gives a narrow panel a desktop page of its shape, never a phone's, and no taller than twice its width", async () => {
@@ -136,6 +166,39 @@ describe("the page fills the panel", () => {
     expect(chrome().sentTo(page())).toContainEqual(expect.objectContaining({ method: "Emulation.setDeviceMetricsOverride", params: expect.objectContaining({ width: 390, height: 757 }) }));
     expect(outputs.filter((output) => output.type === "viewport").at(-1)).toMatchObject({ width: 390, height: 757 });
     expect(chrome().window.height).toBeLessThanOrEqual(757 + 143);
+  });
+
+  it("fits the window to the page's own size once a tall panel's emulation ends, though the page reports the emulated size a moment longer", async () => {
+    const { watch, chrome, page } = await setup({ pageLimit: { width: 1440, height: 757 } });
+    const { viewer } = await watch({ size: { width: 1600, height: 1000 } });
+    await viewer.input({ type: "resize", width: 400, height: 750 });
+    expect(page().emulated).toEqual({ width: 1280, height: 2400 });
+    chrome().lateClears = 2;
+    const before = chrome().sent.length;
+    await viewer.input({ type: "resize", width: 1280, height: 700 });
+    expect(page().emulated).toBeNull();
+    expect(chrome().viewport).toEqual({ width: 1280, height: 700 });
+    // One resize, from the window's own page: a measure of the emulated 2400 would ask for a window of no height.
+    expect(chrome().sent.slice(before).filter((sent) => sent.method === "Browser.setWindowBounds").map((sent) => sent.params.bounds)).toEqual([{ width: 1280, height: 843 }]);
+  });
+
+  it("applies a tall panel's emulation again when the window's resize lands after it and the frames show the window's size", async () => {
+    const { watch, chrome, page } = await setup({ pageLimit: { width: 1440, height: 757 } });
+    const { viewer, outputs } = await watch({ size: { width: 1600, height: 1000 } });
+    await viewer.input({ type: "resize", width: 400, height: 750 });
+    const drawn = () => { const frame = outputs.filter((output) => output.type === "frame" && !output.still).at(-1); return frame?.type === "frame" ? [frame.metadata.deviceWidth, frame.metadata.deviceHeight] : null; };
+    chrome().paint(page());
+    await until(drawn, same([1280, 2400]));
+    const emulations = () => chrome().sentTo(page()).filter((sent) => sent.method === "Emulation.setDeviceMetricsOverride").length;
+    const before = emulations();
+    chrome().landResize();
+    // The page still reports 1280x2400 and is drawn 1280x757: only its frames show it.
+    await until(() => page().viewLost, same(false));
+    expect(emulations()).toBe(before + 1);
+    expect(page().emulated).toEqual({ width: 1280, height: 2400 });
+    chrome().paint(page());
+    await until(drawn, same([1280, 2400]));
+    expect(emulations()).toBe(before + 1);
   });
 
   it("resizes the real window, so a page narrower than any window comes from a preset only, emulated", async () => {
@@ -223,12 +286,32 @@ describe("a viewer's screencast", () => {
     await sleep(ACK_PACE_MS.hi + 20);
     const acks = () => chrome().sent.filter((sent) => sent.method === "Page.screencastFrameAck").length;
     expect(acks()).toBe(0);
-    const acked = Date.now();
+    const timers = vi.spyOn(globalThis, "setTimeout");
     frame.ack();
-    await sleep(10);
-    expect(acks()).toBe(1);
-    expect(Date.now() - acked).toBeLessThan(ACK_PACE_MS.hi);
+    const waits = timers.mock.calls.map(([, ms]) => ms);
+    timers.mockRestore();
+    expect(waits, "its pace is over, so nothing is left to wait").toEqual([0]);
+    await until(acks, (count) => count === 1);
     expect(page().screencasts.size).toBe(1);
+  });
+
+  it("sends a held-away viewer no more live frames, still acknowledging what its session already streamed", async () => {
+    const { watch, chrome, page } = await setup();
+    const held = await watch({ size: { width: 1400, height: 900 } });
+    const away = await watch({ owner: "other-person", size: { width: 1000, height: 700 } });
+    const awaySessionId = chrome().sent.filter((sent) => sent.method === "Page.startScreencast").at(-1)!.sessionId!;
+    await held.viewer.input({ type: "takeControl" });
+    await until(() => chrome().sentTo(page()), (sent) => sent.filter((each) => each.method === "Page.stopScreencast").length >= 2);
+    const framesBefore = away.outputs.filter((output) => output.type === "frame").length;
+    const acksBefore = chrome().sent.filter((sent) => sent.method === "Page.screencastFrameAck").length;
+    // Chromium may keep streaming frames the stop did not yet cover: put a cast back on the held-away session.
+    page().screencasts.set(awaySessionId, { params: {}, acked: 0, sent: 0 });
+    chrome().paint(page());
+    await sleep(50);
+    expect(away.outputs.filter((output) => output.type === "frame").length).toBe(framesBefore);
+    expect(chrome().sent.filter((sent) => sent.method === "Page.screencastFrameAck").length).toBeGreaterThan(acksBefore);
+    await held.viewer.input({ type: "releaseControl" });
+    await until(() => away.outputs.filter((output) => output.type === "frame").length, (seen) => seen > framesBefore);
   });
 
   it("drops to half size at quality 50 while the person scrolls, then sends a sharp still once it settles", async () => {
@@ -236,6 +319,9 @@ describe("a viewer's screencast", () => {
     const { viewer, outputs } = await watch();
     await viewer.input({ type: "takeControl" });
     const stillsBefore = outputs.filter((output) => output.type === "frame" && output.still).length;
+    // watch() already started the screencast (and its first start sends an explicit stop while #casting is false):
+    // only the commands added by the scroll itself count for the tier-change assertions.
+    const sentBeforeScroll = chrome().sent.length;
     await viewer.input({ type: "wheel", x: 100, y: 100, deltaX: 0, deltaY: 300 });
     for (let i = 0; i < 4; i++) {
       chrome().paint(page());
@@ -243,6 +329,8 @@ describe("a viewer's screencast", () => {
     }
     const restarts = chrome().sent.filter((sent) => sent.method === "Page.startScreencast").map((sent) => sent.params);
     expect(restarts).toContainEqual(expect.objectContaining({ quality: 50, maxWidth: 1600, maxHeight: 1000 }));
+    // The tier change reconfigures the running screencast in place: no stop leaves a gap the person sees as a jerk.
+    expect(chrome().sent.slice(sentBeforeScroll).filter((sent) => sent.method === "Page.stopScreencast").length).toBe(0);
     await sleep(SETTLE_MS + 100);
     expect(chrome().sent.filter((sent) => sent.method === "Page.startScreencast").at(-1)?.params).toMatchObject({ quality: 70, maxWidth: 3200 });
     expect(outputs.filter((output) => output.type === "frame" && output.still).length).toBe(stillsBefore + 1);
@@ -281,7 +369,11 @@ describe("the Extensions menu", () => {
     mkdirSync(join(dir, "_locales", "en"), { recursive: true });
     writeFileSync(join(dir, "manifest.json"), JSON.stringify({ name: "__MSG_extName__", default_locale: "en", options_ui: { page: "options.html" } }));
     writeFileSync(join(dir, "_locales", "en", "messages.json"), JSON.stringify({ extName: { message: "Vault" } }));
+    registered(dataDir, key);
   };
+  /** Chrome's own record that it installed and enabled the extension, which the menu lists from. */
+  const registered = (dataDir: string, key: string, disableReasons: number[] = []) =>
+    mergePreferences(profileDir(dataDir, key), { extensions: { settings: { [ID]: { location: 1, path: `${ID}/1.0_0`, disable_reasons: disableReasons } } } });
   const navigations = (chrome: { sent: Array<{ method: string; params?: unknown }> }) =>
     chrome.sent.filter((sent) => sent.method === "Page.navigate").map((sent) => (sent.params as { url?: string }).url);
 
@@ -304,6 +396,66 @@ describe("the Extensions menu", () => {
     await holder.viewer.input({ type: "openExtension", id: ID });
     expect(navigations(chrome()).at(-1)).toBe(page);
     expect(navigations(chrome()).some((url) => url?.startsWith("chrome:"))).toBe(false);
+  });
+
+  it("pins an extension for the person holding the browser and opens its popup in a new tab from its icon", async () => {
+    const { watch, chrome, page, dataDir, target } = await setup();
+    const dir = join(profileDir(dataDir, target.key), "Default", "Extensions", ID, "1.0_0");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ name: "Vault", options_page: "options.html", action: { default_popup: "popup.html" } }));
+    registered(dataDir, target.key);
+    const popup = `chrome-extension://${ID}/popup.html`;
+    const latest = (outputs: ViewerOutput[]) => outputs.filter((output) => output.type === "extensions").at(-1);
+    const other = await watch({ owner: "phone-session" });
+    const holder = await watch();
+    await holder.viewer.input({ type: "takeControl" });
+    await other.viewer.input({ type: "pinExtension", id: ID, pinned: true });
+    await other.viewer.input({ type: "openExtension", id: ID, popup: true });
+    await holder.viewer.input({ type: "extensions" });
+    expect(latest(holder.outputs)).toMatchObject({ extensions: [{ id: ID, popup }] });
+    expect(latest(holder.outputs)).not.toMatchObject({ extensions: [{ pinned: true }] });
+    await holder.viewer.input({ type: "pinExtension", id: ID, pinned: true });
+    expect(latest(holder.outputs)).toMatchObject({ extensions: [{ id: ID, pinned: true }] });
+    const first = page();
+    await holder.viewer.input({ type: "openExtension", id: ID, popup: true });
+    expect(page()).not.toBe(first);
+    expect(navigations(chrome()).at(-1)).toBe(popup);
+    await holder.viewer.input({ type: "pinExtension", id: ID, pinned: false });
+    expect(latest(holder.outputs)).not.toMatchObject({ extensions: [{ pinned: true }] });
+  });
+
+  it("opens a pinned popup while the viewer is still attaching to a new tab", async () => {
+    const { watch, chrome, page, dataDir, target } = await setup();
+    const dir = join(profileDir(dataDir, target.key), "Default", "Extensions", ID, "1.0_0");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "manifest.json"), JSON.stringify({ name: "Vault", action: { default_popup: "popup.html" } }));
+    registered(dataDir, target.key);
+    const holder = await watch();
+    await holder.viewer.input({ type: "takeControl" });
+    chrome().delay = (method) => method === "Target.attachToTarget" ? 200 : 0;
+    await holder.viewer.input({ type: "tabNew" });
+    const switched = page();
+    await holder.viewer.input({ type: "openExtension", id: ID, popup: true });
+    expect(page()).not.toBe(switched);
+    expect(navigations(chrome()).at(-1)).toBe(`chrome-extension://${ID}/popup.html`);
+  });
+
+  it("neither lists, pins nor opens a folder Chrome does not run", async () => {
+    const { watch, chrome, dataDir, target } = await setup();
+    install(dataDir, target.key);
+    registered(dataDir, target.key, [1]);
+    const holder = await watch();
+    await holder.viewer.input({ type: "takeControl" });
+    await holder.viewer.input({ type: "extensions" });
+    expect(holder.outputs.filter((output) => output.type === "extensions").at(-1)).toEqual({ type: "extensions", extensions: [] });
+    await holder.viewer.input({ type: "pinExtension", id: ID, pinned: true });
+    await holder.viewer.input({ type: "openExtension", id: ID, popup: true });
+    await holder.viewer.input({ type: "openExtension", id: ID });
+    expect(navigations(chrome()).some((url) => url?.startsWith("chrome-extension:"))).toBe(false);
+    registered(dataDir, target.key);
+    await holder.viewer.input({ type: "extensions" });
+    expect(holder.outputs.filter((output) => output.type === "extensions").at(-1)).toMatchObject({ extensions: [{ id: ID }] });
+    expect(holder.outputs.filter((output) => output.type === "extensions").at(-1)).not.toMatchObject({ extensions: [{ pinned: true }] });
   });
 
   it("keeps extension and chrome:// pages closed to the bot", async () => {

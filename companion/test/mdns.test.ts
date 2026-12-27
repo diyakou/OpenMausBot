@@ -239,6 +239,7 @@ describe("naming", () => {
     expect(dnsLabel("Dr. Smith's computer")).toBe("Dr  Smith's computer");
     expect(dnsLabel("x".repeat(200)).length).toBeLessThanOrEqual(63);
     expect(Buffer.byteLength(dnsLabel("é".repeat(60)), "utf8")).toBeLessThanOrEqual(63);
+    expect(dnsLabel("a".repeat(60) + "\u{1F600}")).toBe("a".repeat(60));
     expect(dnsLabel("")).toBe("OpenMausBot");
     expect(dnsLabel("   ")).toBe("OpenMausBot");
   });
@@ -262,7 +263,7 @@ describe("naming", () => {
 
 // Over unicast on an ephemeral port: CI containers rarely route multicast.
 describe("MdnsResponder", () => {
-  const askResponder = (port: number, packet: Buffer) =>
+  const askResponder = (port: number, ...packets: Buffer[]) =>
     new Promise<Buffer>((resolve, reject) => {
       const socket = createSocket("udp4");
       const timer = setTimeout(() => {
@@ -279,7 +280,7 @@ describe("MdnsResponder", () => {
         clearTimeout(timer);
         reject(err);
       });
-      socket.bind(0, "127.0.0.1", () => socket.send(packet, port, "127.0.0.1"));
+      socket.bind(0, "127.0.0.1", () => packets.forEach((packet) => socket.send(packet, port, "127.0.0.1")));
     });
 
   it("answers a real query on a real socket", async () => {
@@ -319,13 +320,17 @@ describe("MdnsResponder", () => {
     const responder = new MdnsResponder({ port: 0, multicast: false });
     await responder.advertise(service);
     try {
-      await expect(askResponder(responder.address()!, query("_ssh._tcp.local", TYPE.PTR))).rejects.toThrow(
-        /no response/,
-      );
+      // The next question on the same socket is about ours: anything said to the first one would arrive before its answer.
+      const parsed = parseResponse(await askResponder(
+        responder.address()!,
+        query("_ssh._tcp.local", TYPE.PTR, { id: 1 }),
+        query(SERVICE_NAME, TYPE.PTR, { id: 2 }),
+      ));
+      expect(parsed.id).toBe(2);
     } finally {
       await responder.stop();
     }
-  }, 15_000);
+  });
 
   it("survives garbage on the socket", async () => {
     const responder = new MdnsResponder({ port: 0, multicast: false });

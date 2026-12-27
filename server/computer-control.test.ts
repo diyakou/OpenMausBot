@@ -31,6 +31,21 @@ describe("computer control", () => {
     expect(control.take("b1").heldSinceMs).toBe(1000);
   });
 
+  it("numbers each hold that starts, by take or lease, and not a repeated take of a held key", () => {
+    const { control } = tracked();
+    expect([control.takeSequence(), control.lastTake("b1")]).toEqual([0, 0]);
+    control.take("b1");
+    control.take("b1");
+    control.release("b1");
+    control.take("b2");
+    control.acquireLease("b1", "lease-a");
+    control.acquireLease("b1", "lease-b");
+    expect([control.takeSequence(), control.lastTake("b1"), control.lastTake("b2")]).toEqual([3, 3, 2]);
+    control.release("b2");
+    control.forgetBot("b2");
+    expect([control.takeSequence(), control.lastTake("b2")]).toEqual([3, 0]);
+  });
+
   it("atomically acquires a workspace lease without exposing its id", () => {
     const { control, changes } = tracked();
     const leaseId = "5b6bbbd2-b88b-4c50-a748-ec87f332662f";
@@ -59,6 +74,54 @@ describe("computer control", () => {
       snapshot: { held: true },
     });
     expect(changes.map((change) => change.snapshot.held)).toEqual([true]);
+  });
+
+  it("uses the held target before the bot default and clears it on release", () => {
+    const { control } = tracked();
+    const bot = { id: "b1", computer: "cloud" };
+    control.take(bot.id, "vm");
+    expect(control.holdsBoat(bot)).toBe(false);
+    control.take(bot.id, "boat");
+    expect(control.holdsBoat({ ...bot, computer: "local" })).toBe(true);
+    control.release(bot.id);
+    expect(control.holdsBoat(bot)).toBe(false);
+    control.take(bot.id);
+    expect(control.holdsBoat(bot)).toBe(true);
+    expect(control.holdsBoat({ ...bot, cloudBackend: "vps" })).toBe(false);
+  });
+
+  it("records the machine kind of a take another lease already holds", () => {
+    const { control } = tracked();
+    control.acquireLease("b1", "lease-a", { computer: "boat" });
+    control.acquireLease("b1", "lease-b", { computer: "vm" });
+
+    expect(control.heldComputer("b1")).toEqual(["boat", "vm"]);
+    expect(control.acquireLease("b1", "lease-c", { computer: "vm" }).acquired).toBe(false);
+    expect(control.heldComputer("b1")).toEqual(["boat", "vm"]);
+  });
+
+  it("stops counting each observed Boat workspace when it leaves a Local VM hold", () => {
+    const { control } = tracked();
+    const bot = { id: "b1", computer: "local" };
+    control.acquireLease(bot.id, "owner", { computer: "vm" });
+    for (const lease of ["a", "a", "b"]) {
+      expect(control.acquireLease(bot.id, lease, { computer: "boat" })).toMatchObject({ owned: false, observed: true });
+    }
+    expect(control.releaseLease(bot.id, "a").released).toBe(false);
+    expect(control.holdsBoat(bot)).toBe(true);
+    expect(control.releaseLease(bot.id, "b").released).toBe(false);
+    expect(control.holdsBoat(bot)).toBe(false);
+    expect(control.heldComputer(bot.id)).toEqual(["vm"]);
+    expect(control.ownsLease(bot.id, "owner")).toBe(true);
+  });
+
+  it("keeps an owner's new machine protected after an observer leaves", () => {
+    const { control } = tracked();
+    control.acquireLease("b1", "owner", { computer: "vm" });
+    control.acquireLease("b1", "observer", { computer: "boat" });
+    control.acquireLease("b1", "owner", { computer: "boat" });
+    control.releaseLease("b1", "observer");
+    expect(control.heldComputer("b1")).toEqual(["vm", "boat"]);
   });
 
   it("conditionally releases only the matching workspace lease", () => {

@@ -1,3 +1,4 @@
+import { serverFetch } from "./relay-server";
 // A Cloud home on a plan that sleeps tells its pages it is going to sleep (a `power` frame on the event stream, or an
 // "asleep" answer). From then on the page sends nothing in the background: any request reaching the Cloud would wake it.
 // The next thing the person does (a click, a key, the window regaining focus) wakes it again, which takes about a second.
@@ -9,7 +10,8 @@ export const BACKGROUND_HEADER = "x-omb-background";
 export const CLOUD_POWER_HEADER = "x-omb-cloud-power";
 const WAKE_PATH = "/api/auth/session";
 
-type Listener = (asleep: boolean) => void;
+/** `person`: awake again because the person did something here (`markCloudAwake`), not because this app learnt it woke. */
+type Listener = (asleep: boolean, person: boolean) => void;
 const listeners = new Set<Listener>();
 let asleep = false;
 let detach: (() => void) | null = null;
@@ -23,10 +25,10 @@ export function onCloudPower(listener: Listener): () => void {
   return () => { listeners.delete(listener); };
 }
 
-function set(next: boolean) {
+function set(next: boolean, person = false) {
   if (asleep === next) return;
   asleep = next;
-  for (const listener of listeners) listener(next);
+  for (const listener of listeners) listener(next, person);
 }
 
 /** The person is back: wake the Cloud by using it. One request the home counts as someone using it (the event stream
@@ -34,7 +36,16 @@ function set(next: boolean) {
  * "asleep". */
 export function markCloudAwake(): void {
   if (!asleep) return;
-  void fetch(WAKE_PATH).catch(() => {});
+  void serverFetch(WAKE_PATH).catch(() => {});
+  detach?.();
+  detach = null;
+  set(false, true);
+}
+
+/** This app learnt the Cloud is awake again (woken from a phone, on schedule, or by its desktop's window): the page goes on as
+ * before it slept, sending nothing on the person's behalf (no request that would count as someone using the Cloud). */
+export function markCloudResumed(): void {
+  if (!asleep) return;
   detach?.();
   detach = null;
   set(false);

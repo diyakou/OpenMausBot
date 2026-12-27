@@ -155,7 +155,11 @@ describe("tasks", () => {
     const bot = store.createBot();
     const task = store.createTask(bot.id)!;
     store.renameTask(bot.id, task.threadId, "Payroll audit");
-    expect(store.retitleTask(bot.id, task.threadId, "Payroll audit", "Quarterly payroll export")).toMatchObject({ title: "Quarterly payroll export" });
+    expect(store.retitleTask(bot.id, task.threadId, "Payroll audit", "Automatic rename")).toBeNull();
+    expect(store.retitleTask(bot.id, task.threadId, "Payroll audit", "Quarterly payroll export", true)).toMatchObject({ title: "Quarterly payroll export", titleMode: "manual" });
+    const startedFrom = store.taskTitleChanges.get(task);
+    store.renameTask(bot.id, task.threadId, "Quarterly payroll export");
+    expect(store.taskTitleChanges.get(task)).not.toBe(startedFrom);
     store.renameTask(bot.id, task.threadId, "Export checks");
     expect(store.retitleTask(bot.id, task.threadId, "Quarterly payroll export", "Payroll export review")).toBeNull();
     expect(store.taskByThread(bot.id, task.threadId)!.title).toBe("Export checks");
@@ -305,6 +309,8 @@ describe("tasks", () => {
     expect(existsSync(join(EVENTS_DIR, `${first}.ndjson`))).toBe(true);
     expect(events.filter((e) => e.type === "bot")).toHaveLength(1);
     expect(events.filter((e) => e.type === "thread.deleted").map((e) => e.threadId)).toEqual([b.threadId, c.threadId]);
+    expect(events.map((e) => e.type)).toEqual(["thread.deleted", "thread.deleted", "threads.deleted", "bot"]);
+    expect(events[2]).toEqual({ type: "threads.deleted", threadIds: [b.threadId, c.threadId] });
     expect(store.bot(bot.id)!.threadId).toBe(d.threadId);
 
     const { Store } = await import("./store.ts");

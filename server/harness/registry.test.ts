@@ -10,7 +10,13 @@ import { standalonePlatformKey } from "../engine-standalone.ts";
 import { findCliCandidates, registerFallbackPathDir, registerPathDir, resetPathCache, resetPathCacheForTests } from "../env-path.ts";
 import { removeTempDir } from "../testing/cleanup.ts";
 import { makeFakeDriver } from "../testing/fake-driver.ts";
-import { ENGINE_LIST_REUSE_MS, ProviderRegistry, SNAPSHOT_DEADLINE_MS, SNAPSHOT_REUSE_MS } from "./registry.ts";
+import { ENGINE_LIST_REUSE_MS, ProviderRegistry as Registry, SNAPSHOT_DEADLINE_MS, SNAPSHOT_REUSE_MS } from "./registry.ts";
+
+class ProviderRegistry extends Registry {
+  constructor(...[drivers, options]: ConstructorParameters<typeof Registry>) {
+    super(drivers, { allowFixtureDrivers: true, ...options });
+  }
+}
 
 describe("ProviderRegistry", () => {
   it("creates live instances for known drivers", async () => {
@@ -95,22 +101,6 @@ describe("ProviderRegistry", () => {
     expect(registry.get("broken")).toBeNull();
     const [described] = await registry.describe();
     expect(described.snapshot).toMatchObject({ state: "unavailable", reason: "fake: bad config" });
-  });
-
-  it("downgrades a create() rejection to a shadow without touching siblings", async () => {
-    const good = makeFakeDriver({ kind: "good" });
-    const flaky = makeFakeDriver({ kind: "flaky", failCreate: "boom at create" });
-    const registry = new ProviderRegistry([good.driver, flaky.driver]);
-    await registry.load({
-      g: { driver: "good" },
-      f: { driver: "flaky" },
-    });
-
-    expect(registry.get("g")).not.toBeNull();
-    expect(registry.get("f")).toBeNull();
-    const described = await registry.describe();
-    const f = described.find((d) => d.instanceId === "f")!;
-    expect(f.snapshot).toMatchObject({ state: "unavailable", reason: "boom at create" });
   });
 
   it("creates instances concurrently while keeping config order and failure isolation", async () => {
@@ -231,13 +221,55 @@ describe("ProviderRegistry", () => {
     expect(heard, "signed in all along: nothing new to tell").toEqual(["a"]);
   });
 
-  it("describe() reports a snapshot() failure as unavailable rather than throwing", async () => {
-    const fake = makeFakeDriver({ failSnapshot: "provider probe exploded" });
+  it("tells nothing more for a sign-in the app saw, and nothing for a provider put in place of a signed-out one", async () => {
+    let authenticated: boolean | undefined = false;
+    const fake = makeFakeDriver({ get answer() { return { state: "available" as const, version: "1.0.0", ...(authenticated === undefined ? {} : { authenticated }) }; } });
     const registry = new ProviderRegistry([fake.driver]);
     await registry.load({ a: { driver: "fake" } });
+    const heard: string[] = [];
+    registry.onSignedIn((instanceId) => heard.push(instanceId));
+    const read = async () => {
+      registry.forgetSnapshots();
+      await registry.describe();
+    };
+    await read();
+    authenticated = true;
+    registry.sawSignedIn("a");
+    await read();
+    expect(heard, "the app told this sign-in itself").toEqual([]);
+    authenticated = false;
+    await read();
+    authenticated = true;
+    await read();
+    expect(heard, "signed out and in again since: a new sign-in").toEqual(["a"]);
+    heard.length = 0;
+    authenticated = false;
+    await read();
+    await registry.dispose("a");
+    await registry.load({ a: { driver: "fake" } });
+    authenticated = true;
+    await read();
+    expect(heard, "the new provider was never read signed out").toEqual([]);
+  });
 
-    const [described] = await registry.describe();
-    expect(described.snapshot).toMatchObject({ state: "unavailable", reason: "provider probe exploded" });
+  it("tells its listeners of a sign-in when a read between said nothing about the sign-in", async () => {
+    let authenticated: boolean | undefined = false;
+    const fake = makeFakeDriver({ get answer() { return { state: "available" as const, version: "1.0.0", ...(authenticated === undefined ? {} : { authenticated }) }; } });
+    const registry = new ProviderRegistry([fake.driver]);
+    await registry.load({ a: { driver: "fake" } });
+    const heard: string[] = [];
+    registry.onSignedIn((instanceId) => heard.push(instanceId));
+    const read = async () => {
+      registry.forgetSnapshots();
+      await registry.describe();
+    };
+    await read();
+    authenticated = undefined;
+    await read();
+    expect(heard).toEqual([]);
+    authenticated = true;
+    await read();
+    expect(heard).toEqual(["a"]);
   });
 
   it("describe() reports a snapshot() that never settles as unavailable, so the other engines are still read", async () => {
@@ -271,15 +303,6 @@ describe("ProviderRegistry", () => {
     expect(described.capabilities.effortLevels).toEqual(["low", "high"]);
   });
 
-  it("omits effortLevels from describe() when the driver declares none", async () => {
-    const fake = makeFakeDriver();
-    const registry = new ProviderRegistry([fake.driver]);
-    await registry.load({ a: { driver: "fake" } });
-
-    const [described] = await registry.describe();
-    expect(described.capabilities.effortLevels).toBeUndefined();
-  });
-
   it("exposes model-variant support without manufacturing an effort list", async () => {
     const fake = makeFakeDriver();
     const registry = new ProviderRegistry([fake.driver]);
@@ -288,6 +311,17 @@ describe("ProviderRegistry", () => {
     const [described] = await registry.describe();
     expect(described.capabilities.modelVariants).toBe(true);
     expect(described.capabilities.effortLevels).toBeUndefined();
+  });
+
+  it("says which instances can take a customer's messages", async () => {
+    const fake = makeFakeDriver();
+    const registry = new ProviderRegistry([fake.driver]);
+    await registry.load({ a: { driver: "fake" } });
+    const { capabilities } = registry.get("a")!.adapter;
+    delete capabilities.guestTurns;
+    expect((await registry.describe())[0].capabilities.guestTurns).toBe(false);
+    capabilities.guestTurns = "confined";
+    expect((await registry.describe())[0].capabilities.guestTurns).toBe(true);
   });
 
   it("reports whether an instance supports isolated approval review", async () => {

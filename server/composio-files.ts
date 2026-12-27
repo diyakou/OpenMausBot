@@ -9,6 +9,7 @@ import { brokerAccess, type BrokerAccess } from "./composio-broker-access.ts";
 import { apiBase, projectHeaders, responseError } from "./composio-project.ts";
 import { projectApiKey } from "./composio-session.ts";
 import { composioUploadLink } from "../shared/composio-storage.ts";
+import { freshConnectionHeaders } from "./transient-retry.ts";
 
 /** A service run on this computer for development or tests hands out links on this computer too. */
 function loopback(link: string | undefined): boolean {
@@ -36,6 +37,13 @@ export interface FileUploadRequest {
   md5: string;
 }
 
+/** The connected-apps service answered its unknown-route 404: it runs a version from before it took file uploads. */
+export class UploadServiceOutdatedError extends Error {
+  constructor() {
+    super("the connected-apps service is out of date and does not take file uploads yet");
+  }
+}
+
 const projectAnswerSchema = z.object({ key: z.string().min(1), new_presigned_url: z.string().optional(), newPresignedUrl: z.string().optional() });
 const serviceAnswerSchema = z.object({ key: z.string().min(1), url: z.string().min(1) });
 
@@ -45,10 +53,12 @@ export async function requestFileUpload(cfg: AppConfig, request: FileUploadReque
   if (!apiKey && !broker) throw new Error("connected apps are unavailable");
   const response = await fetch(apiKey ? `${apiBase()}/files/upload/request` : `${broker!.url}/v1/files/upload`, {
     method: "POST",
-    headers: apiKey ? projectHeaders(apiKey, true) : { authorization: `Bearer ${broker!.token}`, "content-type": "application/json" },
+    headers: freshConnectionHeaders(apiKey ? projectHeaders(apiKey, true) : { authorization: `Bearer ${broker!.token}`, "content-type": "application/json" }),
     body: JSON.stringify(request),
+    redirect: "error",
     signal: AbortSignal.timeout(30_000),
   });
+  if (broker && response.status === 404) throw new UploadServiceOutdatedError();
   if (!response.ok) throw new Error(await responseError(response, `the upload service answered HTTP ${response.status}`));
   const body: unknown = await response.json();
   const answer = apiKey ? projectAnswerSchema.parse(body) : serviceAnswerSchema.parse(body);

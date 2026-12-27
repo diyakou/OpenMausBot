@@ -3,15 +3,24 @@ import { ArrowUpRight, X } from "lucide-react";
 import { openExternalLink } from "@/lib/app-links";
 import { t } from "@/lib/i18n";
 
-export function NoticeCard({ titleId, icon: Icon, title, onDismiss, dismissLabel = t("notice.dismiss"), notice, children }: {
+/** A narrow window has no sidebar under the corner, so a note there would cover the composer: it sits below the header. */
+const NARROW_TOP = "max-md:bottom-auto max-md:top-[68px]";
+const CORNERS = {
+  "bottom-start": `bottom-4 left-[calc(var(--rail-beside,0px)_+_1rem)] ${NARROW_TOP} max-h-[calc(100dvh-32px)] max-md:max-h-[calc(100dvh-84px)]`,
+  "top-end": "top-[68px] end-4 max-h-[calc(100dvh-84px)] max-md:[[data-notice=cli-login]~&]:hidden",
+};
+
+export function NoticeCard({ titleId, icon: Icon, title, onDismiss, dismissLabel = t("notice.dismiss"), notice, layer = "z-40", corner = "bottom-start", children }: {
   titleId: string; icon: ComponentType<{ size?: number; className?: string }>; title: string; onDismiss: () => void;
   dismissLabel?: string;
   notice?: string;
+  layer?: string;
+  corner?: keyof typeof CORNERS;
   children: ReactNode;
 }) {
   return <aside aria-labelledby={titleId} data-notice={notice} onKeyDown={event => {
     if (event.key === "Escape") { event.preventDefault(); event.stopPropagation(); onDismiss(); }
-  }} className="fixed bottom-4 left-[calc(var(--rail-beside,0px)_+_1rem)] z-40 max-h-[calc(100dvh-32px)] w-[300px] max-w-[calc(100vw_-_var(--rail-beside,0px)_-_32px)] overflow-y-auto rounded-xl border border-hairline/40 bg-panel p-3.5 text-ink shadow-2xl shadow-black/20">
+  }} className={`fixed ${CORNERS[corner]} ${layer} w-[300px] max-w-[calc(100vw_-_var(--rail-beside,0px)_-_32px)] overflow-y-auto rounded-xl border border-hairline/40 bg-panel p-3.5 text-ink shadow-2xl shadow-black/20`}>
     <div className="flex items-start justify-between gap-3">
       <div className="flex items-start gap-2.5">
         <Icon size={16} className="mt-0.5 shrink-0 text-ink-secondary" aria-hidden="true" />
@@ -35,7 +44,9 @@ export function LinkButton({ url, label, onOpened, className = PRIMARY_BUTTON }:
     }}>
       {label}<ArrowUpRight size={14} aria-hidden="true" />
     </button>
-    {failed && <p role="alert" className="mt-2 text-[12px] text-danger">{t("notice.openFailed")}</p>}
+    {failed && <p role="alert" className="mt-2 text-[12px] text-danger">
+      {t("notice.openFailed")}
+    </p>}
   </div>;
 }
 
@@ -48,5 +59,5 @@ export function NoticeToast({ text, onDone }: { text: string; onDone: () => void
     const timer = setTimeout(onDone, 5_000);
     return () => clearTimeout(timer);
   }, [text]);
-  return <p role="status" data-notice-toast className="fixed bottom-4 left-[calc(var(--rail-beside,0px)_+_1rem)] z-[60] w-[300px] max-w-[calc(100vw_-_var(--rail-beside,0px)_-_32px)] rounded-xl border border-hairline/40 bg-panel px-3.5 py-2.5 text-[13px] text-ink shadow-2xl shadow-black/20">{text}</p>;
+  return <p role="status" data-notice-toast className={`${NARROW_TOP} fixed bottom-4 left-[calc(var(--rail-beside,0px)_+_1rem)] z-[60] w-[300px] max-w-[calc(100vw_-_var(--rail-beside,0px)_-_32px)] rounded-xl border border-hairline/40 bg-panel px-3.5 py-2.5 text-[13px] text-ink shadow-2xl shadow-black/20`}>{text}</p>;
 }

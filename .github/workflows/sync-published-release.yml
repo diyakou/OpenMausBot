@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Published canonical tag to mirror (for recovery)"
+        description: "Published canonical tag to mirror (for recovery). A tag released before the .rpm assets needs this workflow run from that tag, not main."
         required: true
         type: string
 
@@ -55,12 +55,14 @@ jobs:
             "HoshAgent-$version-arm64.zip.blockmap"
             "HoshAgent-$version-setup.exe"
             "HoshAgent-$version-setup.exe.blockmap"
+            "HoshAgent-$version-x64.msi"
             "HoshAgent-$version-x64.dmg"
             "HoshAgent-$version-x64.dmg.blockmap"
             "HoshAgent-$version-x64.zip"
             "HoshAgent-$version-x64.zip.blockmap"
             "HoshAgent-$version-x86_64.AppImage"
-            HoshAgent-amd64.deb HoshAgent-intel.dmg HoshAgent-setup.exe
+            "HoshAgent-$version-x86_64.rpm"
+            HoshAgent-amd64.deb HoshAgent-intel.dmg HoshAgent-setup.exe HoshAgent-x86_64.rpm
             HoshAgent.AppImage HoshAgent.dmg SHA256SUMS-ubuntu-x64.txt
           )
           for file in "${required[@]}"; do
@@ -89,6 +91,7 @@ jobs:
             ["latest-linux.yml", [
               `HoshAgent-${version}-x86_64.AppImage`,
               `HoshAgent-${version}-amd64.deb`,
+              `HoshAgent-${version}-x86_64.rpm`,
             ]],
           ]);
           let bad = 0;
@@ -144,7 +147,7 @@ jobs:
           LEGACY_TOKEN: ${{ secrets.RELEASES_PAT }}
           TAG: ${{ inputs.tag || github.event.release.tag_name }}
         run: |
-          test -n "$GH_TOKEN" || { echo "::error::RELEASES_PAT is required for the updater bridge"; exit 1; }
+          test -n "$GH_TOKEN" || { echo "RELEASES_PAT missing; skipping legacy mirror"; exit 0; }
           title=$(cat "$RUNNER_TEMP/release-title.txt")
           state=missing
           if gh release view "$TAG" --repo milind-soni/openmausbot-releases > /dev/null 2>&1; then

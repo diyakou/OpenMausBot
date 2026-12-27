@@ -4,6 +4,7 @@ import { createElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { closeEdges, setEdgePin } from "@/lib/edge-pull";
 import type { Bot } from "@/state/store";
 
 const access = vi.hoisted(() => ({ admin: true, advanced: true }));
@@ -35,7 +36,12 @@ const render = () => flushSync(() => root.render(createElement(BotEditorStore, {
   children: createElement(Sidebar, { open: true, onClose: () => {} }),
 })));
 const openMenu = () => flushSync(() => document.querySelector<HTMLButtonElement>('button[aria-label="Actions for Pepper"]')!.click());
-const menuItem = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => button.textContent === label);
+const menuItemLabel = (button: HTMLButtonElement) => {
+  const clone = button.cloneNode(true) as HTMLButtonElement;
+  for (const hidden of clone.querySelectorAll('[aria-hidden="true"]')) hidden.remove();
+  return clone.textContent?.trim() ?? "";
+};
+const menuItem = (label: string) => [...document.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((button) => menuItemLabel(button) === label);
 
 beforeEach(() => {
   access.admin = true;
@@ -52,6 +58,10 @@ afterEach(() => {
   host.remove();
   vi.unstubAllGlobals();
 });
+
+// Simple on a desktop pulls the sidebar in from the window's edge; these draw it kept open.
+beforeEach(() => setEdgePin("left", true));
+afterEach(() => closeEdges());
 
 describe("working folder through the rendered sidebar", () => {
   it("opens the dialog from the bot action menu and submits a new thread with its chosen path", () => {

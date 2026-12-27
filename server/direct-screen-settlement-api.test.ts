@@ -59,7 +59,7 @@ describe.skipIf(process.platform === "win32")("direct final-screen settlement", 
     // (browserDaemonFile), and whose screenshot holds at the capture gates.
     writeFileSync(browser, [
       "#!/usr/bin/env node",
-      'import { existsSync, mkdirSync, writeFileSync } from "node:fs";',
+      'import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";',
       'import { homedir } from "node:os";',
       'import { join } from "node:path";',
       'import { createInterface } from "node:readline";',
@@ -69,7 +69,7 @@ describe.skipIf(process.platform === "win32")("direct final-screen settlement", 
       '  createInterface({ input: process.stdin }).on("line", line => {',
       '    const message = JSON.parse(line); if (message.id === undefined) return;',
       '    const result = message.method === "initialize" ? { protocolVersion: "2025-06-18", capabilities: { tools: {} }, serverInfo: { name: "inert-browser", version: "1" } }',
-      '      : message.method === "tools/list" ? { tools: [{ name: "agent_browser_screenshot", inputSchema: { type: "object" } }] }',
+      '      : message.method === "tools/list" ? { tools: ["agent_browser_screenshot", "agent_browser_open"].map(name => ({ name, inputSchema: { type: "object" } })) }',
       '      : { content: [{ type: "text", text: "inert browser action" }] };',
       '    process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }) + "\\n");',
       '  });',
@@ -79,6 +79,7 @@ describe.skipIf(process.platform === "win32")("direct final-screen settlement", 
       `  relay.picture = Buffer.from(${JSON.stringify(JPEG)}, "base64");`,
       '  relay.onCommand = async (command) => {',
       '    if (command.action !== "screenshot") return;',
+      '    appendFileSync(join(dir, "capture.count"), ".");',
       '    writeFileSync(join(dir, "capture.entered"), "started");',
       '    while (!existsSync(join(dir, "capture.gate"))) await new Promise(resolve => setTimeout(resolve, 10));',
       '    // Once the relay has written the picture and answered (right after this returns).',
@@ -97,15 +98,16 @@ describe.skipIf(process.platform === "win32")("direct final-screen settlement", 
     const wrapper = join(fixture, "screen-claude.mjs");
     writeFileSync(wrapper, [
       "#!/usr/bin/env node",
-      'import { existsSync } from "node:fs";',
+      'import { existsSync, readFileSync } from "node:fs";',
       `const dir = ${JSON.stringify(fixture)};`,
+      'const tool = existsSync(dir + "/tool.name") ? readFileSync(dir + "/tool.name", "utf8") : "browser__agent_browser_screenshot";',
       'process.env.FAKE_CLAUDE_MODE = "slow";',
       'process.env.FAKE_CLAUDE_DUMP = dir + "/provider.json";',
       'process.env.FAKE_CLAUDE_SLOW_FINISH_GATE = dir + "/finish.gate";',
       'if (process.argv.includes("--input-format")) {',
       '  const write = process.stdout.write.bind(process.stdout); let held = false; const buffered = [];',
       '  process.stdout.write = (chunk, ...args) => {',
-      '    chunk = String(chunk).replaceAll("\\\"name\\\":\\\"Bash\\\"", "\\\"name\\\":\\\"browser__agent_browser_screenshot\\\"");',
+      '    chunk = String(chunk).replaceAll("\\\"name\\\":\\\"Bash\\\"", "\\\"name\\\":\\\"" + tool + "\\\"");',
       '    if (held || chunk.includes("\\\"type\\\":\\\"assistant\\\"")) { held = true; buffered.push(chunk); return true; }',
       '    return write(chunk, ...args);',
       '  };',
@@ -152,6 +154,48 @@ describe.skipIf(process.platform === "win32")("direct final-screen settlement", 
     expect(screenIndex).toBeLessThan(
       messages.findIndex((message: any) => message.text === "FOLLOWUP_AFTER_SCREEN"));
   }, 30_000);
+
+  it("keeps the live preview but posts no closing picture when the bot only opened a page", async () => {
+    writeFileSync(join(fixture, "tool.name"), "browser__agent_browser_open");
+    gate("capture.gate");
+    expect((await api("POST", `/api/bots/${botId}/messages`, { text: "LOOKUP_ONLY", threadId })).status).toBe(202);
+    await expect.poll(() => existsSync(join(fixture, "provider.json")), { timeout: 10_000 }).toBe(true);
+    const dump = JSON.parse(readFileSync(join(fixture, "provider.json"), "utf8"));
+    expect((await api("POST", "/api/internal/browser/mcp", {
+      method: "tools/call", params: { name: "agent_browser_open", arguments: { url: "https://example.com" } },
+    }, dump.mcpConfig.mcpServers.browser.env.OMB_MCP_TOKEN_BROWSER)).status).toBe(200);
+    gate("tools.gate");
+    await events.until((candidate) => candidate.kind === "screen" && candidate.threadId === threadId, 15_000);
+    gate("finish.gate");
+    await expect.poll(async () => (await bot()).busy, { timeout: 15_000 }).toBe(false);
+    const messages = (await api("GET", `/api/threads/${threadId}/messages`)).body.messages;
+    expect(messages.some((message: any) => message.tool?.name?.includes("agent_browser_open"))).toBe(true);
+    expect(messages.some((message: any) => message.kind === "screen")).toBe(false);
+  }, 30_000);
+
+  it("shows a preview opened in the middle of a turn, and takes no pictures before it", async () => {
+    events.close();
+    events = await openSse(`${session.info.url}/api/events?screens=off`);
+    const pictures = () => existsSync(join(fixture, "capture.count")) ? readFileSync(join(fixture, "capture.count"), "utf8").length : 0;
+    gate("capture.gate");
+    writeFileSync(join(fixture, "tool.name"), "browser__agent_browser_open");
+    expect((await api("POST", `/api/bots/${botId}/messages`, { text: "LOOKUP_ONLY", threadId })).status).toBe(202);
+    await expect.poll(() => existsSync(join(fixture, "provider.json")), { timeout: 10_000 }).toBe(true);
+    const dump = JSON.parse(readFileSync(join(fixture, "provider.json"), "utf8"));
+    expect((await api("POST", "/api/internal/browser/mcp", {
+      method: "tools/call", params: { name: "agent_browser_open", arguments: { url: "https://example.com" } },
+    }, dump.mcpConfig.mcpServers.browser.env.OMB_MCP_TOKEN_BROWSER)).status).toBe(200);
+    await new Promise((resolve) => setTimeout(resolve, 7_000));
+    expect(pictures()).toBe(0);
+    const watcher = await openSse(`${session.info.url}/api/events`);
+    try {
+      await watcher.until((candidate) => candidate.kind === "screen" && candidate.threadId === threadId, 3_000);
+      expect(pictures()).toBe(1);
+    } finally { watcher.close(); }
+    gate("tools.gate");
+    gate("finish.gate");
+    await expect.poll(async () => (await bot()).busy, { timeout: 15_000 }).toBe(false);
+  }, 40_000);
 
   it("sends the settled screenshot to live clients without its pixels; the image route serves them", async () => {
     await beginCapture();

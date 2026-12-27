@@ -39,7 +39,7 @@ describe("brand", () => {
     expect(brand()).toEqual(DEFAULT_BRAND);
   });
 
-  it("names the product MausBot, or a white-label brand file by its own name", () => {
+  it("names the product HoshAgent, or a white-label brand file by its own name", () => {
     applyBrand({ brand: DEFAULT_BRAND, source: "default", file: "" });
     expect(productName()).toBe("HoshAgent");
     expect(brand().name).toBe("HoshAgent");

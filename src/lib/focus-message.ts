@@ -4,31 +4,37 @@ import { api, MESSAGE_PAGE_SIZE, type Action, type AppState, type Message } from
 import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import type { SearchHit } from "@/lib/search-hit";
 import { t } from "@/lib/i18n";
+import { scrollToCenter } from "@/lib/scroll-within";
 
 const FLASH_CLASSES = ["ring-2", "ring-accent/70", "rounded-2xl", "transition-shadow"];
 
-async function loadThroughMessage(
+export async function loadThroughMessage(
   owner: { threadId: string; messages: Message[]; hasMore?: boolean },
   messageId: string,
   generation: number,
   dispatch: React.Dispatch<Action>,
+  signal?: AbortSignal,
 ): Promise<void> {
   if (!owner.hasMore || owner.messages.some((message) => message.id === messageId)) return;
   const older: Message[] = [];
-  let before = owner.messages[0]?.id;
+  const heldFrom = owner.messages[0]?.id;
+  let before = heldFrom;
   let hasMore = true;
   let found = false;
   while (before && hasMore && !found) {
     const page = await api<{ messages?: Message[]; hasMore?: boolean }>(
-      `/api/threads/${owner.threadId}/messages?limit=${MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(before)}`,
+      `/api/threads/${encodeURIComponent(owner.threadId)}/messages?limit=${MESSAGE_PAGE_SIZE}&before=${encodeURIComponent(before)}`,
+      signal ? { signal } : undefined,
     );
+    signal?.throwIfAborted();
     const messages = page.messages ?? [];
     older.unshift(...messages);
     found = messages.some((message) => message.id === messageId);
-    hasMore = Boolean(page.hasMore) && messages.length > 0;
-    before = messages[0]?.id;
+    const next = messages[0]?.id;
+    hasMore = Boolean(page.hasMore) && next !== undefined && next !== before;
+    before = next;
   }
-  if (older.length) dispatch({ type: "olderMessages", threadId: owner.threadId, generation, messages: older, hasMore });
+  if (older.length) dispatch({ type: "olderMessages", threadId: owner.threadId, generation, before: heldFrom, messages: older, hasMore });
 }
 
 export async function landOnSearchHit(
@@ -100,7 +106,8 @@ function matchRange(root: HTMLElement, text: string): Range | null {
   return null;
 }
 
-export function useFocusMessage(threadId: string, ready: boolean, rootRef?: RefObject<HTMLElement | null>) {
+/** `onStayed`: the message was reached without scrolling, so no scroll event follows. */
+export function useFocusMessage(threadId: string, ready: boolean, rootRef?: RefObject<HTMLElement | null>, onStayed?: () => void) {
   const focus = useStoreSelector((state) => state.focusMessage), dispatch = useStoreDispatch();
   useEffect(() => {
     if (!focus || focus.consumed || focus.threadId !== threadId || !ready) return;
@@ -121,8 +128,8 @@ export function useFocusMessage(threadId: string, ready: boolean, rootRef?: RefO
         return;
       }
       const reducedMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)").matches ?? false;
-      target.scrollIntoView({ block: "center", behavior: reducedMotion ? "auto" : "smooth" });
-      target.classList.add(...FLASH_CLASSES);
+      const moves = scrollToCenter(target, reducedMotion ? "auto" : "smooth");
+      if (target.offsetHeight > 0) target.classList.add(...FLASH_CLASSES);
       // A reply split into bubbles and table cards has several text roots; a quoted reply's text is not the message's.
       const found = target.querySelectorAll<HTMLElement>(".chat-md, .chat-text");
       const textRoots: HTMLElement[] = [];
@@ -140,9 +147,11 @@ export function useFocusMessage(threadId: string, ready: boolean, rootRef?: RefO
           if (!scroller) return;
           const match = range.getBoundingClientRect();
           const viewport = scroller.getBoundingClientRect();
+          const before = scroller.scrollTop;
           scroller.scrollTop += match.top + match.height / 2 - viewport.top - viewport.height / 2;
+          if (!moves && scroller.scrollTop === before) onStayed?.();
         });
-      }
+      } else if (!moves) onStayed?.();
       // `consumed` is deliberately not a dependency, so this flash survives the bookkeeping update.
       dispatch({ type: "focusMessageConsumed", nonce: focus.nonce });
       flashTimer = setTimeout(() => target?.classList.remove(...FLASH_CLASSES), 1800);

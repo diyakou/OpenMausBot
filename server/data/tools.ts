@@ -18,6 +18,9 @@ import {
   type OmbChartSpec,
 } from "../../shared/data-surface.ts";
 import { compileToolSchema, schemaProblems } from "../mcp-schema-validator.ts";
+import { hasPublicFetchHost } from "./fetch-host.ts";
+import { secretNamed } from "../outside-file-guard.ts";
+import { inSecretFolder } from "../secret-folder.ts";
 import { tableIdentifierParts } from "./identifiers.ts";
 import { queryRelation, singleStatement, type Token } from "./sql-statements.ts";
 import type { DataSheetStore } from "./sheet.ts";
@@ -52,7 +55,7 @@ export const DATA_TOOLS = [
     "data_load",
     "Load data into a named table of this bot's database: a local file, folder or glob (csv, tsv, json, ndjson, parquet, xlsx, sqlite; .gz/.zst too), an http(s)/s3/gs/az URL, a postgres:// or mysql:// connection string (snapshots the tables read-only), or a Google Sheets URL. Replaces a table of the same name unless replace is false. Returns each table's columns, row count and sample values.",
     {
-      source: { type: "string", minLength: 1, maxLength: 4000 },
+      source: { type: "string", minLength: 1, maxLength: 4000, description: "Local paths are relative to this conversation's working folder." },
       name: { type: "string", pattern: IDENT, description: "Table name. Default: from the file name." },
       kind: { type: "string", enum: ["auto", "csv", "tsv", "parquet", "json", "xlsx", "sqlite", "folder", "url", "postgres", "mysql", "gsheet"], description: "Default auto: decided from the source." },
       sheet: { type: "string", maxLength: 200, description: "The workbook sheet, or the table (schema.table) to snapshot from a database. Default: the first sheet; every table." },
@@ -229,14 +232,23 @@ const CELL_CHARS_MAX = 2000;
 
 export function boundRows(rows: RunResult["rows"], maxRows: number, maxBytes: number): { rows: RunResult["rows"]; truncated: boolean } {
   let truncated = rows.length > maxRows;
-  let kept = rows.slice(0, maxRows).map((row) => row.map((cell) => {
-    if (typeof cell !== "string" || cell.length <= CELL_CHARS_MAX) return cell;
-    truncated = true;
-    return `${cell.slice(0, CELL_CHARS_MAX)}…`;
-  }));
-  while (kept.length && Buffer.byteLength(JSON.stringify(kept)) > maxBytes) {
-    kept = kept.slice(0, Math.max(0, kept.length - Math.max(1, Math.ceil(kept.length / 10))));
-    truncated = true;
+  const preview = rows.slice(0, maxRows);
+  const kept: RunResult["rows"] = [];
+  let bytes = 2;
+  for (const row of preview) {
+    const clipped = row.map((cell) => {
+      if (typeof cell !== "string" || cell.length <= CELL_CHARS_MAX) return cell;
+      truncated = true;
+      return `${cell.slice(0, CELL_CHARS_MAX)}…`;
+    });
+    bytes += Buffer.byteLength(JSON.stringify(clipped)) + (kept.length ? 1 : 0);
+    if (bytes > maxBytes) {
+      let count = preview.length;
+      while (count > kept.length) count -= Math.ceil(count / 10);
+      kept.length = count;
+      return { rows: kept, truncated: true };
+    }
+    kept.push(clipped);
   }
   return { rows: kept, truncated };
 }
@@ -283,6 +295,7 @@ export function toDataError(error: unknown, sql?: string, signal?: AbortSignal):
 export interface DataContext {
   database: BotDatabase;
   sheet: DataSheetStore;
+  cwd?: string;
   compileChart: ChartCompiler;
   validateVegaLite: VegaLiteValidator;
   renderer: ChartRenderer;
@@ -311,6 +324,10 @@ export interface LoadPlan {
   source: string;
   stem: string;
   reader?: string;
+  /** Multi-file readers can keep their source paths beside a file's own filename column. */
+  readerWithFilename?: (column: string | false) => string;
+  /** The glob or globs a folder or glob load resolves, so `glob()` can list what they select before anything is read. */
+  patterns?: string[];
   extensions?: DataExtension[];
   attach?: { type: "postgres" | "mysql" | "sqlite"; connection: string; table?: string };
   warnings: string[];
@@ -348,14 +365,15 @@ function csvOptions(options: LoadInput["options"], extra: Record<string, string>
   return parts.length ? `, ${parts.join(", ")}` : "";
 }
 
-function readerExpression(reader: "csv" | "tsv" | "json" | "parquet" | "xlsx", target: string | string[], input: LoadInput, many: boolean): string {
+function readerExpression(reader: "csv" | "tsv" | "json" | "parquet" | "xlsx", target: string | string[], input: LoadInput, many: boolean, filename: string | boolean = true): string {
   const path = Array.isArray(target) ? `[${target.map(quoteLiteral).join(", ")}]` : quoteLiteral(target);
-  const multi: Record<string, string> = many ? { union_by_name: "true", filename: "true" } : {};
+  const fileColumn = typeof filename === "string" ? quoteLiteral(filename) : String(filename);
+  const multi: Record<string, string> = many ? { union_by_name: "true", filename: fileColumn } : {};
   switch (reader) {
     case "csv": return `read_csv(${path}${csvOptions(input.options, multi)})`;
     case "tsv": return `read_csv(${path}${csvOptions({ ...input.options, delimiter: input.options?.delimiter ?? "\t" }, multi)})`;
-    case "json": return `read_json_auto(${path}${many ? ", union_by_name=true, filename=true" : ""}${input.options?.ignore_errors ? ", ignore_errors=true" : ""})`;
-    case "parquet": return `read_parquet(${path}${many ? ", union_by_name=true, filename=true" : ""})`;
+    case "json": return `read_json_auto(${path}${many ? `, union_by_name=true, filename=${fileColumn}` : ""}${input.options?.ignore_errors ? ", ignore_errors=true" : ""})`;
+    case "parquet": return `read_parquet(${path}${many ? `, union_by_name=true, filename=${fileColumn}` : ""})`;
     case "xlsx": {
       const parts = [path];
       if (input.sheet) parts.push(`sheet=${quoteLiteral(input.sheet)}`);
@@ -389,10 +407,37 @@ export function tableNameFrom(stem: string): string {
   return name;
 }
 
-export function planLoad(input: LoadInput): LoadPlan[] {
+/** The local path a source names: `~` expanded, a relative one resolved against the conversation folder. */
+const localSource = (source: string, cwd?: string): string =>
+  source.startsWith("~/") || source === "~" ? join(homedir(), source.slice(1)) : cwd ? resolve(cwd, source) : source;
+
+/** File systems that fold case, where a folder spelled .OPENMAUSBOT-SECRETS is the private folder. */
+const FOLDS_CASE = process.platform === "win32" || process.platform === "darwin";
+
+/** True when this very path is a secret: its own name, or a step into the private folder. */
+function namesSecret(value: string): boolean {
+  return inSecretFolder(FOLDS_CASE ? value.toLowerCase() : value) || secretNamed(value);
+}
+
+/** True when the file at this path is a secret, or is a link to one. A path that is not there yet, a pattern, is neither. */
+function holdsSecret(file: string): boolean {
+  if (namesSecret(file)) return true;
+  try { return namesSecret(realpathSync(file)); } catch { return false; }
+}
+
+export function planLoad(input: LoadInput, cwd?: string): LoadPlan[] {
   const { source } = input;
   const kind = input.kind ?? "auto";
   const warnings: string[] = [];
+  const databaseSource = kind === "postgres" || kind === "mysql" || /^(?:postgres(?:ql)?|mysql):\/\//i.test(source);
+  const servedElsewhere = databaseSource || /^(?:https?|s3|gs|az|azure|r2|hf):\/\//i.test(source);
+  const localForm = servedElsewhere ? null : localSource(source, cwd);
+  if (localForm !== null && holdsSecret(localForm)) {
+    throw fail("source_unsupported", "That file holds a secret, so Data does not read it.", { hint: "Load a copy without the secret, or ask the person for the data another way." });
+  }
+  if ((servedElsewhere || kind === "url") && !hasPublicFetchHost(source, databaseSource)) {
+    throw fail("source_unsupported", "Choose a data source with an explicit, public network host.");
+  }
   const gsheet = /^https?:\/\/docs\.google\.com\/spreadsheets\/d\/([A-Za-z0-9_-]+)/.exec(source);
   if (kind === "gsheet" || (kind === "auto" && gsheet)) {
     if (!gsheet) throw fail("source_unsupported", "A Google Sheets URL looks like https://docs.google.com/spreadsheets/d/<id>/….");
@@ -414,11 +459,12 @@ export function planLoad(input: LoadInput): LoadPlan[] {
     if (reader === "xlsx") extensions.push("excel");
     return [{ kind: "url", source: stripCredentials(source), stem: input.name ?? (stemOf(pathname) || "download"), reader: readerExpression(reader, source, input, false), extensions, warnings }];
   }
-  const local = source.startsWith("~/") || source === "~" ? join(homedir(), source.slice(1)) : source;
-  if (GLOB_CHARS.test(local) || (kind === "folder" && !existsSync(local))) {
+  const local = localSource(source, cwd);
+  if ((GLOB_CHARS.test(local) || kind === "folder") && !existsSync(local)) {
     const reader = readerFor(extensionOf(local), kind === "folder" ? undefined : kind);
     if (!reader || reader === "sqlite" || reader === "xlsx") throw fail("source_unsupported", "A glob needs a file extension DuckDB reads many of: *.csv, *.parquet, *.json.", { hint: "Pass kind: csv, json or parquet with the glob." });
-    return [{ kind: "folder", source: local, stem: input.name ?? (basename(dirname(local)) || "files"), reader: readerExpression(reader, local, input, true), warnings }];
+    const read = (column: string | boolean = true) => readerExpression(reader, local, input, true, column);
+    return [{ kind: "folder", source: local, stem: input.name ?? (basename(dirname(local)) || "files"), reader: read(), readerWithFilename: read, patterns: [local], warnings }];
   }
   let stat;
   try { stat = statSync(local); } catch { throw fail("source_not_found", `${local} does not exist.`); }
@@ -435,12 +481,13 @@ export function planLoad(input: LoadInput): LoadPlan[] {
     if (!families.size) throw fail("source_unsupported", `${local} holds no csv, tsv, json or parquet files.`);
     const stem = input.name ?? basename(local);
     // DuckDB globs take forward slashes on every platform and no braces: one glob per extension.
-    const folder = local.replace(/\\/g, "/");
+    const folder = local.replace(/\\/g, "/").replace(/[*?[\]]/g, "[$&]");
     return [...families.entries()].map(([reader, exts]) => {
       // One case-independent pattern per suffix avoids both missing .CSV on
       // Linux and overlapping .csv/.CSV patterns on case-insensitive filesystems.
       const globs = [...exts].map((ext) => `${folder}/**/*${ext.replace(/[a-z]/g, (letter) => `[${letter}${letter.toUpperCase()}]`)}`);
-      return { kind: "folder" as const, source: local, stem: families.size === 1 ? stem : `${stem}_${reader}`, reader: readerExpression(reader, globs.length === 1 ? globs[0]! : globs, input, true), warnings };
+      const read = (column: string | boolean = true) => readerExpression(reader, globs.length === 1 ? globs[0]! : globs, input, true, column);
+      return { kind: "folder" as const, source: local, stem: families.size === 1 ? stem : `${stem}_${reader}`, reader: read(), readerWithFilename: read, patterns: globs, warnings };
     });
   }
   const reader = readerFor(extensionOf(local), kind);
@@ -456,9 +503,23 @@ const DATABASE_TABLES_MAX = 25;
 export interface LoadedTable { name: string; rowCount: number; columns: DataColumn[]; source: string }
 export interface LoadOutput { tables: LoadedTable[]; warnings: string[]; elapsedMs: number }
 
+async function refuseSecretSelection(ctx: DataContext, plans: readonly LoadPlan[]): Promise<void> {
+  const patterns = [...new Set(plans.flatMap((plan) => plan.patterns ?? []))];
+  for (const pattern of patterns) {
+    const found = await ctx.database.run(`SELECT file FROM glob(${quoteLiteral(pattern)})`, runOptions(ctx));
+    if (found.truncated) throw fail("source_unsupported", "Narrow the selection so every file can be checked.");
+    for (const row of found.rows) {
+      if (holdsSecret(String(row[0]))) {
+        throw fail("source_unsupported", "That selection includes a file that holds a secret, so Data does not read it.", { hint: "Narrow the folder or the pattern so it leaves the secret out." });
+      }
+    }
+  }
+}
+
 export async function loadData(ctx: DataContext, input: LoadInput): Promise<LoadOutput> {
   const started = Date.now();
-  const plans = planLoad(input);
+  const plans = planLoad(input, ctx.cwd);
+  await refuseSecretSelection(ctx, plans);
   const replace = input.replace !== false;
   const existing = new Set((await ctx.database.listTables()).map((table) => table.name.toLowerCase()));
   const tables: LoadedTable[] = [];
@@ -471,8 +532,20 @@ export async function loadData(ctx: DataContext, input: LoadInput): Promise<Load
   };
   const warnings: string[] = [];
   const create = async (name: string, relation: string, plan: LoadPlan, options: Record<string, string | number | boolean>) => {
-    const sql = `CREATE ${replace ? "OR REPLACE " : ""}TABLE ${quoteIdent(name)} AS SELECT * FROM ${relation}`;
-    await ctx.database.run(sql, runOptions(ctx, { extensions: plan.extensions }));
+    const sql = (reader: string) => `CREATE ${replace ? "OR REPLACE " : ""}TABLE ${quoteIdent(name)} AS SELECT * FROM ${reader}`;
+    const execute = (statement: string) => ctx.database.run(statement, runOptions(ctx, { extensions: plan.extensions }));
+    try {
+      await execute(sql(relation));
+    } catch (error) {
+      const collision = error instanceof Error && /^Binder Error: (?:Option filename adds column "filename", but a column with this name is also in the file\.|table "(?:read_csv|read_json_auto|read_parquet)" has duplicate column name "filename")/.test(error.message);
+      if (!collision || !plan.readerWithFilename) throw error;
+      const schema = await execute(`DESCRIBE SELECT * FROM ${plan.readerWithFilename(false)}`);
+      const names = new Set(schema.rows.map((row) => String(row[0]).toLowerCase()));
+      let column = "source_filename";
+      for (let suffix = 2; names.has(column); suffix++) column = `source_filename_${suffix}`;
+      await execute(sql(plan.readerWithFilename(column)));
+      warnings.push(`Source file paths are in "${column}"; the files' own "filename" column is unchanged.`);
+    }
     const described = await ctx.database.describe(quoteIdent(name), runOptions(ctx));
     const columns = boundColumns(described.columns, DATA_LIMITS.describeBytesMax, 200).columns;
     ctx.sheet.recordSource({ name, sqlName: quoteIdent(name), kind: plan.kind, source: plan.source, options, rowCount: described.rowCount, columns, loadedAt: new Date().toISOString() });
@@ -491,7 +564,7 @@ export async function loadData(ctx: DataContext, input: LoadInput): Promise<Load
     }
     const attach = plan.attach!;
     // Attached read-only and always detached: the connection string never persists.
-    const alias = `omb_src_${Date.now().toString(36)}`;
+    const alias = `omb_src_${randomUUID().replaceAll("-", "")}`;
     await ctx.database.run(`ATTACH ${quoteLiteral(attach.connection)} AS ${quoteIdent(alias)} (TYPE ${attach.type}, READ_ONLY)`, runOptions(ctx, { extensions: [attach.type] }));
     try {
       let chosen: Array<{ schema: string; table: string }>;
@@ -529,7 +602,7 @@ export async function describeTarget(ctx: DataContext, target: string): Promise<
   let name: string | undefined;
   let sql: string | undefined;
   if (tableIdentifierParts(target)) {
-    name = await ctx.database.resolveTable(target.trim());
+    name = await ctx.database.resolveTable(target.trim(), ctx.connection);
     relation = name;
   } else {
     const kind = gateSql(target);
@@ -596,6 +669,9 @@ export async function runSql(ctx: DataContext, input: SqlInput): Promise<SqlOutp
     return { table: null, columns: result.columns, rowCount: result.rowCount, rows: bounded.rows, truncated: bounded.truncated || result.truncated, elapsedMs: Date.now() - started };
   }
   const name = input.name ? tableNameFrom(input.name) : ctx.sheet.nextResultName();
+  if (input.name && ctx.sheet.cards().some((card) => card.result === name || (!card.result && card.status === "running" && card.id === name))) {
+    throw fail("invalid_input", `Result name "${name}" belongs to a saved card.`, { hint: "Choose another result name, or update the card with data_show and its id." });
+  }
   const materialised = await ctx.database.materialise(input.sql, name, runOptions(ctx));
   const page = await ctx.database.run(`SELECT * FROM ${materialised.table} LIMIT ${limit + 1}`, runOptions(ctx, { maxRows: limit + 1 }));
   const bounded = boundRows(page.rows, limit, DATA_LIMITS.sqlBytesMax);
@@ -682,7 +758,7 @@ export async function showCard(context: DataContext, input: ShowInput, onCardRea
       if (kind.kind !== "read" || !kind.materialisable) throw fail("invalid_input", "A card shows a SELECT's result.", { sql: input.sql });
       from = queryRelation(input.sql);
     } else {
-      from = await ctx.database.resolveTable(input.table!);
+      from = await ctx.database.resolveTable(input.table!, ctx.connection);
       cardSql = `SELECT * FROM ${from}`;
     }
     ctx.signal.throwIfAborted();
@@ -699,9 +775,18 @@ export async function showCard(context: DataContext, input: ShowInput, onCardRea
     let patch: Partial<DataCard>;
     if (kind === "table") {
       const limit = Math.min(Math.max(1, Math.trunc(input.limit ?? DATA_LIMITS.showTableRowsMax)), DATA_LIMITS.showTableRowsMax);
-      const materialised = await ctx.database.materialise(`SELECT * FROM ${from} LIMIT ${limit}`, resultName, runOptions(ctx));
-      const truncated = materialised.rowCount >= limit;
-      if (truncated) warnings.push(`The card keeps the first ${limit.toLocaleString("en-US")} rows.`);
+      let materialised = await ctx.database.materialise(`SELECT * FROM ${from} LIMIT ${limit + 1}`, resultName, runOptions(ctx));
+      const truncated = materialised.rowCount > limit;
+      if (truncated) {
+        // DuckDB's rowid preserves the selected prefix; aliases keep a source column named rowid from shadowing it.
+        const aliases = materialised.columns.map((_, index) => `omb_col_${index}`);
+        const columns = materialised.columns.map((column, index) => `${aliases[index]} AS ${quoteIdent(column.name)}`);
+        materialised = await ctx.database.materialise(
+          `SELECT ${columns.join(", ")} FROM ${materialised.table} AS omb_limited(${aliases.join(", ")}) ORDER BY omb_limited.rowid LIMIT ${limit}`,
+          resultName, runOptions(ctx),
+        );
+        warnings.push(`The card keeps the first ${limit.toLocaleString("en-US")} rows.`);
+      }
       patch = { result: resultName, columns: materialised.columns, rowCount: materialised.rowCount, truncated, chart: undefined, vegaLite: undefined, reduction: undefined };
     } else if (input.chart) {
       const probe = await ctx.database.run(`SELECT * FROM ${from} LIMIT 0`, runOptions(ctx, { maxRows: 0 }));
@@ -848,7 +933,7 @@ export async function exportData(ctx: DataContext, input: ExportInput): Promise<
     else throw fail("invalid_input", `${card.id} has no data to export.`);
     stem = card.title;
   } else if (input.table) {
-    relation = await ctx.database.resolveTable(input.table);
+    relation = await ctx.database.resolveTable(input.table, ctx.connection);
     stem = input.table;
   } else {
     const kind = gateSql(input.sql!);

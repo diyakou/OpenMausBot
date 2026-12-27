@@ -5,9 +5,13 @@ import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { WebSocket } from "ws";
+import { loadEnvironmentId } from "./environment.ts";
+import { sessionCookieName } from "./request-auth.ts";
 import { SessionRegistry } from "./sessions.ts";
 import { removeTempDir, waitForExit } from "./testing/cleanup.ts";
 import { freePortBlock } from "./testing/ports.ts";
+import { noise, testPng } from "./testing/test-pictures.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
 const FAKE_CLI = join(SERVER_DIR, "testing", "fake-acp-cli.ts");
@@ -40,9 +44,10 @@ async function start() {
   child = spawn(process.execPath, ["--import", pathToFileURL(join(SERVER_DIR, "testing", "hold-search-result.ts")).href, join(SERVER_DIR, "index.ts")], {
     cwd: join(SERVER_DIR, ".."),
     env: {
+      ...(process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {}),
       ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
-      HOME: home, USERPROFILE: home, OMB_PORT: String(port), OMB_WEBHOOK_PORT: String(port + 1),
+      OMB_BUG_REPORT_URL: "http://127.0.0.1:9/devs-sink", HOME: home, USERPROFILE: home, OMB_PORT: String(port), OMB_WEBHOOK_PORT: String(port + 1),
       OMB_TEST_INTERNAL_CAPABILITY_KEY: CAPABILITY_KEY,
     },
     stdio: ["ignore", "pipe", "pipe"],
@@ -77,7 +82,7 @@ function openStream(as: string, lastEventId?: string) {
   const state: { hello: any; ended: boolean; cursor?: string } = { hello: null, ended: false };
   void (async () => {
     try {
-      const res = await fetch(`${BASE}/api/events`, {
+      const res = await fetch(`${BASE}/api/events?frames=thread&replay=merged`, {
         headers: { ...headers(as, false), ...(lastEventId ? { "last-event-id": lastEventId } : {}) },
         signal: controller.signal,
       });
@@ -108,6 +113,27 @@ function openStream(as: string, lastEventId?: string) {
     }
   })();
   return { frames, state, ready: () => waitFor(() => state.hello, 10_000), close: () => controller.abort() };
+}
+
+function openSocket(as: string, since?: string): ReturnType<typeof openStream> {
+  const url = new URL("/api/events", BASE);
+  if (since) url.searchParams.set("since", since);
+  const cookie = sessionCookieName(Number(url.port), loadEnvironmentId(join(home, ".openmausbot")));
+  const ws = new WebSocket(url, { origin: BASE, headers: { cookie: `${cookie}=${tokens[as]}` } });
+  const frames: ReturnType<typeof openStream>["frames"] = [];
+  const state: ReturnType<typeof openStream>["state"] = { hello: null, ended: false };
+  ws.on("message", data => {
+    const { id, frame } = JSON.parse(data.toString());
+    if (frame.kind === "hello") {
+      state.hello = frame;
+      state.cursor = frame.cursor;
+    } else if (frame.kind !== "ping") {
+      frames.push(frame);
+      if (id) state.cursor = id;
+    }
+  });
+  ws.on("close", () => { state.ended = true; });
+  return { frames, state, ready: () => waitFor(() => state.hello, 10_000), close: () => ws.terminate() };
 }
 
 const ids = { pub: "", pubThread: "", hr: "", hrThread: "", board: "", roomPub: "", roomMixed: "", roomMixedThread: "", hrRoutine: "", hrHook: "", hrImage: "", avatar: "", fresh: "" };
@@ -143,9 +169,9 @@ posixOnly("per-bot visibility on a shared workspace", () => {
     writeFileSync(join(data, "config.json"), JSON.stringify({
       signIn: { admins: [BOSS], members: [ADA, BOB] },
       instances: {
-        grok: { driver: "grokAgent", config: { cli: FAKE_CLI, fullAuto: false } },
+        grok: { driver: "customAcp", environment: { FAKE_ACP_MODELS: "fake-model" }, config: { cli: FAKE_CLI, fullAuto: false } },
         // repeats its whole prompt back, so a test can read what a bot was told
-        grokecho: { driver: "grokAgent", environment: { FAKE_ACP_MODE: "echo-gated" }, config: { cli: FAKE_CLI, fullAuto: false } },
+        grokecho: { driver: "customAcp", environment: { FAKE_ACP_MODELS: "fake-model", FAKE_ACP_MODE: "echo-gated" }, config: { cli: FAKE_CLI, fullAuto: false } },
       },
     }));
     const role = (email: string) => (email === BOSS ? ["admin", "client"] as const : ["client"] as const);
@@ -262,6 +288,9 @@ posixOnly("per-bot visibility on a shared workspace", () => {
       expect(JSON.stringify(res.body)).not.toContain("forbidden");
     }
     expect(await status("POST", "/api/routines", BOB, { name: "Mine", botId: ids.hr, prompt: "x", schedule: { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 86_400_000 } })).toBe(404);
+    // Copying app access names its bots in the body, so the route itself answers for a hidden one.
+    const copyFrom = (sourceBotId: string) => api("POST", "/api/bots/access/bulk-apply", { sourceBotId, targetBotIds: ["no-such-bot"] }, BOB);
+    expect(await copyFrom(ids.hr!)).toEqual(await copyFrom("missing-source"));
     expect(await status("POST", "/api/groups", BOB, { memberIds: [ids.pub, ids.hr], name: "Sneaky" })).toBe(400);
     expect((await api("GET", "/api/routines", undefined, BOSS)).body.routines.find((r: any) => r.id === ids.hrRoutine).enabled).toBe(false);
     expect((await api("GET", `/api/bots?messages=0`, undefined, BOSS)).body.groups.find((g: any) => g.id === ids.roomMixed).name).toBe("Pay questions");
@@ -278,6 +307,50 @@ posixOnly("per-bot visibility on a shared workspace", () => {
     expect(await status("GET", `/api/attachments/${ids.fresh}`, BOB)).toBe(200);
     expect(await status("GET", `/api/threads/${ids.pubThread}/messages`, BOB)).toBe(200);
     expect(await status("POST", `/api/groups/${ids.roomPub}/read`, BOB)).toBe(200);
+  });
+
+  it("refuses a member's routine that would also run for a bot they cannot see", async () => {
+    const schedule = { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 86_400_000 };
+    const created = await api("POST", "/api/routines", { name: "Both", botId: ids.pub, botIds: [ids.pub, ids.hr], prompt: "x", enabled: false, schedule }, BOB);
+    expect(created.status, JSON.stringify(created.body)).toBe(404);
+    const padded = await api("POST", "/api/routines", { name: "Padded", botId: ids.pub, botIds: [ids.pub, ` ${ids.hr} `], prompt: "x", enabled: false, schedule }, BOB);
+    expect(padded.status, JSON.stringify(padded.body)).toBe(404);
+    const own = await api("POST", "/api/routines", { name: "Mine only", botId: ids.pub, prompt: "x", enabled: false, schedule }, BOB);
+    expect(own.status, JSON.stringify(own.body)).toBe(201);
+    expect(await status("PATCH", `/api/routines/${own.body.routine.id}`, BOB, { botIds: [ids.pub, ids.hr] })).toBe(404);
+    expect(await status("PATCH", `/api/routines/${own.body.routine.id}`, BOB, { botIds: [ids.pub, `${ids.hr}  `] })).toBe(404);
+    expect((await api("GET", "/api/routines", undefined, BOSS)).body.routines.find((r: any) => r.id === own.body.routine.id).botIds).toBeUndefined();
+    expect(await status("DELETE", `/api/routines/${own.body.routine.id}`, BOB)).toBe(200);
+  });
+
+  it("keeps a partially visible schedule readable without letting a member change its targets or work", async () => {
+    const schedule = { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 86_400_000 };
+    const { body } = await api("POST", "/api/routines", { name: "Shared", botId: ids.pub, botIds: [ids.pub, ids.hr], prompt: "x", enabled: false, schedule }, ADA);
+    const path = `/api/routines/${body.routine.id}`;
+    const listed = async (as: string) => (await api("GET", "/api/routines", undefined, as)).body.routines.find((r: { id: string }) => r.id === body.routine.id);
+    expect(await listed(BOB)).toMatchObject({ botIds: [ids.pub], readOnly: true });
+    for (const patch of [{ prompt: "changed" }, { botIds: [] }, { enabled: true }]) {
+      expect(await status("PATCH", path, BOB, patch)).toBe(403);
+    }
+    expect(await status("POST", path + "/run", BOB)).toBe(403);
+    expect(await status("DELETE", path, BOB)).toBe(403);
+    for (const viewer of [ADA, BOSS]) {
+      expect((await listed(viewer)).botIds).toEqual([ids.pub, ids.hr]);
+      expect(await status("PATCH", path, viewer, { prompt: "allowed" })).toBe(200);
+    }
+    expect(await status("DELETE", path, ADA)).toBe(200);
+  });
+
+  it("keeps a second bot the member can see, its id trimmed, on create and on edit", async () => {
+    const schedule = { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 86_400_000 };
+    const both = await api("POST", "/api/routines", { name: "Both seen", botId: ids.pub, botIds: [ids.pub, ` ${ids.hr} `], prompt: "x", enabled: false, schedule }, ADA);
+    expect(both.status, JSON.stringify(both.body)).toBe(201);
+    expect(both.body.routine.botIds).toEqual([ids.pub, ids.hr]);
+    const one = await api("POST", "/api/routines", { name: "One seen", botId: ids.pub, prompt: "x", enabled: false, schedule }, ADA);
+    const edited = await api("PATCH", `/api/routines/${one.body.routine.id}`, { botIds: [ids.pub, `${ids.hr}  `], sameConversation: false }, ADA);
+    expect(edited.status, JSON.stringify(edited.body)).toBe(200);
+    expect(edited.body.routine.botIds).toEqual([ids.pub, ids.hr]);
+    for (const routine of [both.body.routine, one.body.routine]) expect(await status("DELETE", `/api/routines/${routine.id}`, ADA)).toBe(200);
   });
 
   it("narrows search, routines, webhooks and the team map", async () => {
@@ -366,31 +439,35 @@ posixOnly("per-bot visibility on a shared workspace", () => {
     expect((await api("GET", "/api/bots?messages=0", undefined, BOSS)).body.bots.find((b: any) => b.id === ids.pub).visibility).toBeUndefined();
   });
 
-  it("streams a member only what they may see, and hands a fresh snapshot to every member stream when an audience changes", async () => {
-    let bob = openStream(BOB);
-    let ada = openStream(ADA);
+  it.each([{ transport: "SSE", open: openStream }, { transport: "WebSocket", open: openSocket }])("streams a member only what they may see over $transport, and hands a fresh snapshot to the member streams an audience change concerns", async ({ transport, open }) => {
+    const secret = `Quarterly bonus plan ${transport}`;
+    let bob = open(BOB);
+    let ada = open(ADA);
     try {
       expect(await bob.ready()).toBeTruthy();
       expect(await ada.ready()).toBeTruthy();
-      expect((await api("POST", `/api/bots/${ids.hr}/messages`, { text: "Quarterly bonus plan", threadId: ids.hrThread }, BOSS)).status).toBe(202);
-      expect(await settledReply(ids.hrThread, "Quarterly bonus plan")).not.toBeNull();
-      expect(await waitFor(() => ada.frames.some((f) => f.kind === "message" && f.threadId === ids.hrThread && f.message?.text?.includes("Quarterly bonus plan")))).toBe(true);
+      expect((await api("POST", `/api/bots/${ids.hr}/messages`, { text: secret, threadId: ids.hrThread }, BOSS)).status).toBe(202);
+      expect(await settledReply(ids.hrThread, secret)).not.toBeNull();
+      expect(await waitFor(() => ada.frames.some((f) => f.kind === "message" && f.threadId === ids.hrThread && f.message?.text?.includes(secret)))).toBe(true);
       expect(await waitFor(() => ada.frames.some((f) => f.kind === "runtime" && f.event?.threadId === ids.hrThread))).toBe(true);
       expect((await api("POST", `/api/bots/${ids.pub}/messages`, { text: "Printer help", threadId: ids.pubThread }, BOSS)).status).toBe(202);
       expect(await waitFor(() => bob.frames.some((f) => f.kind === "message" && f.threadId === ids.pubThread))).toBe(true);
-      for (const hidden of [ids.hr, ids.hrThread, ids.board, ids.roomMixed, "Quarterly bonus plan", "Payroll Zebra"]) expect(JSON.stringify(bob.frames)).not.toContain(hidden);
+      for (const hidden of [ids.hr, ids.hrThread, ids.board, ids.roomMixed, secret, "Payroll Zebra"]) expect(JSON.stringify(bob.frames)).not.toContain(hidden);
 
-      const admin = openStream(BOSS);
+      const admin = open(BOSS);
       expect(await admin.ready()).toBeTruthy();
       expect((await api("PATCH", `/api/bots/${ids.hr}`, { visibility: { people: [ADA, BOB] } }, BOSS)).status).toBe(200);
       const arrived = await waitFor(() => bob.frames.find((f) => f.kind === "bot" && f.bot?.id === ids.hr));
       expect(arrived?.bot.name).toBe("Payroll Zebra");
       expect(arrived?.bot.visibility).toBeUndefined();
-      expect(await waitFor(() => bob.state.ended && ada.state.ended)).toBe(true);
-      await new Promise((r) => setTimeout(r, 300));
-      expect(admin.state.ended).toBe(false);
+      expect(await waitFor(() => bob.state.ended)).toBe(true);
+      expect((await api("PATCH", `/api/bots/${ids.pub}`, { color: "orange" }, BOSS)).status).toBe(200);
+      const nextEvent = (stream: typeof ada) => waitFor(() => stream.frames.some((f) => f.kind === "bot" && f.bot?.id === ids.pub && f.bot.color === "orange"));
+      expect(await nextEvent(ada), "Ada had Payroll before and has it now").toBe(true);
+      expect(await nextEvent(admin)).toBe(true);
+      expect([ada.state.ended, admin.state.ended]).toEqual([false, false]);
       admin.close();
-      bob = openStream(BOB, bob.state.cursor);
+      bob = open(BOB, bob.state.cursor);
       expect((await bob.ready())?.resumed).toBe(false);
       expect((await api("GET", "/api/bots?messages=5", undefined, BOB)).body.groups.map((g: any) => g.id)).not.toContain(ids.roomMixed);
 
@@ -398,7 +475,7 @@ posixOnly("per-bot visibility on a shared workspace", () => {
       bob.close();
       ada.close();
       expect((await api("PATCH", `/api/bots/${ids.hr}`, { visibility: "admins" }, BOSS)).status).toBe(200);
-      bob = openStream(BOB, away);
+      bob = open(BOB, away);
       expect((await bob.ready())?.resumed).toBe(false);
       const bobNow = (await api("GET", "/api/bots?messages=5", undefined, BOB)).body;
       expect(bobNow.bots.map((b: any) => b.id)).not.toContain(ids.hr);
@@ -406,9 +483,13 @@ posixOnly("per-bot visibility on a shared workspace", () => {
       expect(await status("GET", `/api/threads/${ids.hrThread}/messages`, ADA)).toBe(404);
       expect((await api("PATCH", `/api/bots/${ids.pub}`, { color: "green" }, BOSS)).status).toBe(200);
       expect(await waitFor(() => bob.frames.some((f) => f.kind === "bot" && f.bot?.id === ids.pub))).toBe(true);
-      const settled = openStream(BOB, bob.state.cursor);
+      const settled = open(BOB, bob.state.cursor);
       expect((await settled.ready())?.resumed).toBe(true);
       settled.close();
+      const [stream, seq] = bob.state.cursor!.split(":");
+      const insideRun = open(BOB, `${stream}:${Number(seq) - 2}:${seq}:${Number(seq) - 1}`);
+      expect((await insideRun.ready())?.resumed).toBe(false);
+      insideRun.close();
       const before = bob.frames.length;
       expect((await api("PATCH", `/api/bots/${ids.hr}`, { color: "purple" }, BOSS)).status).toBe(200);
       await new Promise((r) => setTimeout(r, 500));
@@ -585,38 +666,58 @@ posixOnly("per-bot visibility on a shared workspace", () => {
     }
   }, 60_000);
 
-  it("keeps each person's reaction their own, sends each as that person's reply, and tells a session which are its", async () => {
-    expect((await api("POST", `/api/bots/${ids.pub}/messages`, { text: "Shall we open the desk early?", threadId: ids.pubThread }, BOSS)).status).toBe(202);
-    const replied = await settledReply(ids.pubThread, "Shall we open the desk early?");
-    expect(replied, log.slice(-2_000)).not.toBeNull();
-    const answer = (replied as Array<{ id: string; role: string; kind: string; text?: string }>)
-      .findLast((message) => message.role === "bot" && message.kind === "text" && message.text)!;
-    const react = (as: string, emoji: string) =>
-      api("POST", `/api/threads/${ids.pubThread}/messages/${answer.id}/reactions`, { emoji, on: true }, as);
-    const ada = await react(ADA, "👍");
-    expect(ada.status, JSON.stringify(ada.body)).toBe(200);
-    expect(ada.body.delivery).toBe("started");
-    const bob = await react(BOB, "👍");
-    expect(bob.status, JSON.stringify(bob.body)).toBe(200);
-    const keyOf = async (as: string) => (await api("GET", "/api/auth/session", undefined, as)).body.reactor as string;
-    const [adaKey, bobKey] = [await keyOf(ADA), await keyOf(BOB)];
-    expect(adaKey).toMatch(/^p_[\w-]{22}$/);
-    expect(bobKey).toMatch(/^p_[\w-]{22}$/);
-    expect(adaKey).not.toBe(bobKey);
-    expect(bob.body.message.reactions).toEqual([
-      { emoji: "👍", by: adaKey, name: "Ada", at: expect.any(Number) },
-      { emoji: "👍", by: bobKey, name: "Bob", at: expect.any(Number) },
-    ]);
-    const changed = await react(ADA, "👎");
-    expect(changed.body.message.reactions.map((reaction: any) => [reaction.by, reaction.emoji])).toEqual([[bobKey, "👍"], [adaKey, "👎"]]);
-    const lines = await waitFor(async () => {
-      const bot = (await api("GET", "/api/bots?messages=0", undefined, BOSS)).body.bots.find((candidate: any) => candidate.id === ids.pub);
-      const reactions = ((await api("GET", `/api/threads/${ids.pubThread}/messages`, undefined, BOSS)).body.messages as any[])
-        .filter((message) => message.reaction && message.replyToId === answer.id);
-      return !bot.busy && reactions.length === 3 ? reactions : null;
-    });
-    const thread = (await api("GET", `/api/threads/${ids.pubThread}/messages`, undefined, BOSS)).body.messages;
-    expect(lines?.map((line: any) => [line.reaction, line.sender?.name]), JSON.stringify(thread.map((m: any) => [m.role, m.kind, m.text?.slice(0, 60), m.reaction]))).toEqual([["👍", "Ada"], ["👍", "Bob"], ["👎", "Ada"]]);
+  it("keeps each person's reaction their own, sends each 👍 as that person's reply and a 👎 quietly, and streams it only to who sees the thread", async () => {
+    const watcher = openStream(BOB);
+    const insider = openStream(ADA);
+    try {
+      expect(await watcher.ready()).toBeTruthy();
+      expect(await insider.ready()).toBeTruthy();
+      expect((await api("POST", `/api/bots/${ids.pub}/messages`, { text: "Shall we open the desk early?", threadId: ids.pubThread }, BOSS)).status).toBe(202);
+      const replied = await settledReply(ids.pubThread, "Shall we open the desk early?");
+      expect(replied, log.slice(-2_000)).not.toBeNull();
+      const answer = (replied as Array<{ id: string; role: string; kind: string; text?: string }>)
+        .findLast((message) => message.role === "bot" && message.kind === "text" && message.text)!;
+      const react = (as: string, emoji: string, threadId = ids.pubThread, messageId = answer.id) =>
+        api("POST", `/api/threads/${threadId}/messages/${messageId}/reactions`, { emoji, on: true }, as);
+      const ada = await react(ADA, "👍");
+      expect(ada.status, JSON.stringify(ada.body)).toBe(200);
+      expect(ada.body.delivery).toBe("started");
+      const bob = await react(BOB, "👍");
+      expect(bob.status, JSON.stringify(bob.body)).toBe(200);
+      const keyOf = async (as: string) => (await api("GET", "/api/auth/session", undefined, as)).body.reactor as string;
+      const [adaKey, bobKey] = [await keyOf(ADA), await keyOf(BOB)];
+      expect(adaKey).toMatch(/^p_[\w-]{22}$/);
+      expect(bobKey).toMatch(/^p_[\w-]{22}$/);
+      expect(adaKey).not.toBe(bobKey);
+      expect(bob.body.message.reactions).toEqual([
+        { emoji: "👍", by: adaKey, name: "Ada", at: expect.any(Number) },
+        { emoji: "👍", by: bobKey, name: "Bob", at: expect.any(Number) },
+      ]);
+      const changed = await react(ADA, "👎");
+      expect(changed.body.delivery).toBe("noted");
+      expect(changed.body.message.reactions.map((reaction: any) => [reaction.by, reaction.emoji])).toEqual([[bobKey, "👍"], [adaKey, "👎"]]);
+      expect(await waitFor(() => watcher.frames.some((f) => f.kind === "message.patch" && f.threadId === ids.pubThread
+        && f.message?.id === answer.id && f.message.reactions?.some((reaction: any) => reaction.by === adaKey && reaction.emoji === "👎")))).toBe(true);
+      const lines = await waitFor(async () => {
+        const bot = (await api("GET", "/api/bots?messages=0", undefined, BOSS)).body.bots.find((candidate: any) => candidate.id === ids.pub);
+        const reactions = ((await api("GET", `/api/threads/${ids.pubThread}/messages`, undefined, BOSS)).body.messages as any[])
+          .filter((message) => message.reaction && message.replyToId === answer.id);
+        return !bot.busy && reactions.length === 2 ? reactions : null;
+      });
+      const thread = (await api("GET", `/api/threads/${ids.pubThread}/messages`, undefined, BOSS)).body.messages;
+      expect(lines?.map((line: any) => [line.reaction, line.sender?.name]), JSON.stringify(thread.map((m: any) => [m.role, m.kind, m.text?.slice(0, 60), m.reaction]))).toEqual([["👍", "Ada"], ["👍", "Bob"]]);
+
+      const hidden = ((await api("GET", `/api/threads/${ids.hrThread}/messages`, undefined, BOSS)).body.messages as any[])
+        .findLast((message) => message.role === "bot" && message.kind === "text" && message.text);
+      expect(hidden).toBeTruthy();
+      const seen = watcher.frames.length;
+      expect((await react(ADA, "👎", ids.hrThread, hidden.id)).status).toBe(200);
+      expect(await waitFor(() => insider.frames.some((f) => f.kind === "message.patch" && f.threadId === ids.hrThread && f.message?.id === hidden.id))).toBe(true);
+      expect(JSON.stringify(watcher.frames.slice(seen))).not.toContain(ids.hrThread);
+    } finally {
+      watcher.close();
+      insider.close();
+    }
   }, 90_000);
 
   it("keeps bots with different audiences from reaching each other", async () => {
@@ -658,5 +759,45 @@ posixOnly("per-bot visibility on a shared workspace", () => {
     const reset = await waitFor(async () => (await api("GET", "/api/admin-activity?what=visibility", undefined, BOSS)).body.entries.find((entry: any) =>
       entry.action === "room.audience-reset" && entry.target?.id === ids.roomMixed && entry.after?.audienceFloor === "everyone"), 3_000);
     expect(reset).toMatchObject({ who: BOSS, target: { id: ids.roomMixed }, before: { audienceFloor: { people: [ADA] } }, after: { audienceFloor: "everyone" } });
+  });
+
+  it("asks for a picture's small copy exactly what it asks for the picture: access, a live session, and the picture itself", async () => {
+    const bytes = testPng(900, 700, (x, y) => [noise(x, y) + 100, noise(y, x), 60]);
+    const upload = await fetch(`${BASE}/api/attachments`, { method: "POST", headers: { "content-type": "image/png", authorization: `Bearer ${tokens[BOSS]}` }, body: new Uint8Array(bytes) });
+    const saved = (await upload.json()) as { path: string };
+    const url = `/api/attachments/${saved.path.split(/[\\/]/).at(-1)}?side=288`;
+    const bot = await makeBot("Portrait");
+    expect((await api("PATCH", `/api/bots/${bot.id}`, { avatarUrl: url.split("?")[0] }, BOSS)).status).toBe(200);
+    const get = async (as?: string) => {
+      const res = await fetch(`${BASE}${url}`, { headers: headers(as, false) });
+      return [res.status, res.status === 200 ? res.headers.get("content-type") : null, res.status === 200 ? res.headers.get("cache-control") : null, (await res.arrayBuffer()).byteLength < bytes.length / 10];
+    };
+    const small = [200, "image/jpeg", "private, no-store", true];
+    expect([await get(ADA), await get(BOB)]).toEqual([small, small]);
+
+    const { path } = saved;
+    const sent = await api("POST", `/api/bots/${bot.id}/messages`, { text: `Look\n<attached-image path="${path}" name="look.png" />`, threadId: bot.threadId }, BOSS);
+    expect(sent.status).toBe(202);
+    const message = await waitFor(async () => (await api("GET", `/api/threads/${bot.threadId}/messages`, undefined, BOSS)).body.messages.find((one: any) => one.role === "user"));
+    const fromMessage = async (as: string) => {
+      const res = await fetch(`${BASE}/api/threads/${bot.threadId}/messages/${message.id}/file`, { method: "POST", headers: headers(as), body: JSON.stringify({ path, side: 288 }) });
+      return [res.status, res.headers.get("content-type")];
+    };
+    expect([await fromMessage(ADA), await fromMessage(BOB)]).toEqual([[200, "image/jpeg"], [200, "image/jpeg"]]);
+
+    expect((await api("PATCH", `/api/bots/${bot.id}`, { visibility: { people: [ADA] } }, BOSS)).status).toBe(200);
+    expect(await get(ADA)).toEqual(small);
+    expect((await get(BOB))[0], "Bob lost access, with the copy still in the server's memory").toBe(404);
+    expect([(await fromMessage(ADA))[0], (await fromMessage(BOB))[0]]).toEqual([200, 404]);
+
+    // From the server's own machine a call without a session is the owner's; one a proxy passed on never is.
+    const fromAfar = async (as?: string) => {
+      const res = await fetch(`${BASE}${url}`, { headers: { ...headers(as, false), "x-forwarded-for": "203.0.113.9" } });
+      return [res.status === 200, res.headers.get("content-type") === "image/jpeg"];
+    };
+    expect(await fromAfar(ADA)).toEqual([true, true]);
+    expect(await fromAfar(), "nobody signed in").toEqual([false, false]);
+    expect((await api("POST", "/api/auth/logout", {}, ADA)).status).toBe(200);
+    expect(await fromAfar(ADA), "Ada signed out").toEqual([false, false]);
   });
 });

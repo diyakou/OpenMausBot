@@ -2,7 +2,7 @@
 // step without the person (reconciliation), and the long-poll that turns each queued event into a routine run. One
 // path on desktop, headless and Cloud: Composio posts to the service, this server collects from it.
 import { randomBytes, randomUUID } from "node:crypto";
-import { mkdirSync, readFileSync } from "node:fs";
+import { mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
 
@@ -20,7 +20,8 @@ import {
 import { appLabel } from "./app-event-catalog.ts";
 import { eventBlock, eventPreview, eventPrompt, matchesFilter, mergeEventBlock } from "./app-events.ts";
 import { BrokerError, type AppTriggerBroker, type BrokerEvent, type BrokerInventory, type BrokerTriggerType } from "./app-trigger-broker.ts";
-import { writeFileAtomic } from "./atomic.ts";
+import { readTriggerFile, writeTriggerFile } from "./trigger-storage.ts";
+import type { EventRouter } from "./routine-events.ts";
 import { instructionsUpdateRefusal } from "./automation-instructions.ts";
 import { DATA_DIR } from "./config.ts";
 import type { RoutineRunOn } from "./routines.ts";
@@ -52,16 +53,20 @@ type Frame = { kind: "app-trigger"; botId: string; trigger: AppTrigger } | { kin
   | { kind: "app-trigger.attempt"; botId: string; attempt: AppEventAttempt } | { kind: "app-trigger.service"; service: AppTriggerService };
 
 export interface AppTriggerManagerOptions {
+  router?: EventRouter;
   file?: string;
   now?: () => number;
   broker: AppTriggerBroker;
   /** Whether app events can work here at all, and why not. Checked on every loop, since access arrives late. */
   service: () => { available: true } | { available: false; reason: "self-hosted" | "unavailable" | "off" };
   connectedApps: () => Promise<ConnectedApps>;
+  canChooseEventThread?: (botId: string, threadId: string) => boolean;
   botState: (botId: string) => "ready" | "busy" | "missing";
+  /** The account ids of an app a bot may use, from its Access settings; undefined when it may use every account. */
+  accountLimit?: (botId: string, app: string) => string[] | undefined;
   runs: {
-    enqueue(input: { webhookId: string; webhookName: string; prompt: string; botId: string; runOn: RoutineRunOn; deliveryId: string; receivedAt: number; eventSource: "app"; sameConversation?: boolean }): { id: string };
-    merge(triggerId: string, eventId: string, sameConversation: boolean, merge: (prompt: string) => string | null): { id: string } | null;
+    enqueue(input: { webhookId: string; webhookName: string; prompt: string; botId: string; runOn: RoutineRunOn; deliveryId: string; receivedAt: number; eventSource: "app"; sameConversation?: boolean; resultsThreadId?: string }): { id: string };
+    merge(triggerId: string, eventId: string, sameConversation: boolean, merge: (prompt: string) => string | null, resultsThreadId?: string): { id: string } | null;
     receipt(triggerId: string, eventId: string): { id: string } | null;
     pending(triggerId: string): number;
     cancelQueued(triggerId: string, message: string): void;
@@ -80,12 +85,14 @@ const filterSchema = z.object({
 const skippedSchema = z.object({ day: z.string(), dailyLimit: z.number(), queueFull: z.number(), expired: z.number(), tooMany: z.number() });
 const dropCounts = z.record(z.string(), z.number());
 const storedSchema = z.object({
+  automationId: z.string().uuid().optional(),
   id: z.string().min(1),
   name: z.string(),
   prompt: z.string(),
   botId: z.string().min(1),
   runOn: z.enum(["maus", "cloud"]),
   enabled: z.boolean(),
+  verificationPending: z.boolean().optional(),
   app: z.string().min(1),
   appName: z.string(),
   event: z.string().min(1),
@@ -101,6 +108,8 @@ const storedSchema = z.object({
     z.object({ kind: z.literal("error"), text: z.string(), at: z.number() }),
   ]).optional().catch(undefined),
   sourceThreadId: z.string().optional(),
+  preferredThreadId: z.string().min(1).optional(),
+  lastReportedThreadId: z.string().min(1).optional(),
   sameConversation: z.boolean().optional().catch(undefined),
   received: z.number().int().nonnegative(),
   filtered: z.number().int().nonnegative(),
@@ -133,6 +142,7 @@ const fileSchema = z.object({
 });
 
 export interface AppTriggerInput {
+  automationId?: string;
   botId: string;
   name: string;
   prompt: string;
@@ -143,6 +153,7 @@ export interface AppTriggerInput {
   config?: Record<string, unknown>;
   runOn?: RoutineRunOn;
   enabled?: boolean;
+  verificationPending?: boolean;
   sourceThreadId?: string;
   sameConversation?: boolean;
   /** Another server's automation, made here under its own id. */
@@ -150,6 +161,7 @@ export interface AppTriggerInput {
 }
 
 export interface AppTriggerPatch {
+  preferredThreadId?: string | null;
   name?: string;
   prompt?: string;
   runOn?: RoutineRunOn;
@@ -163,6 +175,9 @@ export interface AppTriggerPatch {
 
 const utcDay = (at: number) => new Date(at).toISOString().slice(0, 10);
 const active = (status: string) => /^active$/i.test(status);
+const ACCOUNT_NOT_ALLOWED = "Its bot may no longer use this account. Allow it again under the bot's Access settings, or make the automation for an account the bot may use.";
+const QUEUED_RUN_REFUSED = "Its bot may no longer use this account, so this event's run did not start";
+const names = (accounts: Array<{ id: string; alias?: string }>) => accounts.map((account) => account.alias ?? account.id).join(", ");
 
 function cleanFilter(filter: AppTriggerFilter | null | undefined): AppTriggerFilter | undefined {
   if (!filter) return undefined;
@@ -211,6 +226,7 @@ export class AppTriggerManager {
   private abort = new AbortController();
   private nextReconcileAt = 0;
   private loop: Promise<void> | null = null;
+  private runVersion = 0;
   /** A deleted automation's service copy could not be removed yet; reconciliation removes it. */
   private releasePending = false;
 
@@ -219,7 +235,7 @@ export class AppTriggerManager {
     this.file = options.file ?? join(DATA_DIR, "app-triggers.json");
     this.now = options.now ?? Date.now;
     try {
-      const parsed = fileSchema.safeParse(JSON.parse(readFileSync(this.file, "utf8")));
+      const parsed = fileSchema.safeParse(readTriggerFile(this.file, "triggers"));
       if (!parsed.success) throw parsed.error;
       this.pollerId = parsed.data.pollerId;
       this.cursor = parsed.data.cursor;
@@ -271,12 +287,18 @@ export class AppTriggerManager {
     const type = await this.remote(() => this.options.broker.triggerType(input.event.trim()));
     if (!type) throw new AppTriggerError(`${input.event} is not an event OpenMausBot can watch. Call trigger_info action=events to see the events this app offers.`, 404);
     if (type.toolkit !== app) throw new AppTriggerError(`${type.slug} is a ${appLabel(type.toolkit)} event, not ${appLabel(app)}.`);
-    const account = await this.resolveAccount(app, input.account);
+    const account = await this.resolveAccount(input.botId, app, input.account);
     const filter = cleanFilter(input.filter);
     const config = triggerConfig(type, input.config ?? {}, filter);
     const now = this.now();
+    if (input.automationId !== undefined) {
+      if (!this.options.router || !z.string().uuid().safeParse(input.automationId).success || input.sameConversation) throw new AppTriggerError("Invalid app event code route");
+      if (!input.id) this.options.router.check(input.automationId, input.botId);
+    }
     const trigger: StoredTrigger = {
+      ...(input.automationId ? { automationId: input.automationId } : {}),
       id: input.id ?? randomUUID(), name, prompt, botId: input.botId, runOn: input.runOn ?? "maus", enabled: input.enabled ?? true,
+      ...(input.enabled === false && input.verificationPending === true ? { verificationPending: true } : {}),
       app, appName: appLabel(app), event: type.slug, eventName: type.name || type.slug, delivery: type.type === "poll" ? "poll" : "instant",
       accountId: account.id, ...(account.alias ? { accountLabel: account.alias } : {}), config, ...(filter ? { filter } : {}),
       remote: { state: "pending" }, ...(input.sourceThreadId ? { sourceThreadId: input.sourceThreadId } : {}),
@@ -284,12 +306,13 @@ export class AppTriggerManager {
       received: 0, filtered: 0, createdAt: now, updatedAt: now,
     };
     await this.exclusive(async () => {
+      if (this.triggers.some((candidate) => candidate.id === trigger.id)) throw new AppTriggerError("An automation with this id already exists.", 409);
       const duplicate = this.triggers.find((trigger) => trigger.enabled && trigger.botId === input.botId && trigger.event === type.slug &&
-        trigger.accountId === account.id && trigger.prompt === prompt && JSON.stringify(trigger.config) === JSON.stringify(config));
+        trigger.accountId === account.id && trigger.automationId === input.automationId && trigger.prompt === prompt && JSON.stringify(trigger.config) === JSON.stringify(config));
       if (duplicate) throw new AppTriggerError(`The same automation already exists (${duplicate.id}). Use trigger_info to review it, then change that one instead.`, 409);
       try {
         await this.bind(trigger);
-        if (!trigger.enabled) await this.applyEnabled(trigger.remote.triggerId);
+        await this.applyEnabled(trigger.remote.triggerId, trigger.enabled);
       } catch (error) {
         // Composio refused this config: nothing to save. Anything else is retried by reconciliation.
         if (error instanceof BrokerError && !error.transient && error.status !== 403) throw new AppTriggerError(error.message, 400);
@@ -311,9 +334,18 @@ export class AppTriggerManager {
       return (await this.update(record.id, { name: record.name, prompt: record.prompt, runOn: record.runOn, filter: record.filter ?? null, config,
         sameConversation: record.sameConversation === true }))!;
     }
-    return this.create({ id: record.id, botId: record.botId, name: record.name, prompt: record.prompt, app: record.app, event: record.event, account: record.accountId,
-      ...(record.filter ? { filter: record.filter } : {}), config, runOn: record.runOn, enabled: false, ...(record.sourceThreadId ? { sourceThreadId: record.sourceThreadId } : {}),
-      ...(record.sameConversation ? { sameConversation: true } : {}) });
+    try {
+      return await this.create({ id: record.id, automationId: record.automationId, botId: record.botId, name: record.name, prompt: record.prompt, app: record.app, event: record.event, account: record.accountId,
+        ...(record.filter ? { filter: record.filter } : {}), config, runOn: record.runOn, enabled: false, ...(record.sourceThreadId ? { sourceThreadId: record.sourceThreadId } : {}),
+        ...(record.sameConversation ? { sameConversation: true } : {}) });
+    } catch (error) {
+      // Another copy of the same move may have completed while this one validated its account and event.
+      if (error instanceof AppTriggerError && error.status === 409 && this.triggers.some((candidate) => candidate.id === record.id)) {
+        return (await this.update(record.id, { name: record.name, prompt: record.prompt, runOn: record.runOn, filter: record.filter ?? null, config,
+          sameConversation: record.sameConversation === true }))!;
+      }
+      throw error;
+    }
   }
 
   async update(id: string, patch: AppTriggerPatch, options: { protectInstructions?: boolean } = {}): Promise<AppTrigger | null> {
@@ -334,10 +366,16 @@ export class AppTriggerManager {
       config = triggerConfig(type, Object.fromEntries(Object.entries(base).filter(([, value]) => value !== undefined)), filter);
     }
     await this.exclusive(async () => {
+      if (trigger.verificationPending && patch.enabled === true) {
+        throw new AppTriggerError("Run Test in Automations and wait for the test event before turning this automation on.", 409);
+      }
       if (options.protectInstructions) {
         const refusal = instructionsUpdateRefusal(trigger.prompt, patch.prompt);
         if (refusal) throw new AppTriggerError(refusal, 409);
       }
+      if (patch.preferredThreadId && !this.options.canChooseEventThread?.(trigger.botId, patch.preferredThreadId)) throw new AppTriggerError("Choose an available conversation belonging to this bot");
+      if (patch.preferredThreadId) trigger.preferredThreadId = patch.preferredThreadId;
+      else if (patch.preferredThreadId === null) delete trigger.preferredThreadId;
       const previous = trigger.remote.triggerId;
       const previousConfig = JSON.stringify(trigger.config);
       Object.assign(trigger, {
@@ -359,7 +397,7 @@ export class AppTriggerManager {
           await this.bind(trigger);
           await this.release(previous);
         }
-        await this.applyEnabled(trigger.remote.triggerId);
+        if (Object.keys(patch).some((key) => key !== "preferredThreadId")) await this.applyEnabled(trigger.remote.triggerId);
       } catch (error) {
         this.markRemoteFailure(trigger, error);
       }
@@ -368,6 +406,19 @@ export class AppTriggerManager {
     this.emitTrigger(trigger);
     this.wake();
     return publicTrigger(trigger);
+  }
+
+  private resultsThreadId(trigger: AppTrigger): string | undefined {
+    const id = trigger.preferredThreadId ?? trigger.lastReportedThreadId;
+    return id && this.options.canChooseEventThread?.(trigger.botId, id) ? id : undefined;
+  }
+
+  rememberReport(id: string, botId: string, threadId: string): void {
+    const trigger = this.triggers.find((item) => item.id === id && item.botId === botId);
+    if (!trigger || trigger.lastReportedThreadId === threadId) return;
+    trigger.lastReportedThreadId = threadId;
+    this.save();
+    this.emitTrigger(trigger);
   }
 
   async remove(id: string): Promise<boolean> {
@@ -395,26 +446,34 @@ export class AppTriggerManager {
   /** Brings back one deleted in the last week, with its settings; the service copy is made again. */
   async restore(id: string): Promise<AppTrigger | null> {
     this.assertWritable();
-    const entry = this.deleted.find((candidate) => candidate.trigger.id === id && candidate.at >= this.now() - RESTORE_WINDOW_MS);
-    if (!entry || this.triggers.some((trigger) => trigger.id === id)) return null;
-    if (this.options.botState(entry.trigger.botId) === "missing") throw new AppTriggerError("The assigned bot no longer exists.", 410);
-    const trigger: StoredTrigger = { ...structuredClone(entry.trigger), remote: { state: "pending" }, updatedAt: this.now() };
-    await this.exclusive(async () => {
-      try { await this.bind(trigger); await this.applyEnabled(trigger.remote.triggerId); }
+    return this.exclusive(async () => {
+      const entry = this.deleted.find((candidate) => candidate.trigger.id === id && candidate.at >= this.now() - RESTORE_WINDOW_MS);
+      if (!entry || this.triggers.some((trigger) => trigger.id === id)) return null;
+      if (this.options.botState(entry.trigger.botId) === "missing") throw new AppTriggerError("The assigned bot no longer exists.", 410);
+      if (!this.botMayUse(entry.trigger.botId, entry.trigger.app, entry.trigger.accountId)) throw new AppTriggerError(ACCOUNT_NOT_ALLOWED, 403);
+      const trigger: StoredTrigger = { ...structuredClone(entry.trigger), remote: { state: "pending" }, updatedAt: this.now() };
+      try { await this.bind(trigger); await this.applyEnabled(trigger.remote.triggerId, trigger.enabled); }
       catch (error) { this.markRemoteFailure(trigger, error); }
       this.deleted = this.deleted.filter((candidate) => candidate !== entry);
       this.triggers.unshift(trigger);
       this.save();
+      this.emitTrigger(trigger);
+      this.wake();
+      return publicTrigger(trigger);
     });
-    this.emitTrigger(trigger);
-    this.wake();
-    return publicTrigger(trigger);
+  }
+
+  /** Why a queued run of this automation may not start now, checked as it starts: its bot lost the account since the event came in. */
+  runRefusal(id: string): string | null {
+    const trigger = this.triggers.find((candidate) => candidate.id === id);
+    return trigger && !this.botMayUse(trigger.botId, trigger.app, trigger.accountId) ? QUEUED_RUN_REFUSED : null;
   }
 
   /** A test event marked as one, sent through the service's real queue when the automation has its copy there. */
   async runNow(id: string): Promise<{ via: "service" | "here"; runId?: string } | null> {
     const trigger = this.triggers.find((candidate) => candidate.id === id);
     if (!trigger) return null;
+    if (!this.botMayUse(trigger.botId, trigger.app, trigger.accountId)) throw new AppTriggerError(ACCOUNT_NOT_ALLOWED, 403);
     const data = { omb_test: true, note: "A test run started from OpenMausBot." };
     if (trigger.remote.triggerId && trigger.remote.state === "active" && this.options.service().available) {
       try {
@@ -426,10 +485,12 @@ export class AppTriggerManager {
       }
     }
     const eventId = `test_${randomUUID()}`;
-    const run = this.options.runs.enqueue({
+    const run = trigger.automationId ? this.route(trigger, eventId, data, true) : this.options.runs.enqueue({
       webhookId: trigger.id, webhookName: trigger.name, botId: trigger.botId, runOn: trigger.runOn, deliveryId: eventId, receivedAt: this.now(),
-      eventSource: "app", sameConversation: trigger.sameConversation, prompt: eventPrompt(trigger.prompt, eventBlock(trigger, { id: eventId, receivedAt: this.now(), test: true, data })),
+      eventSource: "app", resultsThreadId: this.resultsThreadId(trigger), sameConversation: trigger.sameConversation, prompt: eventPrompt(trigger.prompt, eventBlock(trigger, { id: eventId, receivedAt: this.now(), test: true, data })),
     });
+    // A test that only ran here says nothing about the service's delivery, so the flag stays until `handle` sees the
+    // service's own test event.
     return { via: "here", runId: run.id };
   }
 
@@ -438,14 +499,16 @@ export class AppTriggerManager {
     this.stopped = false;
     this.abort = new AbortController();
     this.nextReconcileAt = 0;
-    this.loop = this.run().catch((error) => this.log(`app events stopped: ${error instanceof Error ? error.message : String(error)}`));
+    this.loop = this.run(++this.runVersion).catch((error) => this.log(`app events stopped: ${error instanceof Error ? error.message : String(error)}`));
   }
 
   async stop(): Promise<void> {
+    const loop = this.loop;
     this.stopped = true;
+    this.runVersion += 1;
     this.abort.abort();
-    await this.loop;
-    this.loop = null;
+    await loop;
+    if (this.loop === loop) this.loop = null;
   }
 
   /** Cuts the current wait short: a trigger changed, or access to the service arrived. */
@@ -487,6 +550,12 @@ export class AppTriggerManager {
     }
   }
 
+  private route(trigger: StoredTrigger, deliveryId: string, payload: unknown, test: boolean) {
+    if (!trigger.automationId || !this.options.router) throw new AppTriggerError("Code routing unavailable", 503);
+    return this.options.router.deliver(trigger.automationId, { source: "app", triggerId: trigger.id, botId: trigger.botId, deliveryId },
+      { triggerId: trigger.id, deliveryId, app: trigger.app, name: trigger.event, payload, test });
+  }
+
   private handle(event: BrokerEvent): void {
     if (event.kind === "account_expired") {
       const accountId = event.event.data?.connected_account_id;
@@ -499,12 +568,16 @@ export class AppTriggerManager {
     }
     const data = event.event.data ?? {};
     for (const trigger of this.bound(event.triggerId)) {
-      if (!trigger.enabled) {
+      if (!trigger.enabled && event.kind !== "test") {
         this.record(trigger, event, "skipped", { reason: "paused" });
         continue;
       }
       if (this.options.botState(trigger.botId) === "missing") {
         this.record(trigger, event, "rejected", { reason: "its bot was deleted" });
+        continue;
+      }
+      if (!this.botMayUse(trigger.botId, trigger.app, trigger.accountId)) {
+        this.record(trigger, event, "rejected", { reason: "its bot may no longer use this account" });
         continue;
       }
       if (!matchesFilter(trigger.app, trigger.filter, data)) {
@@ -517,8 +590,9 @@ export class AppTriggerManager {
         this.record(trigger, event, "duplicate", { runId: seen.id });
         continue;
       }
-      const block = eventBlock(trigger, { id: event.id, receivedAt: event.receivedAt, test: event.kind === "test", data });
-      const joined = this.options.runs.merge(trigger.id, event.id, trigger.sameConversation === true, (prompt) => mergeEventBlock(prompt, block));
+      const block = trigger.automationId ? "" : eventBlock(trigger, { id: event.id, receivedAt: event.receivedAt, test: event.kind === "test", data });
+      const resultsThreadId = this.resultsThreadId(trigger);
+      const joined = trigger.automationId ? null : this.options.runs.merge(trigger.id, event.id, trigger.sameConversation === true, (prompt) => mergeEventBlock(prompt, block), resultsThreadId);
       let runId = joined?.id;
       if (!runId) {
         if (this.options.runs.pending(trigger.id) >= DEFAULT_MAX_PENDING_RUNS) {
@@ -526,23 +600,35 @@ export class AppTriggerManager {
           this.record(trigger, event, "skipped", { reason: `it already had ${DEFAULT_MAX_PENDING_RUNS} runs waiting` });
           continue;
         }
-        runId = this.options.runs.enqueue({
+        if (trigger.automationId) {
+          try { runId = this.route(trigger, event.id, data, event.kind === "test").id; }
+          catch (error) {
+            const status = (error as {status?: number}).status;
+            if (status === 429 || !status || status >= 500) throw error;
+            this.record(trigger, event, "rejected", { reason: "Event or code automation unavailable" });
+            continue;
+          }
+        } else runId = this.options.runs.enqueue({
           webhookId: trigger.id, webhookName: trigger.name, prompt: eventPrompt(trigger.prompt, block), botId: trigger.botId,
           runOn: trigger.runOn, deliveryId: event.id, receivedAt: event.receivedAt, eventSource: "app",
-          sameConversation: trigger.sameConversation,
+          resultsThreadId, sameConversation: trigger.sameConversation,
         }).id;
       }
       trigger.received += 1;
       trigger.lastEventAt = event.receivedAt;
       trigger.lastRunId = runId;
+      if (event.kind === "test" && trigger.verificationPending) {
+        delete trigger.verificationPending;
+        trigger.updatedAt = this.now();
+      }
       if (trigger.problem?.kind === "reconnect" && event.kind === "message") delete trigger.problem;
       this.record(trigger, event, joined ? "joined" : "started", { runId });
     }
   }
 
-  private async run(): Promise<void> {
+  private async run(version: number): Promise<void> {
     let failures = 0;
-    while (!this.stopped) {
+    while (!this.stopped && version === this.runVersion) {
       const signal = this.abort.signal;
       try {
         if (this.options.service().available && this.now() >= this.nextReconcileAt && (this.triggers.length > 0 || this.releasePending)) {
@@ -552,6 +638,7 @@ export class AppTriggerManager {
             this.log(`reconciliation failed: ${error instanceof Error ? error.message : String(error)}`);
           });
         }
+        if (this.stopped || version !== this.runVersion) break;
         if (!this.pollable()) {
           await this.sleep(IDLE_CHECK_MS, signal);
           continue;
@@ -559,10 +646,10 @@ export class AppTriggerManager {
         await this.pollOnce(signal);
         failures = 0;
       } catch (error) {
-        if (this.stopped) break;
+        if (this.stopped || version !== this.runVersion) break;
         if (signal.aborted) continue;
         failures += 1;
-        const retry = error instanceof BrokerError && error.status === 409 && error.retryAfterS ? error.retryAfterS * 1000 : 0;
+        const retry = error instanceof BrokerError && (error.status === 409 || error.transient) && error.retryAfterS ? error.retryAfterS * 1000 : 0;
         await this.sleep(retry || Math.min(60_000, 1_000 * 2 ** Math.min(failures, 6)), this.abort.signal);
       }
     }
@@ -571,12 +658,13 @@ export class AppTriggerManager {
   /** One long-poll: acks everything handled so far (the cursor) and handles what comes back. */
   async pollOnce(signal?: AbortSignal, waitS = POLL_WAIT_S): Promise<number> {
     const { events, cursor } = await this.options.broker.poll({ after: this.cursor, waitS, poller: this.pollerId, signal });
+    if (signal?.aborted) return 0;
     if (events.length || cursor > this.cursor) this.receive(events, cursor);
     return events.length;
   }
 
   private pollable(): boolean {
-    return this.options.service().available && this.triggers.some((trigger) => trigger.enabled && trigger.remote.triggerId);
+    return this.options.service().available && this.triggers.some((trigger) => trigger.remote.triggerId && (trigger.enabled || trigger.verificationPending));
   }
 
   private async reconcileNow(): Promise<void> {
@@ -622,6 +710,8 @@ export class AppTriggerManager {
   private async reconcileOne(trigger: StoredTrigger, bindings: Map<string, BrokerInventory["triggers"][number]>, accounts: ConnectedApps | null): Promise<void> {
     // Its bot is gone: paused here, so Composio stops sending what no one would run.
     if (trigger.enabled && this.options.botState(trigger.botId) === "missing") trigger.enabled = false;
+    const allowed = this.botMayUse(trigger.botId, trigger.app, trigger.accountId);
+    if (!allowed) this.options.runs.cancelQueued(trigger.id, QUEUED_RUN_REFUSED);
     const account = accounts?.[trigger.app]?.accounts.find((candidate) => candidate.id === trigger.accountId);
     if (accounts && (!account || !active(account.status))) {
       if (trigger.problem?.kind !== "reconnect") trigger.problem = { kind: "reconnect", at: this.now() };
@@ -636,7 +726,9 @@ export class AppTriggerManager {
       return;
     }
     trigger.remote = { triggerId: binding.triggerId, state: "active", syncedAt: this.now() };
-    if (trigger.problem?.kind === "error") delete trigger.problem;
+    // Kept, not re-stamped, while the account stays off the bot's list, so each pass does not announce it again.
+    if (trigger.problem?.kind === "error" && (allowed || trigger.problem.text !== ACCOUNT_NOT_ALLOWED)) delete trigger.problem;
+    if (!allowed && !trigger.problem) trigger.problem = { kind: "error", text: ACCOUNT_NOT_ALLOWED, at: this.now() };
   }
 
   /** The service's drop counts never reset; today's share is what grew since the UTC day began. */
@@ -660,7 +752,11 @@ export class AppTriggerManager {
     trigger.skipped = { ...current, [reason]: current[reason] + 1 };
   }
 
-  private async resolveAccount(app: string, wanted: string | undefined): Promise<{ id: string; alias?: string }> {
+  private botMayUse(botId: string, app: string, accountId: string): boolean {
+    return this.options.accountLimit?.(botId, app)?.includes(accountId) ?? true;
+  }
+
+  private async resolveAccount(botId: string, app: string, wanted: string | undefined): Promise<{ id: string; alias?: string }> {
     let apps: ConnectedApps;
     try {
       apps = await this.options.connectedApps();
@@ -670,16 +766,22 @@ export class AppTriggerManager {
     const accounts = (apps[app]?.accounts ?? []).filter((account) => active(account.status));
     const label = appLabel(app);
     if (!accounts.length) throw new AppTriggerError(`${label} is not connected. Ask the person to connect ${label} first (COMPOSIO_MANAGE_CONNECTIONS shows them a card for it), then create the automation.`, 409);
+    const allowed = accounts.filter((account) => this.botMayUse(botId, app, account.id));
+    const refusal = () => new AppTriggerError(allowed.length
+      ? `This bot may use only ${names(allowed)} in ${label}. Watch one of those, or ask the person to allow another account under the bot's Access settings.`
+      : `This bot may use none of the connected ${label} accounts. Ask the person to allow one under the bot's Access settings.`, 403);
     if (wanted?.trim()) {
       const key = wanted.trim().toLowerCase();
       const match = accounts.find((account) => account.id === wanted.trim() || account.alias?.toLowerCase() === key);
-      if (!match) throw new AppTriggerError(`No connected ${label} account is called ${wanted}. The accounts are: ${accounts.map((account) => account.alias ?? account.id).join(", ")}.`);
+      if (!match) throw allowed.length < accounts.length ? refusal() : new AppTriggerError(`No connected ${label} account is called ${wanted}. The accounts are: ${names(accounts)}.`);
+      if (!allowed.includes(match)) throw refusal();
       return match;
     }
-    if (accounts.length > 1) {
-      throw new AppTriggerError(`The person has ${accounts.length} ${label} accounts (${accounts.map((account) => account.alias ?? account.id).join(", ")}). Ask which one, then pass account.`);
+    if (!allowed.length) throw refusal();
+    if (allowed.length > 1) {
+      throw new AppTriggerError(`${allowed.length === accounts.length ? "The person has" : "This bot may use"} ${allowed.length} ${label} accounts (${names(allowed)}). Ask which one, then pass account.`);
     }
-    return accounts[0]!;
+    return allowed[0]!;
   }
 
   private async bind(trigger: StoredTrigger): Promise<void> {
@@ -691,7 +793,11 @@ export class AppTriggerManager {
 
   /** Several automations with the same settings share one service copy; it goes only when the last one does. */
   private async release(triggerId: string | undefined): Promise<void> {
-    if (!triggerId || this.triggers.some((trigger) => trigger.remote.triggerId === triggerId)) return;
+    if (!triggerId) return;
+    if (this.triggers.some((trigger) => trigger.remote.triggerId === triggerId)) {
+      await this.applyEnabled(triggerId);
+      return;
+    }
     if (this.serviceOutOfReach()) {
       this.releasePending = true;
       return;
@@ -699,8 +805,9 @@ export class AppTriggerManager {
     await this.options.broker.remove(triggerId);
   }
 
-  private async applyEnabled(triggerId: string | undefined): Promise<void> {
-    if (triggerId && !this.serviceOutOfReach()) await this.options.broker.setEnabled(triggerId, this.wantsEnabled(triggerId));
+  /** A new or restored automation is not in this.triggers yet when its binding is configured. */
+  private async applyEnabled(triggerId: string | undefined, alsoEnabled = false): Promise<void> {
+    if (triggerId && !this.serviceOutOfReach()) await this.options.broker.setEnabled(triggerId, alsoEnabled || this.wantsEnabled(triggerId));
   }
 
   /** The owner's own key, or the service switched off. A service merely not reached yet still gets its calls and retries. */
@@ -710,7 +817,7 @@ export class AppTriggerManager {
   }
 
   private wantsEnabled(triggerId: string): boolean {
-    return this.triggers.some((trigger) => trigger.remote.triggerId === triggerId && trigger.enabled);
+    return this.triggers.some((trigger) => trigger.remote.triggerId === triggerId && trigger.enabled && this.botMayUse(trigger.botId, trigger.app, trigger.accountId));
   }
 
   private markRemoteFailure(trigger: StoredTrigger, error: unknown): void {
@@ -796,9 +903,9 @@ export class AppTriggerManager {
   private save(overrides: { cursor?: number } = {}): void {
     if (this.unreadable) return;
     mkdirSync(dirname(this.file), { recursive: true });
-    writeFileAtomic(this.file, JSON.stringify({
+    writeTriggerFile(this.file, "triggers", {
       version: 1, pollerId: this.pollerId, cursor: overrides.cursor ?? this.cursor, triggers: this.triggers, attempts: this.attemptLog, deleted: this.deleted,
-    } satisfies z.input<typeof fileSchema>, null, 2), { mode: 0o600 });
+    } satisfies z.input<typeof fileSchema>);
   }
 }
 

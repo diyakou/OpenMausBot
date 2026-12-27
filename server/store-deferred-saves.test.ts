@@ -30,6 +30,26 @@ describe("what bots.json holds, and when", () => {
     store.patchTask(botId, threadId, { unread: true }, { turnEnd: true });
   }
 
+  it("reopens an archived conversation only for a fresh ask after the archive", () => {
+    const store = new Store(selection);
+    const { id, threadId } = store.createBot({ name: "Orbit" }, { seedMessages: false });
+    store.setTaskClosedBy(id, threadId, { botId: "chief", name: "Chief", at: 10 });
+    store.patchTask(id, threadId, { archivedAt: 20 });
+    store.setTaskAskedAt(id, threadId, 15, { reopen: true });
+    store.setTaskAskedAt(id, threadId, 25);
+    expect(store.taskByThread(id, threadId)?.archivedAt).toBe(20);
+    store.setTaskAskedAt(id, threadId, 30, { reopen: true });
+    const saved = onDisk(id).tasks!.find((task) => task.threadId === threadId)!;
+    expect(saved.askedAt).toBe(30);
+    expect(saved.archivedAt).toBeUndefined();
+    expect(saved.closedBy).toBeUndefined();
+    store.patchTask(id, threadId, { archivedAt: 40 });
+    store.setTaskAskedAt(id, threadId, 30, { reopen: true });
+    expect(store.taskByThread(id, threadId)?.archivedAt).toBe(40);
+    store.setTaskAskedAt(id, threadId, 40, { reopen: true });
+    expect(store.taskByThread(id, threadId)).toMatchObject({ askedAt: 40, archivedAt: 40 });
+  });
+
   it("writes the harmless end-of-turn changes once, a bounded moment later, however many turns end together", async () => {
     const store = new Store(selection);
     const bots = Array.from({ length: 6 }, (_, i) => store.createBot({ name: `Bot ${i}` }, { seedMessages: false }));
@@ -82,7 +102,9 @@ describe("what bots.json holds, and when", () => {
       const saved = onDisk(bot.id);
       check(saved);
       expect(task(saved).usage, `${what}: the waiting changes ride along`).toMatchObject({ turns: n + 1 });
-      expect(waitingSaves(), `${what}: nothing is left waiting`).toBe(0);
+      const now = written();
+      flushLaterSaves();
+      expect(written(), `${what}: nothing is left waiting`).toBe(now);
     });
   });
 
@@ -91,7 +113,9 @@ describe("what bots.json holds, and when", () => {
     const bot = store.createBot({ name: "Maus" }, { seedMessages: false });
     store.patchTask(bot.id, bot.threadId, { snoozedUntil: 0 });
     store.patchTask(bot.id, bot.threadId, { unread: true });
-    expect(waitingSaves()).toBe(0);
+    const now = written();
+    flushLaterSaves();
+    expect(written(), "nothing of it was left waiting").toBe(now);
     const task = onDisk(bot.id).tasks!.find((candidate) => candidate.threadId === bot.threadId)!;
     expect(task.unread).toBe(true);
     expect(task.snoozedUntil).toBeUndefined();

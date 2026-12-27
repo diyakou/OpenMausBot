@@ -1,5 +1,5 @@
 import { userError, type UserError } from "../user-errors.ts";
-import { withMcpSignIn, type McpOAuthManager } from "../mcp-oauth.ts";
+import { signInTokenOf, withMcpSignIn, type McpOAuthManager } from "../mcp-oauth.ts";
 import { brokeredServer, type BrokerPath } from "../bot-box/broker-probe.ts";
 import { probeMcpServer, sendsCredentials, type McpProbeOptions, type McpProbeResult } from "../mcp-probe.ts";
 import { isRemoteMcpServer, mcpServerLimitError, mcpServerNotFound, parseStoredMcpServer, type McpRunsOn, type StoredMcpServer, type StoredRemoteMcpServer } from "../mcp-registry.ts";
@@ -16,7 +16,7 @@ export interface McpConfigDeps {
   cfg: Pick<AppConfig, "mcpServers" | "postiz">;
   sessions: Pick<SessionRegistry, "isLive">;
   mcpOAuth: McpOAuthManager;
-  teamConnections: Pick<TeamConnectionsHost, "personMcp" | "people">;
+  teamConnections: Pick<TeamConnectionsHost, "personMcp" | "people"> & Partial<Pick<TeamConnectionsHost, "serverAdded">>;
   cloudHome: Pick<CloudHomeConfig, "publicOrigin"> | null;
   fallbackPublicUrl: string | null;
   mcpConfigBusy: BusyFlag;
@@ -150,6 +150,7 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
       if (refusal) return refusal;
       if (keys) deps.keys?.grant(name, keys);
       persistMcpServers({ ...current, [name]: server });
+      deps.teamConnections.serverAdded?.(name, server);
       appCatalog?.serverChanged(name);
       health?.changed(name);
       deps.connectionsChanged?.("added");
@@ -172,6 +173,7 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
       const blocked = names.filter((name) => mcpPolicyRefusal(name, servers[name] as object));
       if (blocked.length) return { status: 403, error: `${mcpPolicyRefusal(blocked[0]!, servers[blocked[0]!] as object)} Not approved: ${blocked.join(", ")}.`, code: "managed_policy" };
       persistMcpServers({ ...current, ...servers });
+      for (const name of names) deps.teamConnections.serverAdded?.(name, servers[name]!);
       deps.connectionsChanged?.("added");
       return announced({ status: 201, body: { ...mcpServerResponse(), added: names } });
     }),
@@ -254,11 +256,11 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
         let target = parsed.server;
         let oauth = mcpOAuth;
         const personal = deps.teamConnections.personMcp().includes(name);
-        if (personal && isRemoteMcpServer(target) && !target.oauth && Object.keys(target.headers).length > 0) {
-          const own = person?.(target.url);
-          if (!own) return { status: 403, ...userError("serverError.mcp.testSignInFirst") };
-          oauth = own.oauth;
-          target = { ...target, headers: own.key ? { [own.key.header]: own.key.value } : {} };
+        if (personal && isRemoteMcpServer(target)) {
+          const own = person?.(target.url), takesKey = !target.oauth && Object.keys(target.headers).length > 0;
+          if (!own && takesKey) return { status: 403, ...userError("serverError.mcp.testSignInFirst") };
+          if (own) oauth = own.oauth;
+          if (own?.key || takesKey) target = { ...target, headers: own?.key ? { [own.key.header]: own.key.value } : {} };
         } else if (!personal && isRemoteMcpServer(target)) {
           target = { ...target, headers: { ...target.headers, ...postizKeyHeaders(cfg.postiz, name, target) } };
         }
@@ -280,13 +282,34 @@ export function createMcpConfig(deps: McpConfigDeps & { changed(): void }): McpC
         }
         const options = { tryReadOnlyTool: true, ...(personal ? {} : appCatalog?.probeOptions(name, cataloged) ?? {}), ...(asBot ? { asBot } : isRemoteMcpServer(target) ? {} : { asBot: deps.probeAs?.(target) ?? {} }) };
         const viaBots = isRemoteMcpServer(target) ? deps.botsPath?.() ?? null : null;
-        const result = viaBots && isRemoteMcpServer(target)
-          ? await probeAsBots(viaBots, name, target, signal, options)
-          : await probeMcpServer(target, undefined, signal, options);
-        if (!result.ok && result.auth === "required" && isRemoteMcpServer(target)) {
+        const probe = (server: typeof target) => viaBots && isRemoteMcpServer(server)
+          ? probeAsBots(viaBots, name, server, signal, options)
+          : probeMcpServer(server, undefined, signal, options);
+        let result = await probe(target);
+        const refused = () => !result.ok && result.auth === "required";
+        let freshBearerRefused = false;
+        if (refused() && isRemoteMcpServer(target)) {
           // Only a Bearer we sent and the server refused drops the sign-in; a probe that sent none must not sign anyone out.
-          if (sentSignIn) oauth.markNeedsSignIn(name, target.url);
-          else oauth.requireSignIn(name, target.url);
+          // A refused Bearer is renewed first, as on a real call: a server can end an access token before the expiry it gave.
+          // Twice at most: the first refusal may only find that a renewal under way had replaced the Bearer already.
+          for (let tries = 0; sentSignIn && refused() && tries < 2; tries++) {
+            const refusal = await oauth.tokenRefused(name, target.url, signInTokenOf(target.headers));
+            freshBearerRefused = refusal === "again" && tries > 0;
+            const renewed = refusal === "refreshed" ? (await withMcpSignIn({ [name]: target }, oauth))[name] : undefined;
+            if (!renewed) break;
+            target = { ...renewed, enabled: target.enabled } as typeof target;
+            result = await probe(target);
+            freshBearerRefused = refused() && tries > 0;
+          }
+          if (!sentSignIn) oauth.requireSignIn(name, target.url);
+          // Google refuses a fresh token when its app was not made for an AI agent: signing in again would not help, and
+          // the sign-in serves every Google service, so it stays and the Google card says what to change.
+          else if (freshBearerRefused && !oauth.isGoogleService(name, target.url)) oauth.markNeedsSignIn(name, target.url);
+        }
+        // A Bearer renewed after the refusal and refused again is the app's refusal, and a probe that worked clears it. A
+        // Test inside the renewal cooldown sent the same Bearer again, so it says nothing either way and keeps what is known.
+        if (sentSignIn && isRemoteMcpServer(target) && oauth.isGoogleService(name, target.url) && (freshBearerRefused || result.ok)) {
+          oauth.noteRefused(name, target.url, freshBearerRefused);
         }
         return { status: 200, body: result };
       } finally {

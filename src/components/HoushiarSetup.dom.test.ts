@@ -6,7 +6,7 @@ import { setLocale } from "@/lib/i18n";
 import { ApiError } from "@/state/api";
 
 const fixture = vi.hoisted(() => ({ api: vi.fn(), dispatch: vi.fn(), instances: [] as unknown[] }));
-vi.mock("@/state/store", () => ({ api: fixture.api, useStore: () => ({ state: { instances: fixture.instances }, dispatch: fixture.dispatch }) }));
+vi.mock("@/state/store", async () => ({ StoreContext: (await import("@/state/store-context")).StoreContext, api: fixture.api, useStore: () => ({ state: { instances: fixture.instances }, dispatch: fixture.dispatch }) }));
 import { HoushiarSetup } from "./HoushiarSetup";
 
 let container: HTMLDivElement;
@@ -76,7 +76,7 @@ it("shows the missing CLI reason instead of a connected status", async () => {
     instanceId: "houshiar", driverKind: "claudeAgent", displayName: "Houshiar", access: "api",
     snapshot: { state: "unavailable", reason: "`claude` CLI not found" },
     models: { options: [{ id: "auto" }] },
-    install: { command: { win32: "npm install -g @anthropic-ai/claude-code" } },
+    install: { platform: "win32", command: { win32: "npm install -g @anthropic-ai/claude-code" } },
   }];
   await act(async () => { root.render(createElement(HoushiarSetup)); });
   expect(container.textContent).toContain("CLI not found");

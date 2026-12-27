@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { z } from "zod";
 
 import { writeFileAtomic } from "./atomic.ts";
+import { cloudSignedTimestamp } from "./cloud-clock.ts";
 
 /** On the Admin; must match openmaus-cloud's TEAM_SLACK_REPORT_PATH. */
 export const TEAM_SLACK_REPORT_PATH = "/api/cloud/machines/slack";
@@ -31,17 +32,23 @@ const slackId = z.string().regex(/^[A-Z0-9]{1,32}$/), slackTs = z.string().regex
 // oxlint-disable-next-line no-control-regex
 const plainName = z.string().trim().min(1).max(80).regex(/^[^\x00-\x1f\x7f]+$/);
 
-/** POST /api/slack/team/messages. `slack` says where the message was written, for the conversation's title only: it is
- * never authority. `channelName` is additive: the Admin may send the channel's name, shown as "#name". */
-export const teamSlackMessageSchema = z.object({
-  v: z.literal(1),
+const message = z.object({
   id: z.uuid(),
   audience: z.enum(["team", "member"]),
   bot: z.union([z.object({ id: z.string().regex(/^[\w-]{1,200}$/) }).strict(), z.object({ name: plainName }).strict(), z.object({ default: z.literal(true) }).strict()]),
   conversationId: z.string().regex(/^[\w-]{1,128}$/).nullable(),
   text: z.string().min(1).max(12_000),
-  slack: z.object({ workspace: slackId, channel: slackId, threadTs: slackTs, messageTs: slackTs, user: slackId, channelName: plainName.optional() }).optional(),
 });
+const slack = z.object({ workspace: slackId, channel: slackId, threadTs: slackTs, messageTs: slackTs, user: slackId, channelName: plainName.optional() }).optional();
+const msteams = z.object({ scope: z.enum(["channel", "personal"]), channelName: plainName.optional(), teamName: plainName.optional() }).strict();
+
+// Source names are for titles only. A channel must never select a member's private audience.
+export const teamSlackMessageSchema = z.union([
+  message.extend({ v: z.literal(1), slack }),
+  message.extend({ v: z.literal(2), platform: z.literal("slack"), slack }).strict(),
+  message.extend({ v: z.literal(2), platform: z.literal("msteams"), msteams }).strict()
+    .refine((input) => (input.msteams.scope === "channel") === (input.audience === "team")),
+]);
 export type TeamSlackMessage = z.infer<typeof teamSlackMessageSchema>;
 
 /** A bot as this Cloud names it for Slack. No picture: a bot's picture is served to signed-in members only. */
@@ -157,7 +164,7 @@ export function createTeamSlackReporter(options: { machineId: string; adminOrigi
   return async (report: TeamSlackReport): Promise<TeamSlackReportOutcome> => {
     const fetcher = options.fetchImpl ?? globalThis.fetch;
     const body = JSON.stringify({ v: 1, ...report });
-    const timestamp = String(Math.floor(now() / 1000)), nonce = randomBytes(18).toString("base64url");
+    const timestamp = cloudSignedTimestamp(now()), nonce = randomBytes(18).toString("base64url");
     let response: Response;
     try {
       response = await fetcher(`${options.adminOrigin}${TEAM_SLACK_REPORT_PATH}`, { method: "POST", redirect: "error", cache: "no-store", body, signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), headers: {

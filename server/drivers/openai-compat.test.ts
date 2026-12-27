@@ -1,8 +1,15 @@
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { recordEvents } from "../testing/events.ts";
 import { buildTurnContext, replaysNatively } from "../turn-context.ts";
 import { instanceConfigs } from "../config.ts";
-import { OpenAICompatDriver } from "./openai-compat.ts";
+import { forgetKey, noteKeyRejected } from "../key-rejections.ts";
+import { BUNDLED_MODEL_MANIFEST } from "../model-manifest/bundled.ts";
+import { fastModelFor } from "../turn-route.ts";
+import { OpenAICompatDriver, servesLocalModel } from "./openai-compat.ts";
 import { flushNativeLogs } from "./native.ts";
 
 describe("OpenAICompatDriver", () => {
@@ -107,13 +114,68 @@ describe("OpenAICompatDriver", () => {
         environment: { OPENAI_COMPAT_API_KEY: "workspace-key" },
       });
       expect((await inst.snapshot()).state).toBe("unavailable");
-      expect(inst.models.default).toBe("gpt-5");
+      expect(inst.models.default).toBe("gpt-6.2-sol");
       await inst.dispose();
       expect(OpenAICompatDriver.decodeConfig({ apiKeyEnv: "GROQ_KEY" }).model).toBe("meta-llama/llama-3.3-70b-instruct");
     } finally {
       if (before === undefined) delete process.env.OPENAI_COMPAT_MODEL;
       else process.env.OPENAI_COMPAT_MODEL = before;
     }
+  });
+
+  it.each([
+    ["OpenAI's own address", "https://api.openai.com/v1", "gpt-6.2-sol"],
+    ["another provider's address, which may serve it still", "https://llm.example.test/v1", "gpt-5"],
+  ])("offers a connection's saved model, or its replacement once OpenAI shut it down, at %s", async (_what, url, offered) => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 403 })));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "api-1", displayName: "api", enabled: true, environment: {},
+      config: OpenAICompatDriver.decodeConfig({ url, key: "synthetic-fixture-key", model: "gpt-5", provider: "" }),
+    });
+    try {
+      await inst.refreshModels?.();
+      expect(inst.models.default).toBe(offered);
+      expect(inst.models.options.map((option) => option.id)).toContain(offered);
+      expect(inst.models.options.some((option) => option.id === "gpt-5")).toBe(offered === "gpt-5");
+    } finally {
+      await inst.dispose();
+    }
+  });
+
+  it("keeps an added server at its own address off the workspace model and provider", () => {
+    process.env.OPENAI_COMPAT_URL = "https://first.example.test/v1";
+    const saved = { model: process.env.OPENAI_COMPAT_MODEL, provider: process.env.OPENAI_COMPAT_PROVIDER };
+    process.env.OPENAI_COMPAT_MODEL = "fugu";
+    process.env.OPENAI_COMPAT_PROVIDER = "first-provider";
+    try {
+      const added = OpenAICompatDriver.decodeConfig({ url: "http://127.0.0.1:1234/v1", key: "fixture-added", catalog: "lmstudio" });
+      expect(added.model).toBeUndefined();
+      expect(added.provider).toBeUndefined();
+      const sameHost = OpenAICompatDriver.decodeConfig({ url: "https://first.example.test/v1/", key: "fixture-same" });
+      expect(sameHost).toMatchObject({ model: "fugu", provider: "first-provider" });
+      expect(OpenAICompatDriver.decodeConfig({})).toMatchObject({ url: "https://first.example.test/v1", model: "fugu", provider: "first-provider" });
+    } finally {
+      for (const [name, value] of [["OPENAI_COMPAT_MODEL", saved.model], ["OPENAI_COMPAT_PROVIDER", saved.provider]] as const) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  });
+
+  it("offers no model OpenAI has shut down when the key can't list models", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => new Response(null, { status: 403 })));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "openai", displayName: "OpenAI", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({ url: "https://api.openai.com/v1", apiKeyEnv: "OMB_OPENAI_API_KEY", catalog: "openai" }),
+      environment: { OMB_OPENAI_API_KEY: "sk-fixture" },
+    });
+    await inst.refreshModels?.();
+    const listed = inst.models.options.map((option) => option.id);
+    expect(listed).toContain(inst.models.default);
+    const retired = BUNDLED_MODEL_MANIFEST.retired!.flatMap((row) => row.models);
+    expect(listed.filter((id) => retired.includes(id))).toEqual([]);
+    expect(fastModelFor(inst.models, inst.models.default)).toBe("gpt-6-luna");
+    await inst.dispose();
   });
 
   it("lists only OpenAI's chat models, newest first", async () => {
@@ -134,6 +196,48 @@ describe("OpenAICompatDriver", () => {
     await vi.waitFor(() => expect(inst.models.options.map((option) => option.id)).toEqual(["gpt-5", "o3", "gpt-4.1"]));
     expect(inst.models.options.every((option) => !option.custom)).toBe(true);
     await inst.dispose();
+  });
+
+  it.each(["https://api.z.ai/api/paas/v4", "https://open.bigmodel.cn/api/paas/v4"])("discovers GLM models when the %s setup joins the first catalog read", async (url) => {
+    let respond!: (response: Response) => void;
+    const response = new Promise<Response>((resolve) => { respond = resolve; });
+    const fetchMock = vi.fn(() => response);
+    vi.stubGlobal("fetch", fetchMock);
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "openai-compat-glm", displayName: "GLM", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({ url, key: "glm-test-key" }), environment: {},
+    });
+    try {
+      expect(instance.models.options).toEqual([]);
+      const firstList = instance.refreshModels?.();
+      respond(Response.json({ data: [{ id: "glm-5.3" }, { id: "glm-4.6" }] }));
+      await firstList;
+      expect(fetchMock).toHaveBeenCalledExactlyOnceWith(`${url}/models`, expect.objectContaining({ headers: { authorization: "Bearer glm-test-key" } }));
+      expect(instance.models).toMatchObject({ default: "glm-5.3", options: [{ id: "glm-5.3" }, { id: "glm-4.6" }] });
+      expect(instance.models.options.every((option) => !option.custom)).toBe(true);
+    } finally {
+      await instance.dispose();
+    }
+  });
+
+  it("retries a failed GLM discovery when setup is awaiting an explicit refresh", async () => {
+    let respond!: (response: Response) => void;
+    const first = new Promise<Response>((resolve) => { respond = resolve; });
+    const fetchMock = vi.fn().mockReturnValueOnce(first).mockResolvedValueOnce(Response.json({ data: [{ id: "glm-5.3" }] }));
+    vi.stubGlobal("fetch", fetchMock);
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "glm", displayName: "GLM", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({ url: "https://api.z.ai/api/paas/v4", key: "test" }), environment: {},
+    });
+    try {
+      const refreshed = instance.refreshModels?.();
+      respond(new Response(null, { status: 503 }));
+      await refreshed;
+      expect(instance.models.options.map((option) => option.id)).toEqual(["glm-5.3"]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      await instance.dispose();
+    }
   });
 
   it("lists Gemini's chat models by their plain IDs", async () => {
@@ -157,6 +261,42 @@ describe("OpenAICompatDriver", () => {
     await inst.dispose();
   });
 
+  it("sends an attached video to Gemini as the clip itself, and to no other server", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "omb-gemini-video-"));
+    const clip = join(dir, "clip.mp4");
+    writeFileSync(clip, Buffer.from("00000018667479706d703432", "hex"));
+    const bodies: string[] = [];
+    vi.stubGlobal("fetch", vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+      if (String(input).endsWith("/models")) return Response.json({ data: [{ id: "models/gemini-2.5-flash" }] });
+      bodies.push(String(init?.body));
+      return new Response('data: {"choices":[{"index":0,"delta":{"content":"seen"},"finish_reason":"stop"}]}\n\n', { headers: { "content-type": "text/event-stream" } });
+    }));
+    const gemini = await OpenAICompatDriver.create({
+      instanceId: "gemini-video", displayName: "Google Gemini", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({ url: "https://generativelanguage.googleapis.com/v1beta/openai", key: "gemini-fixture" }),
+      environment: {},
+    });
+    const proxy = await OpenAICompatDriver.create({
+      instanceId: "proxy-video", displayName: "Proxy", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({ url: "https://llm.example.com/v1", key: "sk-fixture" }), environment: {},
+    });
+    try {
+      expect(gemini.adapter.capabilities.nativeVideoBytes).toBeGreaterThan(0);
+      expect(proxy.adapter.capabilities.nativeVideoBytes).toBeUndefined();
+      const recorder = recordEvents(gemini.adapter);
+      await gemini.adapter.sendTurn({ threadId: "video", text: "What happens in this clip?", model: "gemini-2.5-flash",
+        videos: [{ path: clip, mime: "video/mp4", bytes: 12 }] });
+      await recorder.until((event) => event.type === "turn.completed");
+      recorder.stop();
+      const content = JSON.parse(bodies[0]!).messages.at(-1).content;
+      expect(content).toContainEqual({ type: "image_url", image_url: { url: `data:video/mp4;base64,${readFileSync(clip).toString("base64")}` } });
+    } finally {
+      await gemini.dispose();
+      await proxy.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps other servers' model IDs as they list them", async () => {
     vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [{ id: "models/gemini-2.5-pro" }, { id: "text-embedding-3-small" }] })));
     const inst = await OpenAICompatDriver.create({
@@ -165,19 +305,6 @@ describe("OpenAICompatDriver", () => {
       environment: {},
     });
     await vi.waitFor(() => expect(inst.models.options.map((option) => option.id)).toEqual(["models/gemini-2.5-pro", "text-embedding-3-small"]));
-    await inst.dispose();
-  });
-
-  it("reports unavailable without an API key", async () => {
-    const inst = await OpenAICompatDriver.create({
-      instanceId: "test-1",
-      displayName: "Free",
-      enabled: true,
-      config: { url: "https://openrouter.ai/api/v1", apiKeyEnv: "OPENAI_COMPAT_API_KEY" },
-      environment: {},
-    });
-    const snap = await inst.snapshot();
-    expect(snap.state).toBe("unavailable");
     await inst.dispose();
   });
 
@@ -334,8 +461,8 @@ describe("OpenAICompatDriver", () => {
     expect(inst.models).toEqual({
       default: "vendor/model-a",
       options: [
-        { id: "vendor/model-a", label: "Model A", custom: true },
-        { id: "vendor/model-b", label: "vendor/model-b", custom: true },
+        { id: "vendor/model-a", label: "Model A", custom: true, variants: ["low", "medium", "high", "xhigh", "max"].map((id) => ({ id, label: id })) },
+        { id: "vendor/model-b", label: "vendor/model-b", custom: true, variants: ["low", "medium", "high", "xhigh", "max"].map((id) => ({ id, label: id })) },
       ],
     });
     await inst.dispose();
@@ -955,10 +1082,9 @@ describe("OpenAICompatDriver", () => {
       await done();
     });
 
-    it("leaves automatic recall out of the replay and keeps the added bytes bounded", async () => {
+    it("replays each turn's automatic recall and changing context as sent, so every request starts with the last", async () => {
       const { send, done } = await fixture();
       const transcript: Array<{ role: "user" | "assistant"; text: string }> = [];
-      const bytes = (messages: any[]) => Buffer.byteLength(JSON.stringify(messages));
       let previous: any[] = [];
       for (let turn = 0; turn < 20; turn++) {
         const minute = String(turn).padStart(2, "0");
@@ -971,10 +1097,7 @@ describe("OpenAICompatDriver", () => {
           transcript: [...transcript],
         });
         expect(messages.at(-1).content).toContain(recalled);
-        if (turn > 0) expect(messages.slice(0, previous.length - 1)).toEqual(previous.slice(0, -1));
-        for (const message of messages.slice(1, -1)) expect(message.content).not.toContain("<recalled");
-        const stored = [{ role: "system", content: "Standing rules." }, ...transcript.map((m) => ({ role: m.role, content: m.text }))];
-        expect(bytes(messages.slice(0, -1)) - bytes(stored)).toBeLessThanOrEqual(24_000 + 2_000);
+        if (turn > 0) expect(messages.slice(0, previous.length)).toEqual(previous);
         previous = messages;
         transcript.push({ role: "user", text: typed }, { role: "assistant", text: "hi" });
       }
@@ -1243,7 +1366,7 @@ describe("OpenAICompatDriver", () => {
       const item = recorder.events.find((e) => e.type === "item.completed");
       expect(item).toMatchObject({ text: "start middle end" });
       // The native log's flush timer is shared across tests and pending only sometimes; it is not the idle timer.
-      flushNativeLogs();
+      await flushNativeLogs();
       expect(vi.getTimerCount()).toBe(0);
 
       recorder.stop();
@@ -1284,6 +1407,54 @@ it("openai-compat preserves an explicit tools-off connection and rejects ambiguo
   expect(() => OpenAICompatDriver.decodeConfig({ tools: "false" })).toThrow("tools must be a boolean");
 });
 
+describe("a server marked local", () => {
+  it.each([
+    ["loopback", { url: "http://127.0.0.1:1234/v1", key: "fixture" }, "local"],
+    ["private network", { url: "http://192.168.1.20:1234/v1", key: "fixture" }, "local"],
+    ["explicit local tunnel", { url: "https://tunnel.example.test/v1", key: "fixture", local: true }, "local"],
+    ["hosted provider", { url: "https://api.groq.com/openai/v1", key: "fixture" }, "metered"],
+  ] as const)("marks %s billing without changing hosted metering", async (_name, raw, billing) => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "billing-fixture", displayName: "Billing fixture", enabled: true,
+      config: OpenAICompatDriver.decodeConfig(raw), environment: {},
+    });
+    try {
+      expect((await instance.snapshot()).billing).toBe(billing);
+    } finally {
+      await instance.dispose();
+    }
+  });
+
+  it("keeps the mark on a status read that finds the key rejected", async () => {
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({ data: [] })));
+    const instance = await OpenAICompatDriver.create({
+      instanceId: "billing-rejected", displayName: "Billing rejected", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({ url: "http://127.0.0.1:1234/v1", key: "rejected-fixture" }), environment: {},
+    });
+    try {
+      noteKeyRejected("http://127.0.0.1:1234/v1", "rejected-fixture");
+      expect(await instance.snapshot()).toMatchObject({ state: "available", authenticated: false, billing: "local" });
+    } finally {
+      forgetKey("rejected-fixture");
+      await instance.dispose();
+    }
+  });
+
+  it("keeps the mark only when it is true, and refuses a non-boolean", () => {
+    expect(OpenAICompatDriver.decodeConfig({ url: "https://tunnel.example.test/v1", local: true })).toMatchObject({ local: true });
+    expect(OpenAICompatDriver.decodeConfig({ url: "https://tunnel.example.test/v1", local: false })).not.toHaveProperty("local");
+    expect(OpenAICompatDriver.decodeConfig({ url: "https://tunnel.example.test/v1" })).not.toHaveProperty("local");
+    expect(() => OpenAICompatDriver.decodeConfig({ local: "yes" })).toThrow("local must be a boolean");
+  });
+
+  it("counts as local at any address, and an unmarked one only on this network", () => {
+    expect(servesLocalModel({ url: "https://tunnel.example.test/v1", local: true })).toBe(true);
+    expect(servesLocalModel({ url: "https://tunnel.example.test/v1" })).toBe(false);
+    expect(servesLocalModel({ url: "http://10.0.0.5:11434/v1" })).toBe(true);
+  });
+});
+
 describe("how long a turn waits for a reply", () => {
   it("accepts 1 to 60 whole minutes and refuses anything else", () => {
     expect(OpenAICompatDriver.decodeConfig({ url: "http://127.0.0.1:11434/v1", replyWaitMinutes: 20 })).toMatchObject({ replyWaitMinutes: 20 });
@@ -1292,5 +1463,271 @@ describe("how long a turn waits for a reply", () => {
       expect(() => OpenAICompatDriver.decodeConfig({ url: "http://127.0.0.1:11434/v1", replyWaitMinutes: bad })).toThrow(/replyWaitMinutes/);
     }
   });
+});
+
+describe("a local server that batches concurrent requests itself", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("keeps a positive whole localConcurrency and drops anything else", () => {
+    expect(OpenAICompatDriver.decodeConfig({ url: "http://127.0.0.1:8000/v1", localConcurrency: 8 })).toMatchObject({ localConcurrency: 8 });
+    expect(OpenAICompatDriver.decodeConfig({ url: "http://127.0.0.1:8000/v1" })).not.toHaveProperty("localConcurrency");
+    for (const bad of [0, -1, 2.5, "8", null]) {
+      expect(OpenAICompatDriver.decodeConfig({ url: "http://127.0.0.1:8000/v1", localConcurrency: bad })).not.toHaveProperty("localConcurrency");
+    }
+  });
+
+  it("raises the origin's queue slots to the decoded localConcurrency", async () => {
+    let inFlight = 0;
+    let maxInFlight = 0;
+    let chatCalls = 0;
+    const releases: Array<() => void> = [];
+    vi.stubGlobal("fetch", vi.fn(async (_input: string | URL | Request, init?: RequestInit) => {
+      if (init?.method !== "POST") return Response.json({ data: [] });
+      inFlight += 1;
+      maxInFlight = Math.max(maxInFlight, inFlight);
+      chatCalls += 1;
+      let proceed!: () => void;
+      const gate = new Promise<void>((resolve) => { proceed = resolve; });
+      releases.push(proceed);
+      init?.signal?.addEventListener("abort", () => proceed());
+      await gate;
+      inFlight -= 1;
+      return new Response(
+        'data: {"choices":[{"delta":{"content":"ok"}}]}\n\n' +
+        'data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1}}\n\n' +
+        "data: [DONE]\n\n",
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    }));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "test-local-concurrency",
+      displayName: "Local concurrency",
+      enabled: true,
+      config: OpenAICompatDriver.decodeConfig({ url: "http://127.0.0.1:8571/v1", localConcurrency: 2 }),
+      environment: { OPENAI_COMPAT_API_KEY: "fixture-key" },
+    });
+    const recorder = recordEvents(inst.adapter);
+    try {
+      const threadIds = ["queue-a", "queue-b", "queue-c"];
+      for (const threadId of threadIds) await inst.adapter.sendTurn({ threadId, text: "hi", model: "m1" });
+      await vi.waitFor(() => expect(chatCalls).toBe(2), { timeout: 5_000, interval: 10 });
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(chatCalls).toBe(2);
+      releases[0]!();
+      await vi.waitFor(() => expect(chatCalls).toBe(3), { timeout: 5_000, interval: 10 });
+      for (const release of releases.splice(0)) release();
+      const completions = await Promise.all(threadIds.map((threadId) =>
+        recorder.until((event) => event.type === "turn.completed" && event.threadId === threadId)));
+      for (const completed of completions) expect(completed).toMatchObject({ ok: true });
+      expect(maxInFlight).toBe(2);
+    } finally {
+      for (const release of releases.splice(0)) release();
+      recorder.stop();
+      await inst.dispose();
+    }
+  });
+});
+
+describe("opt-in custom OpenAI-compatible request headers", () => {
+  it("preserves standard headers when disabled and injects per-thread/bot/turn/provider headers consistently across threads, compaction, retries, non-streaming, and secret scrubbing", async () => {
+    const seenRequests: Array<{ url: string; redirect?: RequestInit["redirect"]; headers: Record<string, string>; body: Record<string, unknown> }> = [];
+    let chatAttempt = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL, init?: RequestInit) => {
+      const target = String(url);
+      if (target.endsWith("/models")) return Response.json({ data: [] });
+      const rawHeaders = Object.fromEntries(new Headers(init?.headers).entries());
+      seenRequests.push({ url: target, redirect: init?.redirect, headers: rawHeaders, body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown> });
+      chatAttempt++;
+      if (chatAttempt === 4) {
+        return new Response("", { status: 200, headers: { "content-type": "text/event-stream" } });
+      }
+      if (JSON.parse(String(init?.body ?? "{}")).stream === false) {
+        return new Response(JSON.stringify({ choices: [{ message: { content: "non-stream ok" }, finish_reason: "stop" }] }), { headers: { "content-type": "application/json" } });
+      }
+      return new Response(
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "ok gw-secret-token-xyz " } }] })}\n\n` +
+        `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } })}\n\n`,
+        { headers: { "content-type": "text/event-stream" } },
+      );
+    }));
+
+      // 1. Disabled by default: standard headers only
+      const offInst = await OpenAICompatDriver.create({
+        instanceId: "gw-off", displayName: "Off", enabled: true,
+        config: OpenAICompatDriver.decodeConfig({
+          url: "https://gw.example/v1", model: "m1",
+          customHeaders: { enabled: false, headers: [{ name: "X-Maus-Thread-ID", value: "{threadId}" }] },
+        }),
+        environment: { OPENAI_COMPAT_API_KEY: "test-api-key-123456" },
+      });
+      const recOff = recordEvents(offInst.adapter);
+      await offInst.adapter.sendTurn({ threadId: "t-off", botId: "b1", text: "hi" });
+      await recOff.until((e) => e.type === "turn.completed");
+      expect(seenRequests[0]!.headers["x-maus-thread-id"]).toBeUndefined();
+      expect(seenRequests[0]!.redirect, "the key is never carried through a redirect").toBe("error");
+      recOff.stop();
+      await offInst.dispose();
+
+      // 2. Enabled: two separate threads -> distinct headers; second turn / compacted turn on thread-1 keeps same threadId; retry preserves turnId
+      const onInst = await OpenAICompatDriver.create({
+        instanceId: "gw-on", displayName: "On", enabled: true,
+        config: OpenAICompatDriver.decodeConfig({
+          url: "https://gw.example/v1", model: "m1",
+          customHeaders: {
+            enabled: true,
+            headers: [
+              { name: "X-Maus-Thread-ID", value: "{threadId}", required: true },
+              { name: "X-Maus-Bot-ID", value: "{botId}", required: false },
+              { name: "X-Maus-Turn-ID", value: "{turnId}", required: false },
+              { name: "X-Provider-ID", value: "{providerInstanceId}", required: true },
+              { name: "X-Gateway-Token", value: "gw-secret-token-xyz", secret: true },
+            ],
+          },
+        }),
+        environment: { OPENAI_COMPAT_API_KEY: "test-api-key-123456" },
+      });
+      const recOn = recordEvents(onInst.adapter);
+      const completedCount = () => recOn.events.filter((e) => e.type === "turn.completed").length;
+      await onInst.adapter.sendTurn({ threadId: "thread-alpha", botId: "bot-one", text: "first" });
+      await recOn.until(() => completedCount() >= 1);
+      await onInst.adapter.sendTurn({ threadId: "thread-beta", botId: "bot-two", text: "second" });
+      await recOn.until(() => completedCount() >= 2);
+      await onInst.adapter.sendTurn({ threadId: "thread-alpha", botId: "bot-one", text: "compacted", transcript: [{ role: "user", text: "summary" }] });
+      await recOn.until(() => completedCount() >= 3);
+
+      const chatReqs = seenRequests.slice(1);
+      expect(chatReqs[0]!.headers["x-maus-thread-id"]).toBe("thread-alpha");
+      expect(chatReqs[0]!.headers["x-maus-bot-id"]).toBe("bot-one");
+      expect(chatReqs[0]!.headers["x-provider-id"]).toBe("gw-on");
+      expect(chatReqs[0]!.headers["x-gateway-token"]).toBe("gw-secret-token-xyz");
+      expect(chatReqs[0]!.redirect).toBe("error");
+      expect(chatReqs[1]!.headers["x-maus-thread-id"]).toBe("thread-beta");
+      // chatAttempt === 4 was truncated, so retried once on attempt 5 for thread-alpha: same turnId!
+      expect(chatReqs[2]!.headers["x-maus-thread-id"]).toBe("thread-alpha");
+      expect(chatReqs[3]!.headers["x-maus-thread-id"]).toBe("thread-alpha");
+      expect(chatReqs[2]!.headers["x-maus-turn-id"]).toBe(chatReqs[3]!.headers["x-maus-turn-id"]);
+      // Echoed sensitive custom header value must be scrubbed from streamed deltas.
+      const completed = recOn.events.filter((e) => e.type === "item.completed");
+      expect(completed.some((e) => JSON.stringify(e).includes("gw-secret-token-xyz"))).toBe(false);
+      expect(completed.some((e) => JSON.stringify(e).includes("[redacted]"))).toBe(true);
+
+      // 3. Non-streaming generateText without threadId fails cleanly when {threadId} is required, and succeeds when compaction passes threadId
+      const countBeforeFail = seenRequests.length;
+      await expect(onInst.generateText!("summarize")).rejects.toThrow(/threadId/);
+      expect(seenRequests).toHaveLength(countBeforeFail);
+      await expect(onInst.generateText!("summarize", { threadId: "thread-compact" })).resolves.toBe("non-stream ok");
+      expect(seenRequests.at(-1)!.headers["x-maus-thread-id"]).toBe("thread-compact");
+
+      // Non-streaming generateText with optional {threadId} omits it cleanly and still sends static/{providerInstanceId} headers
+      const optInst = await OpenAICompatDriver.create({
+        instanceId: "gw-opt", displayName: "Opt", enabled: true,
+        config: OpenAICompatDriver.decodeConfig({
+          url: "https://gw.example/v1", model: "m1",
+          customHeaders: {
+            enabled: true,
+            headers: [
+              { name: "X-Maus-Thread-ID", value: "{threadId}", required: false },
+              { name: "X-Gateway-Client", value: "maus", required: true },
+            ],
+          },
+        }),
+        environment: { OPENAI_COMPAT_API_KEY: "test-api-key-123456" },
+      });
+      await expect(optInst.generateText!("summarize")).resolves.toBe("non-stream ok");
+      const nonStreamReq = seenRequests.at(-1)!;
+      expect(nonStreamReq.headers["x-gateway-client"]).toBe("maus");
+      expect(nonStreamReq.headers["x-maus-thread-id"]).toBeUndefined();
+      expect(nonStreamReq.redirect).toBe("error");
+      await optInst.dispose();
+      recOn.stop();
+      await onInst.dispose();
+  });
+
+  it("masks secret custom header values in generateText replies, reasoning, and propagated errors", async () => {
+    let mode: "text" | "reasoning" | "error" | "clean" = "text";
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [] });
+      if (mode === "error") return new Response(JSON.stringify({ error: { message: "bad token gw-secret-helper-999" } }), { status: 500, headers: { "content-type": "application/json" } });
+      if (mode === "reasoning") return Response.json({ choices: [{ message: { content: null, reasoning_content: "think gw-secret-helper-999 done" }, finish_reason: "stop" }] });
+      if (mode === "clean") return Response.json({ choices: [{ message: { content: "plain clean output" }, finish_reason: "stop" }] });
+      return Response.json({ choices: [{ message: { content: "echo gw-secret-helper-999 ok" }, finish_reason: "stop" }] });
+    }));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "gw-helper", displayName: "Helper", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({
+        url: "https://gw.example/v1", model: "m1",
+        customHeaders: {
+          enabled: true,
+          headers: [{ name: "X-Gateway-Token", value: "gw-secret-helper-999", secret: true }],
+        },
+      }),
+      environment: { OPENAI_COMPAT_API_KEY: "test-api-key-123456" },
+    });
+    mode = "text";
+    await expect(inst.generateText!("say hi")).resolves.toBe("echo [redacted] ok");
+    mode = "reasoning";
+    await expect(inst.generateText!("say hi")).resolves.toBe("think [redacted] done");
+    mode = "clean";
+    await expect(inst.generateText!("say hi")).resolves.toBe("plain clean output");
+    mode = "error";
+    await expect(inst.generateText!("say hi")).rejects.toThrow(/bad token \[redacted\]/);
+    await inst.dispose();
+  });
+
+  it("masks secret custom header values in ask_user question events without altering answer handling", async () => {
+    const askBody = 'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_ask_1","type":"function","function":{"name":"ask_user","arguments":'
+      + JSON.stringify(JSON.stringify({
+        questions: [{
+          header: "Token gw-secret-question-999",
+          question: "Confirm token gw-secret-question-999?",
+          options: [
+            { label: "Use gw-secret-question-999", description: "Header gw-secret-question-999" },
+            { label: "Skip", description: "Continue without token" },
+          ],
+        }],
+      }))
+      + '}}]}}]}\n\n'
+      + 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n';
+    const finalBody = 'data: {"choices":[{"index":0,"delta":{"content":"done"}}]}\n\n'
+      + 'data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}\n\n';
+    let call = 0;
+    vi.stubGlobal("fetch", vi.fn(async (url: string | URL) => {
+      if (String(url).endsWith("/models")) return Response.json({ data: [] });
+      call++;
+      return new Response(call === 1 ? askBody : finalBody, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }));
+    const inst = await OpenAICompatDriver.create({
+      instanceId: "gw-ask", displayName: "Ask", enabled: true,
+      config: OpenAICompatDriver.decodeConfig({
+        url: "https://gw.example/v1", model: "m1",
+        customHeaders: {
+          enabled: true,
+          headers: [{ name: "X-Gateway-Token", value: "gw-secret-question-999", secret: true }],
+        },
+      }),
+      environment: { OPENAI_COMPAT_API_KEY: "test-api-key-123456" },
+    });
+    const rec = recordEvents(inst.adapter);
+    await inst.adapter.sendTurn({ threadId: "t-ask", botId: "b1", text: "ask me" });
+    const asked = await rec.until((e) => e.type === "request.opened" && e.requestType === "question");
+    expect(asked.type === "request.opened" && asked.requestType === "question").toBe(true);
+    if (asked.type === "request.opened" && asked.requestType === "question") {
+      expect(JSON.stringify(asked)).not.toContain("gw-secret-question-999");
+      expect(asked.summary).toContain("[redacted]");
+      expect(asked.questions?.[0]?.question).toContain("[redacted]");
+      expect(asked.questions?.[0]?.header).toContain("[redacted]");
+      expect(asked.questions?.[0]?.options?.[0]?.label).toContain("[redacted]");
+      expect(asked.questions?.[0]?.options?.[0]?.description).toContain("[redacted]");
+      expect(asked.choices?.[0]).toContain("[redacted]");
+      expect(asked.requestId).toBeTruthy();
+      const outcome = await inst.adapter.respondToRequest("t-ask", asked.requestId!, { behavior: "answer", message: "Skip" });
+      expect(outcome).toBe("answered");
+    }
+    await rec.until((e) => e.type === "turn.completed");
+    rec.stop();
+    await inst.dispose();
+  }, 20_000);
 });
 

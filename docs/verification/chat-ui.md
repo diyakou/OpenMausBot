@@ -89,39 +89,28 @@ What the screenshot looks like when the recipe passes (`evidence/chat-ui/chat-ui
 
 The permanent form of this recipe is `scripts/testing/control-omb-ui.e2e.test.ts`:
 
-The fixture also hit-tests the rendered empty band beside **This run**. It
-must target the conversation rather than the transparent dock, while points
-inside the card and composer still target those controls. This checks browser
-pointer targeting, not native OS wheel delivery.
-
 ```sh
 OMB_UI_E2E=1 pnpm exec vitest run scripts/testing/control-omb-ui.e2e.test.ts
 ```
 
-The asserted recipe now also covers the floating **This run** card with a
-successful, failed, and dry-run command. The card records every shell command
-the bot ran in the current ask — the commands after the person's last message —
-and marks the ones that went through the control CLI **verified**; reads
-(`cat`, `git log`, `gh pr view`, a `curl` that only fetches) and computer-use
-are left out, and a run of one unverified command shows no card. Those tool
-outcomes are **simulated provider events**, not executions of the commands
-written in the chips; the card's summary reads `3 steps · 3 verified · 1 failed
-· 1 dry run`. The recipe then presses **Save as skill**, which fills the
-composer in one of two shapes. A run with a verified step opens with the
-trigger phrase (`Create a verification skill from the run below.`), then
-`Goal: hello` (the person's request), the rule not to re-run, and one line per
-step with the verified ones tagged `(verified)`. A run with no verified step
-asks in plain words instead — `Save the steps below as a reusable skill for my
-review.`, then `Goal: <request>`, then "Keep the exact commands and note the
-failed ones as gotchas. Do not re-run anything.", then the step lines; the
-server (`server/skill-learn.ts`) expands a turn that opens with that sentence
-into the same skill-authoring turn as `/learn`, so nobody sees or types a slash
-command. In both shapes the caret is in the composer and no new user message
-was sent — the transcript still holds exactly one `StaticText "hello"`. The person adds any notes and
-sends as usual; the card never sends on its own. Separately, the recipe runs a
-real fixture health check and verifies that clicking a deliberately missing
-control fails. The card remains collapsible; the old execution timeline is no
-longer shown above chat.
+CI's renderer smoke runs it with the other browser tests, two files at once,
+against one bundle of the page instead of a dev server for each launch:
+
+```sh
+previews=$(mktemp -d)
+node --experimental-strip-types scripts/testing/prepare-ui-tests.ts "$previews"
+OMB_PREVIEW_BUNDLE="$previews" OMB_VITEST_WORKERS=2 OMB_UI_E2E=1 pnpm exec vitest run scripts/testing/control-omb-ui.e2e.test.ts
+```
+
+Build the bundle again after a change to the renderer: the tests read it as it is.
+
+A run of two real steps or more (a command that changed something, an app
+action, a file written, a page opened) also floats the **Skill Burger** card in
+the chat's corner: one layer per step, the ask on its top bun, and **Add skill**
+as its bottom bun, which saves the run as a workflow skill in one click, with
+an Undo. Its unit and DOM tests are `shared/skill-burger/draft.test.ts`,
+`server/skill-burger/*.test.ts` and
+`src/components/skill-burger/SkillBurger.dom.test.ts`.
 
 For activity detail, click **More → Inspector → Run Log**. It shows the selected
 conversation's recorded commands, statuses and timestamps; command previews
@@ -134,8 +123,11 @@ unasserted user outcome.
 
 `scripts/testing/usage-details-ui.e2e.test.ts` checks the header's **More** menu,
 usage breakdown, clipboard success and refusal, and responsive geometry at
-390, 800, 1100 and 1600 px. It checks that opening bot settings folds the sidebar
-without changing its saved density and closing settings restores it. Evidence
+390, 800, 1100 and 1600 px. It checks that opening Advanced's bot settings at 1100
+folds the sidebar without changing its saved density and closing settings
+restores it, and that Simple's 370px bot panel stands beside the open 280px
+sidebar and a chat of at least 320 at 970 px, and floats over the chat's edge
+at 969 with the sidebar still 280. Evidence
 includes screenshots and a `.usage-details.json` next to the fixture log.
 These are renderer checks, not native Windows caption-button verification.
 
@@ -179,6 +171,33 @@ the refusal case replaces only that disposable page's clipboard writer.
 | Before: small icon-only actions | After: labeled touch controls |
 | --- | --- |
 | ![Before at 390px](assets/mobile-code-blocks/before-390.png) | ![After at 390px](assets/mobile-code-blocks/after-390.png) |
+
+## Structured reply reading rhythm
+
+```sh
+OMB_UI_E2E=1 pnpm exec vitest run scripts/testing/chat-reading-layout-ui.e2e.test.ts
+```
+
+The recipe sends one fixed Markdown reply through the disposable fake-engine
+server and measures the real renderer in Simple and Advanced modes, Midnight
+and Daylight, at 1440px and 800px. Paragraphs, lists and code blocks have an
+8px top-level rhythm, a following heading has 16px, adjacent list items have
+4px, and the first heading has no top margin. It also checks table and RTL
+rendering, the three chat text sizes, horizontal overflow and browser errors.
+Screenshots and the measured values are kept in `chat-reading-layout/` beside
+the fixture log, or under `OMB_CHAT_LAYOUT_EVIDENCE_DIR` when set.
+
+Each comparison has the before image on the left and the after image on the
+right, at 1440px above and 800px below. The narrow captures are padded to keep
+the two rows aligned.
+
+| Midnight, Simple | Midnight, Advanced |
+| --- | --- |
+| ![Midnight Simple before and after](assets/chat-reading-layout/midnight-simple.png) | ![Midnight Advanced before and after](assets/chat-reading-layout/midnight-advanced.png) |
+
+| Daylight, Simple | Daylight, Advanced |
+| --- | --- |
+| ![Daylight Simple before and after](assets/chat-reading-layout/daylight-simple.png) | ![Daylight Advanced before and after](assets/chat-reading-layout/daylight-advanced.png) |
 
 ## Thinking timer across thread switches
 

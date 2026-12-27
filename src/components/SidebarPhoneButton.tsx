@@ -39,7 +39,8 @@ export function deriveSidebarPhoneStatus(
   if (snapshot === undefined) {
     return { kind: "checking", label: t("sidebar.phone.checking"), pairedCount: 0, connectedCount: 0 };
   }
-  if (snapshot === null) {
+  // An answer without its device list (a sidecar that does not know the question) reads as no answer.
+  if (snapshot === null || !Array.isArray(snapshot.devices)) {
     return { kind: "unavailable", label: t("sidebar.phone.unavailable"), pairedCount: 0, connectedCount: 0 };
   }
 
@@ -136,11 +137,16 @@ export function useSidebarPhoneStatus(): SidebarPhoneStatus {
       }
     };
 
+    const pollIfVisible = () => {
+      if (document.visibilityState !== "hidden") void refresh();
+    };
     void refresh();
-    const timer = window.setInterval(() => void refresh(), SIDEBAR_PHONE_POLL_MS);
+    const timer = window.setInterval(pollIfVisible, SIDEBAR_PHONE_POLL_MS);
+    document.addEventListener("visibilitychange", pollIfVisible);
     return () => {
       disposed = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", pollIfVisible);
     };
   }, []);
 
@@ -171,7 +177,7 @@ export function SidebarPhoneStatusButton({
         connected ? "text-success" : "text-ink-secondary hover:text-ink",
       )}
     >
-      <Smartphone size={18} strokeWidth={1.75} />
+      <Smartphone size={18} />
       {status.kind === "unpaired" && (
         <span
           aria-hidden="true"

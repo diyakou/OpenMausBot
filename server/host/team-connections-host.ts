@@ -6,23 +6,29 @@
 // Security: nothing else ever gets a member's connection: not another person's request or the work it hands on, not a
 // turn someone else wrote into, not a chat anyone else reads, a routine or a webhook. The relay checks it again on every
 // call. Off a team nothing changes.
+// What the team hasn't connected yet becomes `person` as it is first connected (cardRefusal, serverAdded), so one
+// person's account is never everyone's unless an admin chose that.
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 
 import { audienceMember, type Audience } from "../audience.ts";
 import type { CloudTeam, TeamRole } from "../cloud-team.ts";
 import type * as Composio from "../composio.ts";
+import type { RuleRefusal } from "../team-rules.ts";
 import type { AppConfig } from "../config.ts";
 import type { McpServerSpec } from "../contracts.ts";
 import { advertisedGrants } from "../connector-advertisement.ts";
-import { appSandboxAllowed, serviceSlugFor } from "../connector-verdict.ts";
+import { appSandboxAllowed, serviceSlugFor, serviceSlugForCandidates } from "../connector-verdict.ts";
+import { teamTierFor, tierAllowsApp, tierAllowsModel, type TeamTier } from "../team-tiers.ts";
 import { type McpOAuthManager, type McpRefreshOutcome, type McpSignInPhase, withMcpSignIn, withoutPendingSignIn } from "../mcp-oauth.ts";
-import { isRemoteMcpServer, parseStoredMcpServer, type McpOAuthClientConfig } from "../mcp-registry.ts";
+import { sendsCredentials } from "../mcp-probe.ts";
+import { isRemoteMcpServer, parseStoredMcpServer, type McpOAuthClientConfig, type StoredMcpServer, type StoredRemoteMcpServer } from "../mcp-registry.ts";
 import { knownMcpServerApp, type McpServerApp } from "../mcp-server-app.ts";
 import { OWN_APPS_SERVER } from "../../shared/own-apps.ts";
 import { managedComposioBrokerOff } from "../composio-broker-access.ts";
+import { canonicalToolkitSlug } from "../composio-project.ts";
 import { projectApiKey } from "../composio-session.ts";
-import { appLabel, asPerson, ConnectionScopes, isProjectAccess, PeopleConnections, personAppOf, SCOPES_FILE, type PersonAppsAccess } from "../team-connections.ts";
+import { APP_SLUG, appLabel, asPerson, ConnectionScopes, isProjectAccess, PeopleConnections, personAppOf, SCOPES_FILE, type PersonAppsAccess } from "../team-connections.ts";
 import { APP_TOOL_NAMES_ENV, APP_TOOLS_ENV, appToolsFor } from "../connector-app-tools.ts";
 import type { ConnectorScopes } from "../../shared/connector-scopes.ts";
 import { allowsTool, canUseMcpServer, type ToolScope } from "../../shared/tool-scope.ts";
@@ -41,6 +47,8 @@ export interface TeamConnectionsHostDeps {
   audienceOf(threadId: string): Audience;
   /** The person this turn generation acts for (the latest one when none is named), or null: server/host/acting-person.ts. */
   requester(threadId: string, generation?: string): string | null;
+  /** Whose conversation this is when no one person's request runs in it: a member's own chat, or a routine run's writer. */
+  conversationPerson?(threadId: string): string | undefined;
   /** What a person is called in a bot's words: the name they chose, else their address. */
   personName?(person: string): string | undefined;
   /** The members the Admin paired here, by person key, with their address and role (server/team-people.ts). */
@@ -48,6 +56,10 @@ export interface TeamConnectionsHostDeps {
   /** A `connectors` capability for this turn; `connectorsFor` makes it the member's own bridge's. */
   mint(capability: { botId: string; threadId: string; generation: string; connectorsFor?: string }): string;
   mcpOAuth: McpOAuthManager;
+  /** This server's own public https address, where it publishes its app ID for a server that signs in apps by one. */
+  clientMetadataOrigin?(): string | null;
+  /** Candidate https origins, in priority order, where this server may publish its app ID. */
+  clientMetadataOrigins?(): ReadonlyArray<string | null | undefined>;
   /** The bot's enabled MCP servers, as policy allows them, before any sign-in is attached. */
   botMcp(bot: McpBot): Record<string, McpServerSpec>;
   /** An admin's OAuth app as a member's sign-in uses it: its client secret read from the Vault when it is kept there. */
@@ -64,7 +76,11 @@ export interface TeamConnectionsHostDeps {
   /** Whether this bot's turn in this conversation runs at Full access: its tools/list then offers the apps' sandbox, unless its
    * scopes limit its apps. */
   fullAccess?(botId: string, threadId: string): boolean;
-  composio: Pick<typeof Composio, "configured" | "mcpIntegration" | "connectedServices" | "verifiedConnectedServiceSlugs" | "authorizeService" | "removeService">;
+  /** Why the team's rules keep this person from adding an app of their own, or null. */
+  addAppRefusal?(person: string, app: string): RuleRefusal | null;
+  /** Called once during a turn when an oversized connector allowlist leaves tools/list unfiltered. */
+  onAllowlistOversized?(botId: string, threadId: string): void;
+  composio: Pick<typeof Composio, "configured" | "mcpIntegration" | "connectedServices" | "verifiedConnectedServiceSlugs" | "authorizeService" | "removeService" | "listToolkits">;
 }
 
 const list = (names: readonly string[]) => names.length <= 1 ? names.join("") : `${names.slice(0, -1).join(", ")} and ${names.at(-1)}`;
@@ -89,6 +105,8 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
     brokerUrl: deps.brokerUrl,
     ...(team ? { teamId: team.id, projectKey: () => projectApiKey(deps.cfg()) } : {}),
     clients: (name, url) => { const server = teamServer(name); return server && isRemoteMcpServer(server) && server.url === url ? (server.oauth && deps.oauthClient ? deps.oauthClient(name, server.oauth) : server.oauth) : undefined; },
+    ...(deps.clientMetadataOrigin ? { clientMetadataOrigin: deps.clientMetadataOrigin } : {}),
+    ...(deps.clientMetadataOrigins ? { clientMetadataOrigins: deps.clientMetadataOrigins } : {}),
     isOwnerLive: deps.isOwnerLive,
     ...(deps.onSettled ? { onSettled: deps.onSettled } : {}),
     ...(deps.onRefresh ? { onRefresh: deps.onRefresh } : {}),
@@ -98,12 +116,39 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
   const via = (access?: PersonAppsAccess | null) => asPerson(deps.cfg(), access);
   /** With the connected-apps service switched off and no key of the team's, nobody can connect an app of their own. */
   const ownAppsNeedKey = () => Boolean(team) && managedComposioBrokerOff() && !projectApiKey(deps.cfg());
+  const ownAppsPossible = () => !ownAppsNeedKey() && Boolean(projectApiKey(deps.cfg()) || deps.brokerUrl());
+  /** A server whose only credential is each person's: a sign-in, or a key header saved with no value. One that carries
+   * a value in the team's configuration can't be `person`. */
+  const personalServer = (server: StoredMcpServer): server is StoredRemoteMcpServer =>
+    isRemoteMcpServer(server) && !server.runsOn && !sendsCredentials(server);
+  const claimNew = (kind: "app" | "mcp", id: string) => {
+    if (scopes.claimNew(kind, id)) console.log(`[team connections] ${id} (${kind}) is new here: each person connects their own`);
+  };
+  /** The named apps that nobody chose a scope for, that the team doesn't hold and that the catalog lists: each
+   * becomes each person's own as it is claimed. Security: the names come from a bot or a member, so nothing else is ever recorded. */
+  const unheld = async (slugs: readonly string[]): Promise<string[]> => {
+    const unrecorded = [...new Set(slugs.map(canonicalToolkitSlug))].filter((slug) => APP_SLUG.test(slug) && !scopes.recorded("app", slug));
+    if (!unrecorded.length) return [];
+    const [held, catalog] = await Promise.all([
+      deps.composio.verifiedConnectedServiceSlugs(deps.cfg()).then((slugs) => slugs.map(canonicalToolkitSlug), () => null),
+      deps.composio.listToolkits(deps.cfg()).then(({ cards }) => cards.map((card) => canonicalToolkitSlug(card.slug)), () => null),
+    ]);
+    return held && catalog ? unrecorded.filter((slug) => catalog.includes(slug) && !held.includes(slug)) : [];
+  };
+  if (team) {
+    scopes.keepExistingServers(Object.keys(deps.cfg().mcpServers ?? {}));
+    deps.mcpOAuth.onFirstSignInNeed((name, url) => {
+      const server = teamServer(name);
+      if (server && isRemoteMcpServer(server) && server.url === url && personalServer(server)) claimNew("mcp", name);
+    });
+  }
   /** The apps connected for an installation, the team's or a member's own. A turn never waits on a refresh: what is known
    * is used at once, and read again in the background once it is a minute old. Only an installation's first answer is
    * waited for, at most a few seconds, and a failed first read is tried again soon; `primeApps` reads the team's at start. */
   const connectedApps = new Map<string, { at: number; apps: string[] | null; reading: Promise<void> | null }>();
   const appsKey = (as?: PersonAppsAccess) => isProjectAccess(as) ? `project\u0000${as.composio.userId}` : as ? createHash("sha256").update(as.url).update("\u0000").update(as.token).digest("hex") : "";
-  const appsConnected = async (as?: PersonAppsAccess): Promise<string[]> => {
+  /** `current`: waits for a read that is under way instead of answering with the apps of a minute ago. */
+  const appsConnected = async (as?: PersonAppsAccess, current = false): Promise<string[]> => {
     const key = appsKey(as);
     const entry = connectedApps.get(key) ?? { at: -Infinity, apps: null, reading: null };
     connectedApps.set(key, entry);
@@ -112,7 +157,7 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
         entry.apps = Object.entries(services).filter(([, state]) => state.connected).map(([slug]) => slug);
       }, () => {}).finally(() => { entry.at = Date.now(); entry.reading = null; });
     }
-    if (!entry.apps && entry.reading) {
+    if ((current || !entry.apps) && entry.reading) {
       await Promise.race([entry.reading, new Promise<void>((resolve) => { setTimeout(resolve, FIRST_APPS_WAIT_MS).unref?.(); })]);
     }
     return entry.apps ?? [];
@@ -149,14 +194,44 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
   /** An admin's page for who connects each app, where one can be connected for the whole team. */
   const appsPage = () => { const where = link(); return where ? `${where}/apps` : null; };
   const noWorkaround = "Nothing was run. Don't try it another way (the browser or another tool).";
+  const connectReply = `Reply in one line with the connection instructions below. If they ask to use the browser, prepend "I can't use the browser because it may be signed in to a different account." to that line:`;
+  const connectIfNeeded = `If the task needs one, don't try it another way (the browser or another tool). Only in that case: ${connectReply}`;
   const roleOf = (person: string): TeamRole | null => rosterEntry(person)?.role ?? null;
   const isAdmin = (person: string): boolean => roleOf(person) === "owner" || roleOf(person) === "admin";
+  /** The role tier a person is held to, or null: owners, admins, a turn for nobody, or no tiers. */
+  const tierOf = (person: string | null | undefined): TeamTier | null => (team ? teamTierFor(person, isAdmin) : null);
+  /** Whose tier holds a turn: the person it acts for, or whose conversation or routine it is. */
+  const tierPerson = (threadId: string, generation?: string, named?: string) => named ?? actingFor(threadId, generation) ?? deps.conversationPerson?.(threadId) ?? null;
+  /** Security: a tier's app limit holds for a person's own connections and the team's alike, at connecting and at use. */
+  const tierRefusal = (person: string | null | undefined, slugs: readonly string[]): string | null => {
+    const tier = tierOf(person);
+    if (!tier) return null;
+    const refused = slugs.map(canonicalToolkitSlug).find((slug) => !tierAllowsApp(tier, slug));
+    return refused ? tierLine(appLabel(refused)) : null;
+  };
+  const tierLine = (app: string) => `${app} isn't available to your role at ${teamName()}. Ask an admin if you need it.`;
   /** Where a person connects their own: an Owner's or Admin's are on the team's Apps page, a User's on their team home. */
   const ownPage = (person: string) => (isAdmin(person) ? appsPage() : link());
   /** Who connects the team's apps, by name: the people a User can ask. */
   const admins = () => list((deps.roster?.() ?? []).filter((entry) => entry.role !== "member").map((entry) => nameOf(entry.person)).slice(0, 3));
   /** How work a person started where others read reaches their own apps: handed on into a chat that is theirs alone. */
   const handOnHow = (who: string) => `To use it, hand that part on: to yourself with start_thread, or to a teammate with coordinate_bots. It runs in that bot's chat with ${who}, with ${who}'s own apps, and only a line saying where the result is comes back here: say only that here.`;
+
+  /** Why the team's rules keep an app from a person: null for one an admin chose or brought. */
+  const ruleRefusal = (person: string, slug: string): RuleRefusal | null =>
+    team && !scopes.chosen(slug) ? deps.addAppRefusal?.(person, appLabel(slug)) ?? null : null;
+  /** The same for the first of these apps they would add: one they hold an account with is already theirs, to connect again. */
+  const addRefusal = async (person: string, slugs: readonly string[]): Promise<RuleRefusal | null> => {
+    const refused = slugs.map(canonicalToolkitSlug).flatMap((slug) => { const refusal = ruleRefusal(person, slug); return refusal ? [{ slug, refusal }] : []; });
+    const access = refused.length ? people.appsAccess(person) : null;
+    const services = access ? await deps.composio.connectedServices(...via(access)) : {};
+    return refused.find(({ slug }) => !services[slug]?.connected && !services[slug]?.accounts?.length)?.refusal ?? null;
+  };
+  /** `addRefusal` as the bot reads it. An account that can't be read now is no reason to refuse here: connecting asks again. */
+  const addLine = async (person: string | null, slugs: readonly string[]): Promise<string | null> => {
+    const refused = person ? await addRefusal(person, slugs).catch(() => null) : null;
+    return refused && `${refused.error} ${noWorkaround} Reply with that one line and nothing more about it.`;
+  };
 
   const lines = {
     connect: (name: string, person: string) => {
@@ -166,7 +241,7 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
       }
       const where = ownPage(person);
       const again = people.appsElsewhere(person);
-      return `${name} is connected by each person in ${teamName()}, and ${nameOf(person)} ${again ? `needs to connect theirs again: ${teamName()} changed where its apps connect, and connections don't carry over` : "hasn't connected theirs"}. ${noWorkaround} Reply with this one line and nothing more about it: `
+      return `${name} is connected by each person in ${teamName()}, and ${nameOf(person)} ${again ? `needs to connect theirs again: ${teamName()} changed where its apps connect, and connections don't carry over` : "hasn't connected theirs"}. ${noWorkaround} ${connectReply} `
         + (where ? `"Connect your ${name} ${again ? "again " : ""}here: ${where}"` : `"Connect your own ${name} ${again ? "again " : ""}on your team's page in MausBot Cloud."`);
     },
     /** No one person's own request is behind this work: say so, and how to get it done. */
@@ -180,7 +255,7 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
     ownOnly: (who: string) => `These are ${who}'s own apps, and this turn no longer acts for ${who}: it was stopped, or someone else wrote in it since. ${noWorkaround} Say so in one plain line: ${who} can ask again.`,
     ownGone: (person: string) => {
       const where = ownPage(person);
-      return `${nameOf(person)}'s own apps aren't connected here any more. ${noWorkaround} Reply with this one line and nothing more about it: `
+      return `${nameOf(person)}'s own apps aren't connected here any more. ${noWorkaround} ${connectReply} `
         + (where ? `"Connect your apps again here: ${where}"` : `"Connect your apps again on your team's page in MausBot Cloud."`);
     },
     teamApp: (name: string) => `${name} is ${team?.name ?? "the team"}'s, connected once for everyone: use it through the composio tools, not ${OWN_APPS_SERVER}. Nothing was run.`,
@@ -238,6 +313,51 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
     nameOf,
     via,
     ownAppsNeedKey,
+    ownAppsPossible: () => Boolean(team) && ownAppsPossible(),
+    /** Whether an app is each person's own once this member asks to connect theirs: it was, or it is new to the team. */
+    async claimOwnApp(slug: string): Promise<boolean> {
+      if (!team || !ownAppsPossible()) return false;
+      for (const fresh of await unheld([slug])) claimNew("app", fresh);
+      return personApps().includes(slug);
+    },
+    /** What the team's own connections are called, for a member: never an account, an address or a key. */
+    async teamConnectionNames(): Promise<{ apps: Array<{ slug: string; name: string }>; mcp: string[] }> {
+      if (!team) return { apps: [], mcp: [] };
+      const apps = (await appsConnected(undefined, true)).filter((slug) => scopes.scope("app", canonicalToolkitSlug(slug)) === "team");
+      const mcp = Object.keys(deps.cfg().mcpServers ?? {}).filter((name) => {
+        const server = teamServer(name);
+        return server?.enabled === true && !server.bot && scopes.scope("mcp", name) === "team";
+      });
+      return { apps: apps.sort().map((slug) => ({ slug, name: appLabel(slug) })), mcp: mcp.sort() };
+    },
+    tierRefusal,
+    ruleRefusal,
+    addRefusal,
+    /** Why this turn may not run on this engine and model: the person who sent it, or else the one it acts for, is in a tier
+     * that doesn't allow them. */
+    tierModelRefusal(threadId: string, sender: string | undefined, engine: { driverKind: string; name: string }, model: string | undefined): string | null {
+      const tier = tierOf(tierPerson(threadId, undefined, sender));
+      if (tierAllowsModel(tier, engine.driverKind, model)) return null;
+      return `${model ? `${engine.name} (${model})` : engine.name} isn't available to your role at ${teamName()}. Ask an admin, or choose another model for this bot.`;
+    },
+    /** Whether this person's tier lets them connect and use an app. */
+    tierAllows: (person: string | null | undefined, slug: string) => tierAllowsApp(tierOf(person), canonicalToolkitSlug(slug)),
+    /** Whose an app connected from Settings is: the team's where an admin chose that or the team already holds it,
+     * otherwise each person's own, recorded as it is first connected. Null when the team's apps can't be read: either
+     * guess would hand one person's account to everyone or hide the team's. */
+    async settingsScope(asked: string): Promise<"team" | "person" | null> {
+      const slug = canonicalToolkitSlug(asked);
+      if (!team || !ownAppsPossible() || !APP_SLUG.test(slug)) return "team";
+      if (scopes.recorded("app", slug)) {
+        if (!scopes.chosen(slug)) scopes.set("app", slug, scopes.scope("app", slug));
+        return scopes.scope("app", slug);
+      }
+      const held = await deps.composio.verifiedConnectedServiceSlugs(deps.cfg()).then((slugs) => slugs.map(canonicalToolkitSlug), () => null);
+      if (!held) return null;
+      if (held.includes(slug)) return "team";
+      scopes.set("app", slug, "person");
+      return "person";
+    },
     /** Off a Team Cloud, always; on one, the person this turn acts for is its owner or an admin, as Settings requires. */
     actsForAdmin(threadId: string, generation?: string): boolean {
       if (!team) return true;
@@ -260,10 +380,17 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
 
     /** The connected-apps bridges of a turn: the team's, and in a turn that acts for a member their own beside it.
      * `names`: how the engine spells the app tools' names. */
-    async appsIntegrations(bot: Bot, threadId: string, generation: string, names: "dotted" | "plain" = "plain"): Promise<{ composio?: Integration; composioOwn?: Integration }> {
+    async appsIntegrations(bot: Bot, threadId: string, generation: string, names: "dotted" | "plain" = "plain", onOversized?: () => void): Promise<{ composio?: Integration; composioOwn?: Integration }> {
       const cfg = deps.cfg();
       const out: { composio?: Integration; composioOwn?: Integration } = {};
-      const base = { harnessUrl: deps.harnessUrl, botId: bot.id, threadId, connectorTools: advertisedGrants(bot.connectorTools, appSandboxAllowed(bot) && deps.fullAccess?.(bot.id, threadId) === true) };
+      let warned = false;
+      const onAllowlistOversized = () => {
+        if (warned) return;
+        warned = true;
+        if (onOversized) onOversized();
+        else deps.onAllowlistOversized?.(bot.id, threadId);
+      };
+      const base = { harnessUrl: deps.harnessUrl, botId: bot.id, threadId, connectorTools: advertisedGrants(bot.connectorTools, appSandboxAllowed(bot) && deps.fullAccess?.(bot.id, threadId) === true), onAllowlistOversized };
       const shared = await deps.composio.mcpIntegration(cfg, { ...base, commsToken: deps.mint({ botId: bot.id, threadId, generation }) });
       if (shared) out.composio = await withAppTools(shared, bot, names);
       const person = personApps().length ? turnPerson(threadId, generation) : null;
@@ -280,9 +407,10 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
      * could not use that app: no connected-apps bridge in the turn or none its tool selection allows, a `person` app, one
      * its scopes or grants leave out, or one `blocked` refuses; a card only where it may call COMPOSIO_MANAGE_CONNECTIONS.
      * Undefined when no server stands for an app. Never waits: the apps connected are the ones read last. */
-    mcpServerApps(bot: Bot, input: { servers: Record<string, McpServerSpec>; bridged: boolean; blocked(slug: string): string | undefined }): ((name: string, url: string) => McpServerApp | null) | undefined {
+    mcpServerApps(bot: Bot, input: { servers: Readonly<Record<string, unknown>>; bridged: boolean; blocked(slug: string): string | undefined }): ((name: string, url: string) => McpServerApp | null) | undefined {
       if (!input.bridged || bot.composio === false || !canUseMcpServer(bot.toolScope, "composio")) return undefined;
-      if (!Object.entries(input.servers).some(([name, spec]) => "url" in spec && typeof spec.url === "string" && knownMcpServerApp(name, spec.url))) return undefined;
+      const urlOf = (spec: unknown) => (spec && typeof spec === "object" && "url" in spec && typeof spec.url === "string" ? spec.url : null);
+      if (!Object.entries(input.servers).some(([name, spec]) => { const url = urlOf(spec); return url !== null && knownMcpServerApp(name, url); })) return undefined;
       const connected = connectedApps.get(appsKey())?.apps ?? [], apps = personApps();
       const card = allowsTool(bot.toolScope, { kind: "mcp", server: "composio", name: "COMPOSIO_MANAGE_CONNECTIONS" });
       return (name, url) => {
@@ -308,6 +436,15 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
      * team app never through a member's own. Opaque code is refused on the team's bridge while the team's own
      * installation still holds a connection to a `person` app (it could reach it). */
     async callRefusal(capability: { threadId: string; generation: string; connectorsFor?: string }, calls: ReadonlyArray<{ slug: string }>): Promise<string | null> {
+      const tier = tierOf(tierPerson(capability.threadId, capability.generation, capability.connectorsFor));
+      if (tier && tier.apps !== "all") {
+        const allowed = tier.apps;
+        for (const call of calls) {
+          if (call.slug === "COMPOSIO_PROXY_EXECUTE") return `Your role at ${teamName()} allows only some apps, so bots can't run code against them. Nothing was run. Ask an admin if you need it.`;
+          const app = serviceSlugForCandidates(call.slug, allowed) ?? serviceSlugFor(call.slug) ?? call.slug;
+          if (!tierAllowsApp(tier, canonicalToolkitSlug(app))) return `${tierLine(appLabel(app))} Nothing was run.`;
+        }
+      }
       const apps = personApps();
       if (!team || (!apps.length && !capability.connectorsFor)) return null;
       const own = Boolean(capability.connectorsFor);
@@ -326,17 +463,35 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
         }
         const app = personAppOf(call.slug, apps);
         if (own && !app) return lines.teamApp(appLabel(serviceSlugFor(call.slug) ?? call.slug));
-        if (!own && app) return personAppLine(app, capability.threadId, capability.generation);
+        if (!own && app) return await addLine(actingFor(capability.threadId, capability.generation), [app]) ?? personAppLine(app, capability.threadId, capability.generation);
       }
       return null;
+    },
+
+    /** `connectRefusal` for a card about to be made. An app the team hasn't connected, whose scope nobody recorded,
+     * first becomes each person's own, so the person asking connects theirs. Nothing changes when the turn acts for
+     * nobody, when nobody can connect an app of their own here, or when the team's connected apps can't be read.
+     * Security: the names come from a bot, so only an app the catalog lists is ever recorded, under its own slug. */
+    async cardRefusal(capability: { threadId: string; generation: string; connectorsFor?: string }, slugs: readonly string[]): Promise<string | null> {
+      const person = team && ownAppsPossible() ? capability.connectorsFor ?? actingFor(capability.threadId, capability.generation) : null;
+      if (person) {
+        const fresh = await unheld(slugs);
+        const ruled = tierRefusal(person, slugs) ? null : await addLine(person, [...fresh, ...slugs.filter((slug) => personApps().includes(canonicalToolkitSlug(slug)))]);
+        if (ruled) return ruled;
+        for (const slug of fresh) claimNew("app", slug);
+      }
+      return this.connectRefusal(capability, slugs);
     },
 
     /** A connection card the bot asked for: never a team card for a `person` app, never any card from a member's bridge
      * (they connect on their team's page): the bot gets the plain line instead. */
     connectRefusal(capability: { threadId: string; generation: string; connectorsFor?: string }, slugs: readonly string[]): string | null {
       if (!team) return null;
+      const tiered = tierRefusal(tierPerson(capability.threadId, capability.generation, capability.connectorsFor), slugs);
+      if (tiered) return tiered;
       const apps = personApps();
-      for (const slug of slugs) {
+      for (const asked of slugs) {
+        const slug = canonicalToolkitSlug(asked);
         const app = apps.includes(slug) ? slug : null;
         if (capability.connectorsFor) return app ? lines.connect(appLabel(app), capability.connectorsFor) : lines.teamCard(appLabel(slug), capability.connectorsFor);
         if (app) {
@@ -363,6 +518,15 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
       return out;
     },
 
+    /** The sign-in a turn uses for a URL server (the conversation's latest turn when none is named): the team's, or a
+     * member's own (`person`) for a server each person connects, in a turn that acts for them. Null without one. */
+    turnMcpOAuth(threadId: string, generation: string | undefined, name: string, url: string): { oauth: McpOAuthManager; person: string | null } | null {
+      const own = personMcp().includes(name), person = own ? turnPerson(threadId, generation) : null;
+      if (own && !person) return null;
+      const oauth = person ? people.oauth(person) : deps.mcpOAuth;
+      return oauth.authState(name, url) === "signed-in" ? { oauth, person } : null;
+    },
+
     /** The bot's servers with no conversation in view (the setup preview, approval keys, chat apps): the team's only. */
     engineMcp(bot: McpBot): Record<string, McpServerSpec> {
       return withoutPendingSignIn(without(deps.botMcp(bot), personMcp()), deps.mcpOAuth);
@@ -372,7 +536,8 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
      * acts for nobody, why none of these can be used and what the person can do. Empty off a team or with no `person`
      * connection. */
     prompt(threadId: string, generation: string | undefined, mounted: { composioOwn?: unknown; custom?: Record<string, unknown> }): string {
-      const apps = personApps(), servers = personMcp();
+      const asking = actingFor(threadId, generation);
+      const apps = personApps().filter((slug) => !asking || people.appsAccess(asking) || !ruleRefusal(asking, slug)), servers = personMcp();
       if (!team || (!apps.length && !servers.length)) return "";
       const names = [...apps.map(appLabel), ...servers];
       const person = turnPerson(threadId, generation);
@@ -382,7 +547,7 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
         const these = `${list(names)} ${names.length === 1 ? "is" : "are"} each person's own in ${team.name}`;
         return hasOwn(acting)
           ? ` ${these}, used only in a chat that is theirs alone. Others read this chat, so ${who}'s own aren't here: what they bring back would be read here. If the task needs one, don't try it another way (the browser or another tool). ${handOnHow(who)}`
-          : ` ${these}, and ${who} hasn't connected any yet. If the task needs one, don't try it another way (the browser or another tool): reply with one plain line and nothing more about it: "Connect your <name> here: ${ownPage(acting) ?? "your team's page in MausBot Cloud"}".`;
+          : ` ${these}, and ${who} hasn't connected any yet. ${connectIfNeeded} "Connect your <name> here: ${ownPage(acting) ?? "your team's page in MausBot Cloud"}".`;
       }
       if (!person) {
         const where = appsPage();
@@ -399,7 +564,7 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
       return (ownApps.length ? ` ${list(ownApps.map(appLabel))} ${ownApps.length === 1 ? "is" : "are"} ${whose} own: use ${ownApps.length === 1 ? "it" : "them"} through the ${OWN_APPS_SERVER} tools, which act as their own accounts; ${team.name}'s shared apps stay under composio.` : "")
         + (ownServers.length ? ` The MCP ${ownServers.length === 1 ? "server" : "servers"} ${list(ownServers)} act${ownServers.length === 1 ? "s" : ""} as ${whose} own account.` : "")
         + (ownApps.length || ownServers.length ? ` ${only}` : "")
-        + (missing.length ? ` Each person connects these for themselves, and ${who} hasn't connected ${missing.length === 1 ? "it" : "them"} yet, or their sign-in ended: ${list(missing)}. If the task needs one, don't try it another way (the browser or another tool): reply with one plain line and nothing more about it: "Connect your <name> here: ${where ?? "your team's page in MausBot Cloud"}".` : "");
+        + (missing.length ? ` Each person connects these for themselves, and ${who} hasn't connected ${missing.length === 1 ? "it" : "them"} yet, or their sign-in ended: ${list(missing)}. ${connectIfNeeded} "Connect your <name> here: ${where ?? "your team's page in MausBot Cloud"}".` : "");
     },
 
     /** Whose own account a tool call uses, for its step ("using Ada's Notion"): a `person` app through their own bridge,
@@ -427,10 +592,15 @@ export function createTeamConnectionsHost(deps: TeamConnectionsHostDeps) {
       return app && person && theirs(person) ? { whose: { person: nameOf(person), app } } : {};
     },
 
-    /** An MCP server was removed: every person's key and sign-in for it go, and it is the team's again if re-added. */
+    /** An MCP server was added: one that needs a credential from each person is `person` from the start. */
+    serverAdded(name: string, server: StoredMcpServer): void {
+      if (team && personalServer(server) && (server.oauth || Object.keys(server.headers).length === 1)) claimNew("mcp", name);
+    },
+
+    /** An MCP server was removed: every person's key and sign-in for it go, and it is new if re-added. */
     forgetServer(name: string): void {
       people.forgetServer(name);
-      if (scopes.scope("mcp", name) === "person") scopes.set("mcp", name, "team");
+      scopes.forget("mcp", name);
     },
 
     /** The public MCP sign-in callback: the team's flows first, then each member's own. */

@@ -7,18 +7,27 @@ It is the one switch for "stop all effort for now", for example to save what is 
 **Pause every bot** (any bot's menu, under More) does the same for all bots at once, the ones made later included,
 until **Resume every bot**.
 
+In a team's [plain layout](team-cloud.md#the-team-layout) an Admin pauses one bot under *More* in its settings, and
+all of them with *Pause all bots* on the Team page. A paused bot's row says *Paused*, and its chat has one line where
+the composer was, with *Resume* for an Admin; the row's menu has it too. A question the bot asked can't be answered
+while it is paused; it leaves the person's list of what waits and comes back when the bot is resumed. Called in a
+group chat, the bot is shown there as paused: "Prod triage is paused." To pause a department, an Admin turns on
+Advanced mode.
+
 ## What pausing does
 
 Right away, for every bot it pauses:
 
-- every conversation that is working stops, as Stop does, including the work it handed to other bots and its turn in a room;
+- every conversation that is working stops, as Stop does, including the work it handed to other bots and its turn in a
+  room, and an approval it was waiting for is closed without being given;
 - a routine run in progress is cancelled.
 
 Until it is resumed, a paused bot takes no new work:
 
 - a message to it is refused with a line saying it is paused and how to resume it;
 - its routines and webhooks don't run: each run that comes due is let go quietly, with the same line in its run log,
-  so nothing lands under To review; the routine's card says its bot is paused. A run started by hand fails with the line;
+  so nothing lands under To review; the routine's card says its bot is paused. A one-time routine is not used up: it
+  waits, and runs once its bot is resumed, however late that is. A run started by hand fails with the line;
 - another bot that tries to hand it work is told it is paused, and not to route around it;
 - in a room it is skipped, and the room goes on with its other members;
 - the bot API and the headless CLI get `409` with code `bot_held`.
@@ -46,3 +55,8 @@ resumed for each in its own place.
 - `POST /api/paused` with `{ "kind": "bot" | "department", "id": "<bot id or department name>", "paused": true | false }`:
   answers with the new state and `stopped`, how many conversations it stopped.
 - `POST /api/paused` with `{ "kind": "all", "paused": true | false }` pauses or resumes every bot, with the same answer.
+- `POST /api/turns/stop` with `{ "all": true }` or `{ "botIds": [...] }` stops the work those bots are doing now and
+  pauses nothing; it answers `{ botIds, stopped }`.
+
+All of these are admin requests. From a terminal: `openmausbot bots pause | resume (BOT… | --team NAME | --all)` and
+`openmausbot stop (BOT… | --team NAME | --all)` ([the command line](headless-cli.md)).

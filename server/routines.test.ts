@@ -48,9 +48,12 @@ function harness(start = new Date(2026, 7, 17, 8, 0, 0).getTime()) {
     coordinatorBotId: string;
     runId: string;
     onDispatchError: (message: string) => void;
+    target: "room-goal" | "room-message";
+    mentions?: string[];
   }> = [];
   const runOns: string[] = [];
   const triggerSources: string[] = [];
+  const runIds: string[] = [];
   const taskTitles: string[] = [];
   const goalTasks: Array<{ groupId: string; title: string }> = [];
   const interruptedTurns: Array<{ botId: string; threadId: string }> = [];
@@ -77,13 +80,14 @@ function harness(start = new Date(2026, 7, 17, 8, 0, 0).getTime()) {
       goalTasks.push({ groupId, title });
       return { threadId: `goal-thread-${++goalTask}` };
     },
-    startTurn: async (botId, threadId, prompt, runOn, triggerSource) => {
+    startTurn: async (botId, threadId, prompt, runOn, triggerSource, _onDispatchError, runId) => {
       started.push({ botId, threadId, prompt });
       runOns.push(runOn);
       triggerSources.push(triggerSource);
+      runIds.push(runId);
     },
-    startGoal: async (groupId, threadId, prompt, coordinatorBotId, runId, onDispatchError) => {
-      startedGoals.push({ groupId, threadId, prompt, coordinatorBotId, runId, onDispatchError });
+    startGoal: async (groupId, threadId, prompt, coordinatorBotId, runId, onDispatchError, target, mentions) => {
+      startedGoals.push({ groupId, threadId, prompt, coordinatorBotId, runId, onDispatchError, target: target as "room-goal" | "room-message", mentions });
     },
     interruptTurn: async (botId, threadId) => {
       interruptedTurns.push({ botId, threadId });
@@ -104,6 +108,7 @@ function harness(start = new Date(2026, 7, 17, 8, 0, 0).getTime()) {
     startedGoals,
     runOns,
     triggerSources,
+    runIds,
     taskTitles,
     goalTasks,
     interruptedTurns,
@@ -169,6 +174,25 @@ describe("bounded scheduled overlap and run health", () => {
     expect(h.manager.listRuns().filter(run => run.status === "queued")).toHaveLength(0);
   });
 
+  it("holds the next scheduled occurrence while a finished run's thread works a follow-up", async () => {
+    const h = harness(start);
+    const live = new Set<string>();
+    h.options.turnLive = (run) => live.has(run.threadId ?? "");
+    h.manager.create(input());
+    h.setNow(start + 5 * 60_000); await h.manager.tick();
+    finish(h, "thread-1", true);
+    expect(h.manager.listRuns()[0].status).toBe("completed");
+    // The person's follow-up keeps the finished run's conversation busy.
+    live.add("thread-1");
+    h.setNow(start + 10 * 60_000); await h.manager.tick();
+    h.setNow(start + 15 * 60_000); await h.manager.tick();
+    expect(h.started).toHaveLength(1);
+    expect(realRuns(h.manager.listRuns()).map(run => run.status).sort()).toEqual(["completed", "queued"]);
+    live.delete("thread-1");
+    await h.manager.tick();
+    expect(h.started.map(turn => turn.threadId)).toEqual(["thread-1", "thread-2"]);
+  });
+
   it("does not let queue mode accumulate work when the bot is busy before its first run", async () => {
     const h = harness(start); h.setBot("busy");
     const routine = h.manager.create({ ...input(), overlap: "queue" });
@@ -184,13 +208,20 @@ describe("bounded scheduled overlap and run health", () => {
     expect(new RoutineManager(h.options).listRoutines()[0].overlap).toBeUndefined();
   });
 
-  it("leaves explicit manual requests independent of the scheduled queue", async () => {
+  it("leaves explicit manual requests independent of the scheduled queue, unless the routine keeps one conversation", async () => {
     const h = harness(start);
-    const routine = h.manager.create({ ...input(), overlap: "queue" });
+    const routine = h.manager.create({ ...input(), overlap: "queue", sameConversation: false });
     h.setNow(start + 5 * 60_000); await h.manager.tick();
     h.manager.runNow(routine.id); await h.manager.tick();
     expect(h.started).toHaveLength(2);
     expect(h.manager.listRuns().map(run => run.triggerSource).sort()).toEqual(["manual", "schedule"]);
+
+    const kept = harness(start);
+    const one = kept.manager.create({ ...input(), overlap: "queue" });
+    kept.setNow(start + 5 * 60_000); await kept.manager.tick();
+    const manual = kept.manager.runNow(one.id)!; await kept.manager.tick();
+    expect(kept.started).toHaveLength(1);
+    expect(kept.manager.listRuns().find((run) => run.id === manual.id)?.status).toBe("queued");
   });
 
   it("rolls the skip counter and scheduler cursor back together on a failed write", async () => {
@@ -233,7 +264,7 @@ describe("bounded scheduled overlap and run health", () => {
     expect(h.manager.listRoutines()[0].nextRunAt).toBe(start + 10 * 60_000);
   });
 
-  it.each(["bot", "room-goal"] as const)("keeps a %s run queued on its task when the write that starts it fails, and starts it there at the next tick", async (target) => {
+  it.each(["bot", "room-goal", "room-message"] as const)("keeps a %s run queued on its task when the write that starts it fails, and starts it there at the next tick", async (target) => {
     const h = harness(start);
     h.manager.create(target === "bot" ? input() : { ...input(), target, botId: "chief-1", groupId: "room-1" });
     const manager = h.manager as unknown as { save(): void };
@@ -298,24 +329,33 @@ describe("bounded scheduled overlap and run health", () => {
     await h.manager.tick();
   });
 
-  it("keeps a run that failed only on a step, after its reply came back, failed but marked partly done", async () => {
+  it("completes a run, partly done, only when a refusal carried the reply; a broken step, a missing reply or another stop still fails", async () => {
     const h = harness(start);
     const routine = h.manager.create({ ...input(), enabled: false });
     const event = (threadId: string, patch: Record<string, unknown>) => h.manager.handleRuntimeEvent({ eventId: `e-${Math.random()}`, provider: "fake", threadId, createdAt: new Date().toISOString(), ...patch } as Parameters<typeof h.manager.handleRuntimeEvent>[0]);
-    const attempt = async (threadId: string, partial: boolean, { reply = true, cutOff = false } = {}) => {
+    const attempt = async (threadId: string, partial: boolean, { reply = true, cutOff = false, stopReason, refused = false }: { reply?: boolean; cutOff?: boolean; stopReason?: string; refused?: boolean } = {}) => {
       h.manager.runNow(routine.id); await h.manager.tick();
       if (reply) event(threadId, { type: "item.completed", itemType: "assistant_text", itemId: "reply", text: "Here is the summary." });
-      event(threadId, { type: "runtime.error", message: "Stopped because the tool call “read_file” failed.", terminal: true, ...(partial ? { partial: true } : {}) });
+      const message = refused ? "Stopped because the tool call “shell_exec” wasn't allowed." : "Stopped because the tool call “read_file” failed.";
+      event(threadId, { type: "runtime.error", message, terminal: true, ...(partial ? { partial: true } : {}), ...(refused ? { refusedAfterReply: true } : {}) });
       if (cutOff) h.manager.failThread(threadId, "Provider settings changed");
-      else event(threadId, { type: "turn.completed", ok: false, stopReason: partial ? "tool_error" : "refusal" });
+      else event(threadId, { type: "turn.completed", ok: false, stopReason: stopReason ?? (partial ? "tool_error" : "refusal"), ...(refused ? { denials: ["shell_exec"] } : {}) });
     };
     await attempt("thread-1", true);
     await attempt("thread-2", false);
     await attempt("thread-3", true, { reply: false });
     await attempt("thread-4", true, { cutOff: true });
-    const [partly, failed, silent, cutOff] = h.manager.listRuns().sort((a, b) => a.threadId!.localeCompare(b.threadId!));
+    await attempt("thread-5", true, { refused: true });
+    await attempt("thread-6", true, { refused: true, reply: false });
+    await attempt("thread-7", true, { refused: true, stopReason: "refusal" });
+    const [partly, failed, silent, cutOff, refused, refusedSilent, refusedOtherStop] = h.manager.listRuns().sort((a, b) => a.threadId!.localeCompare(b.threadId!));
+    // A step that broke after the reply: the reply is no proof, so the run fails, marked partly done.
     expect(partly).toMatchObject({ status: "failed", partial: true, output: "Here is the summary.", error: expect.stringContaining("read_file") });
     expect([failed, silent, cutOff].map((run) => [run.status, run.partial])).toEqual([["failed", undefined], ["failed", undefined], ["queued", undefined]]);
+    // A refusal that carried the reply ran nothing: the run completes, partly done, with the refused step kept.
+    expect(refused).toMatchObject({ status: "completed", partial: true, output: "Here is the summary.", error: expect.stringContaining("shell_exec"), denials: ["shell_exec"] });
+    // With no reply, or another stop, a refusal still fails the run.
+    expect([refusedSilent, refusedOtherStop].map((run) => [run.status, run.partial])).toEqual([["failed", undefined], ["failed", true]]);
   });
 
   it("tells of a failure once per streak, and again when it changes or after a run completes", async () => {
@@ -582,6 +622,56 @@ describe("a run left waiting for the person", () => {
     expect(h.startedGoals).toHaveLength(2);
   });
 
+  it.each(["needs-input", "paused"] as const)("keeps a room goal that is %s waiting through a restart, fails one still working, and lets the next occurrence replace the wait", async (status) => {
+    const h = harness(monday);
+    const asking = h.manager.create({ ...daily, name: "Team check", target: "room-goal", botId: "chief-1", groupId: "room-1" });
+    const working = h.manager.create({ ...daily, name: "Team build", target: "room-goal", botId: "chief-1", groupId: "room-2" });
+    h.setNow(asking.nextRunAt!); await h.manager.tick();
+    const [waiting, running] = [asking, working].map((routine) => h.manager.listRuns().find((run) => run.routineId === routine.id)!);
+    h.manager.finishGoalRun(waiting.id, status, "Which launch date?");
+    const cut: string[] = [];
+    h.options.onRunCut = (run) => cut.push(run.id);
+
+    const restarted = new RoutineManager(h.options);
+    expect(restarted.listRuns().find((run) => run.id === waiting.id)).toMatchObject({ status: "waiting", goalStatus: status, attention: "Which launch date?" });
+    expect(restarted.listRuns().find((run) => run.id === running.id)).toMatchObject({ status: "failed", goalStatus: "failed", error: "OpenMausBot restarted while this routine was running" });
+    expect([cut, h.failed.map((run) => run.id)]).toEqual([[running.id], [running.id]]);
+
+    h.setNow(restarted.listRoutines().find((routine) => routine.id === asking.id)!.nextRunAt!); await restarted.tick();
+    expect(restarted.listRuns().find((run) => run.id === waiting.id)).toMatchObject({ status: "cancelled", goalStatus: "stopped", error: ROUTINE_SUPERSEDED });
+  });
+
+  it.each(["needs-input", "paused"] as const)("starts the wait clock once when an older room goal is %s", async (status) => {
+    const h = harness(monday);
+    const routine = h.manager.create({ ...daily, target: "room-goal", groupId: "room-1", botId: "chief-1",
+      schedule: { type: "interval", everyMinutes: 15, anchorAt: monday } });
+    const first = routine.nextRunAt!;
+    h.setNow(first); await h.manager.tick();
+    const goal = h.manager.listRuns()[0];
+    h.manager.finishGoalRun(goal.id, status, "Which launch date?");
+    h.manager.close();
+    const disk = JSON.parse(readFileSync(h.options.file!, "utf8"));
+    delete disk.runs[0].waitingSince;
+    writeFileSync(h.options.file!, JSON.stringify(disk));
+
+    const boot = first + minutes(1);
+    h.setNow(boot);
+    const upgraded = new RoutineManager(h.options);
+    expect(upgraded.listRuns()[0]).toMatchObject({ status: "waiting", goalStatus: status, waitingSince: boot, attention: "Which launch date?" });
+    upgraded.close();
+    h.setNow(first + minutes(10));
+    const restarted = new RoutineManager(h.options);
+    expect(restarted.listRuns()[0].waitingSince).toBe(boot);
+
+    h.setNow(first + minutes(15)); await restarted.tick();
+    h.setNow(first + minutes(30)); await restarted.tick();
+    expect(h.startedGoals).toHaveLength(1);
+    expect(restarted.listRoutines()[0].skippedRuns).toBe(2);
+    h.setNow(first + minutes(45)); await restarted.tick();
+    expect(restarted.listRuns().find((run) => run.id === goal.id)).toMatchObject({ status: "cancelled", goalStatus: "stopped", error: ROUTINE_SUPERSEDED });
+    expect(h.startedGoals).toHaveLength(2);
+  });
+
   it("carries a wait across a restart, and times a wait saved by an older version from the restart", async () => {
     const h = harness(monday);
     const routine = h.manager.create(daily);
@@ -656,6 +746,23 @@ describe("a run waiting on an approval nobody is there to give", () => {
     expect(h.failed.map((run) => run.error)).toEqual([stopped]);
     await vi.waitFor(() => expect(h.interruptedTurns).toEqual([{ botId: "maus-1", threadId: "thread-1" }]));
     expect(JSON.parse(readFileSync(h.options.file!, "utf8")).runs[0]).toMatchObject({ status: "failed", error: stopped });
+  });
+
+  it("uses its run limit beside a question its engine does not wait for, whose answer ends no other wait", async () => {
+    const h = harness();
+    const at = await started(h);
+    h.manager.handleRuntimeEvent({ ...opened("thread-1", "q1", "ask_user", "Which?", "question"), blocking: false });
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "running" });
+    expect(h.manager.listRuns()[0]).not.toHaveProperty("asked");
+    h.manager.handleRuntimeEvent(opened("thread-1", "r1", "Bash"));
+    h.manager.handleRuntimeEvent({ ...resolved("thread-1", "q1", "user", "answer"), blocking: false });
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "waiting" });
+    h.manager.handleRuntimeEvent(resolved("thread-1", "r1", "user"));
+    h.manager.handleRuntimeEvent({ ...opened("thread-1", "q2", "ask_user", "Which?", "question"), blocking: false });
+
+    h.setNow(at + minutes(12)); await h.manager.tick();
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "failed" });
+    await vi.waitFor(() => expect(h.interruptedTurns).toEqual([{ botId: "maus-1", threadId: "thread-1" }]));
   });
 
   it("counts only the time it worked toward the limit once the person answers", async () => {
@@ -771,7 +878,21 @@ describe("cron routines use the existing persistent scheduler", () => {
     expect(h.manager.listRoutines()[0].nextRunAt).toBe(Date.parse("2026-11-01T09:00:00Z"));
   });
 
-  it("asks the computer to stay awake for the hour before a due routine and while a run is in flight", async () => {
+  it("holds summaries only for the bot with a routine due soon or already running", async () => {
+    const h = harness(start);
+    const routine = h.manager.create(input());
+    const at = routine.nextRunAt!;
+    expect(h.manager.holdsSummary("maus-1", at - 60_001, 60_000)).toBe(false);
+    expect(h.manager.holdsSummary("maus-1", at - 60_000, 60_000)).toBe(true);
+    expect(h.manager.holdsSummary("maus-2", at, 60_000)).toBe(false);
+    h.setNow(at);
+    await h.manager.tick();
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "running" });
+    expect(h.manager.holdsSummary("maus-1", at, 60_000)).toBe(true);
+    expect(h.manager.holdsSummary("maus-2", at, 60_000)).toBe(false);
+  });
+
+  it("asks the computer to stay awake for the hour before a due routine, and leaves a started run to its bot's turn", async () => {
     const h = harness(start);
     expect(h.manager.wakeHold()).toEqual({ hold: false });
     const routine = h.manager.create(input());
@@ -786,7 +907,7 @@ describe("cron routines use the existing persistent scheduler", () => {
     h.setNow(h.manager.listRoutines()[0].nextRunAt!);
     await h.manager.tick(); await h.manager.tick();
     expect(h.manager.listRuns()[0]).toMatchObject({ status: "running" });
-    expect(h.manager.wakeHold()).toEqual({ hold: true, reason: "running" });
+    expect(h.manager.wakeHold()).toEqual({ hold: false });
   });
 
   it.each([8, 20])("catches up once with the newest slot after %i hours and counts the missed minute slots on one row", async (hours) => {
@@ -1632,6 +1753,38 @@ describe("RoutineManager", () => {
     expect(new RoutineManager(h.options).listRuns()).toHaveLength(1);
   });
 
+  it("fails a run the restart after a memory freeze cut, with the given line, instead of starting it again", async () => {
+    const h = harness();
+    const routine = h.manager.create({ name: "Prices", prompt: "Check the prices page", botId: "maus-1", schedule: { type: "once", at: new Date(2026, 7, 17, 8, 5).getTime() } });
+    h.setNow(routine.nextRunAt!);
+    await h.manager.tick();
+    const line = "Ran out of room, so I closed the browser to keep everything else running.";
+    const asked: Array<[string, string]> = [];
+    h.options.restartCut = (threadId, startedAt) => { asked.push([threadId, typeof startedAt]); return line; };
+    h.options.onRunFailed = (run) => h.failed.push(run);
+    const reloaded = new RoutineManager(h.options);
+    expect(asked).toEqual([["thread-1", "number"]]);
+    expect(reloaded.listRuns()).toMatchObject([{ routineId: routine.id, status: "failed", threadId: "thread-1", error: line }]);
+    expect(reloaded.listRuns()[0]!.retried).toBeUndefined();
+    expect(h.failed).toMatchObject([{ status: "failed", error: line }]);
+    h.setNow(routine.nextRunAt! + 60_000);
+    await reloaded.tick();
+    expect(h.started.map((turn) => turn.threadId)).toEqual(["thread-1"]);
+  });
+
+  it("keeps a run that waits on teammates' hand-offs waiting through the restart after a memory freeze", async () => {
+    const h = harness();
+    const routine = h.manager.create({ name: "Prices", prompt: "Check the prices page", botId: "maus-1", schedule: { type: "once", at: new Date(2026, 7, 17, 8, 5).getTime() } });
+    h.setNow(routine.nextRunAt!);
+    await h.manager.tick();
+    const asked: string[] = [];
+    h.options.restartCut = (threadId) => { asked.push(threadId); return "Ran out of room, so I closed the browser to keep everything else running."; };
+    h.options.hasPendingDelegations = () => true;
+    const reloaded = new RoutineManager(h.options);
+    expect(asked).toEqual([]);
+    expect(reloaded.listRuns()).toMatchObject([{ routineId: routine.id, status: "waiting", threadId: "thread-1" }]);
+  });
+
   it("migrates optional attachment and timeout metadata without losing legacy records", () => {
     const h = harness();
     h.setBot("busy");
@@ -2394,6 +2547,59 @@ describe("RoutineManager", () => {
     ]);
   });
 
+  it("keeps a run that already delivered its report as partly done when its limit stops it", async () => {
+    const h = harness();
+    const routine = h.manager.create({
+      name: "Bounded check",
+      prompt: "Check the queue",
+      botId: "maus-timeout",
+      schedule: { type: "daily", time: "23:59", weekdays: [1] },
+      timeoutMinutes: 5,
+    });
+    const run = h.manager.runNow(routine.id)!;
+    await h.manager.tick();
+    const startedAt = h.manager.listRuns().find((candidate) => candidate.id === run.id)?.startedAt;
+    h.manager.handleRuntimeEvent({ eventId: "reply", provider: "fake", threadId: "thread-1", createdAt: new Date().toISOString(), type: "item.completed", itemType: "assistant_text", itemId: "reply", text: "The invoice is issued and validated." } as Parameters<typeof h.manager.handleRuntimeEvent>[0]);
+
+    h.setNow(startedAt! + 5 * 60_000);
+    await h.manager.tick();
+
+    expect(h.manager.listRuns().find((candidate) => candidate.id === run.id)).toMatchObject({
+      status: "failed",
+      partial: true,
+      output: "The invoice is issued and validated.",
+      error: "Stopped after reaching the 5-minute run limit",
+    });
+  });
+
+  it("keeps the report it delivered when a later empty item arrives before its limit stops it", async () => {
+    const h = harness();
+    const routine = h.manager.create({
+      name: "Bounded check",
+      prompt: "Check the queue",
+      botId: "maus-timeout",
+      schedule: { type: "daily", time: "23:59", weekdays: [1] },
+      timeoutMinutes: 5,
+    });
+    const run = h.manager.runNow(routine.id)!;
+    await h.manager.tick();
+    const startedAt = h.manager.listRuns().find((candidate) => candidate.id === run.id)?.startedAt;
+    const say = (itemId: string, text: string) => h.manager.handleRuntimeEvent({ eventId: itemId, provider: "fake", threadId: "thread-1", createdAt: new Date().toISOString(), type: "item.completed", itemType: "assistant_text", itemId, text } as Parameters<typeof h.manager.handleRuntimeEvent>[0]);
+    say("reply", "The invoice is issued and validated.");
+    say("blank", "   ");
+    say("empty", "");
+
+    h.setNow(startedAt! + 5 * 60_000);
+    await h.manager.tick();
+
+    expect(h.manager.listRuns().find((candidate) => candidate.id === run.id)).toMatchObject({
+      status: "failed",
+      partial: true,
+      output: "The invoice is issued and validated.",
+      error: "Stopped after reaching the 5-minute run limit",
+    });
+  });
+
   it("keeps legacy duration metadata without imposing a timeout", async () => {
     const h = harness();
     const routine = h.manager.create({
@@ -2829,6 +3035,104 @@ describe("RoutineManager", () => {
     expect(botRoutine?.groupId).toBeUndefined();
   });
 
+  it("requires a room for scheduled messages and keeps them local and attachment-free", () => {
+    const h = harness();
+    const base = { name: "Standup", prompt: "@everyone Share today's plan", target: "room-message" as const, botId: "chief-1", groupId: "room-1", schedule: { type: "daily" as const, time: "09:00", weekdays: [1] } };
+    expect(() => h.manager.create({ ...base, groupId: null })).toThrow(/Choose a room/);
+    expect(() => h.manager.create({ ...base, runOn: "cloud" })).toThrow(/only run on this computer/i);
+    expect(() => h.manager.create({ ...base, attachments: [{ id: "brief", kind: "file", name: "brief.txt", path: "/tmp/brief.txt", size: 10 }] })).toThrow(/do not support attachments/i);
+    expect(h.manager.create(base)).toMatchObject({ target: "room-message", groupId: "room-1", runOn: "maus" });
+  });
+
+  it("keeps a scheduled message's picked bots and hands them to its start, until its words change", async () => {
+    const h = harness();
+    const base = { name: "Standup", prompt: "@Alex Share today's plan", target: "room-message" as const, botId: "chief-1", groupId: "room-1", schedule: { type: "daily" as const, time: "09:00", weekdays: [1] } };
+    const routine = h.manager.create({ ...base, mentions: ["alex-2"] });
+    expect(routine.mentions).toEqual(["alex-2"]);
+    h.manager.runNow(routine.id); await h.manager.tick();
+    expect(h.startedGoals[0]).toMatchObject({ target: "room-message", prompt: base.prompt, mentions: ["alex-2"] });
+    expect(h.manager.update(routine.id, { name: "Standup note" })?.mentions).toEqual(["alex-2"]);
+    expect(h.manager.update(routine.id, { prompt: "@Alex Share the plan" })?.mentions).toBeUndefined();
+    expect(() => h.manager.create({ ...base, mentions: ["not an id"] })).toThrow(/@ list/);
+    expect(h.manager.create({ ...base, target: "bot", mentions: ["alex-2"] }).mentions).toBeUndefined();
+  });
+
+  it("settles a scheduled room message only after the whole room round", async () => {
+    const h = harness();
+    const routine = h.manager.create({ name: "Standup", prompt: "@everyone Share today's plan", target: "room-message", botId: "chief-1", groupId: "room-1", schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    h.manager.runNow(routine.id); await h.manager.tick();
+    const run = h.manager.listRuns()[0]!;
+    expect(h.startedGoals[0]).toMatchObject({ groupId: "room-1", threadId: "goal-thread-1", prompt: "@everyone Share today's plan", target: "room-message" });
+    const base = { provider: "fake", threadId: "goal-thread-1", createdAt: new Date().toISOString() } as const;
+    h.manager.handleRuntimeEvent({ ...base, eventId: "one", type: "item.completed", itemType: "assistant_text", text: "One reply" } as Parameters<typeof h.manager.handleRuntimeEvent>[0]);
+    h.manager.handleRuntimeEvent({ ...base, eventId: "two", type: "turn.completed", ok: true, cost: 0.25 });
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "running", cost: 0.25, output: "One reply" });
+    h.manager.handleRuntimeEvent({ ...base, eventId: "three", type: "turn.completed", ok: true, cost: 0.5 });
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "running", cost: 0.75 });
+    expect(h.manager.finishRoomMessageRun(run.id)).toMatchObject({ status: "completed", cost: 0.75 });
+    expect(new RoutineManager(h.options).listRoutines()[0]).toMatchObject({ target: "room-message", groupId: "room-1" });
+  });
+
+  it("settles a scheduled room message failure after its members finish", async () => {
+    const h = harness();
+    const routine = h.manager.create({ name: "Standup", prompt: "Share the plan", target: "room-message", botId: "chief-1", groupId: "room-1", schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    h.manager.runNow(routine.id); await h.manager.tick();
+    const run = h.manager.listRuns()[0]!;
+    h.manager.handleRuntimeEvent({ eventId: "failed", provider: "fake", threadId: "goal-thread-1", createdAt: new Date().toISOString(), type: "turn.completed", ok: false, stopReason: "refusal" });
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "running" });
+    expect(h.manager.finishRoomMessageRun(run.id)).toMatchObject({ status: "failed" });
+  });
+
+  it("keeps a scheduled room message open until delegated room work settles", async () => {
+    const h = harness();
+    let pending = true;
+    h.options.hasPendingDelegations = () => pending;
+    const routine = h.manager.create({ name: "Standup", prompt: "Share the plan", target: "room-message", botId: "chief-1", groupId: "room-1", schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    const run = h.manager.runNow(routine.id)!; await h.manager.tick();
+    expect(h.manager.finishRoomMessageRun(run.id)).toMatchObject({ status: "waiting" });
+    pending = false;
+    h.manager.handleRuntimeEvent({ eventId: "settled", provider: "fake", threadId: "goal-thread-1", createdAt: new Date().toISOString(), type: "turn.completed", ok: true });
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "completed" });
+  });
+
+  it("queues a timed room message behind a busy room, then starts exactly one round", async () => {
+    const h = harness();
+    const routine = h.manager.create({ name: "Standup", prompt: "@everyone Share the plan", target: "room-message", botId: "chief-1", groupId: "room-1", schedule: { type: "once", at: new Date(2026, 7, 17, 8, 1).getTime() } });
+    h.setGoal("busy"); h.setNow(routine.nextRunAt!); await h.manager.tick();
+    expect(h.manager.listRuns()).toEqual([expect.objectContaining({ status: "queued", target: "room-message", triggerSource: "schedule" })]);
+    expect(h.startedGoals).toHaveLength(0);
+    h.setGoal("ready"); await h.manager.tick(); await h.manager.tick();
+    expect(h.startedGoals).toHaveLength(1);
+    expect(h.startedGoals[0]).toMatchObject({ target: "room-message", groupId: "room-1", prompt: routine.prompt });
+    const run = h.manager.listRuns()[0]!;
+    expect(h.manager.finishRoomMessageRun(run.id)).toMatchObject({ status: "completed" });
+    expect(h.manager.finishRoomMessageRun(run.id)).toBeNull();
+  });
+
+  it.each(["cancel", "pause", "delete-room", "round-stop"] as const)("keeps a scheduled room message stopped after %s, even if a member finishes later", async (action) => {
+    const h = harness();
+    const routine = h.manager.create({ name: "Standup", prompt: "Share the plan", target: "room-message", botId: "chief-1", groupId: "room-1", schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    const run = h.manager.runNow(routine.id)!; await h.manager.tick();
+    if (action === "cancel") await h.manager.cancelRun(run.id);
+    else if (action === "pause") h.manager.update(routine.id, { enabled: false });
+    else if (action === "delete-room") h.manager.disableForGroup("room-1");
+    else h.manager.finishRoomMessageRun(run.id, true);
+    expect(h.manager.listRuns()[0]).toMatchObject({ status: "cancelled", target: "room-message" });
+    expect(h.manager.listRuns()[0]).not.toHaveProperty("goalStatus");
+    expect(h.manager.finishRoomMessageRun(run.id)).toBeNull();
+    if (action === "cancel" || action === "pause") expect(h.interruptedGoals).toContainEqual({ groupId: "room-1", threadId: "goal-thread-1" });
+  });
+
+  it("fails a scheduled room message when dispatch or the room round fails", async () => {
+    const h = harness();
+    const routine = h.manager.create({ name: "Standup", prompt: "Share the plan", target: "room-message", botId: "chief-1", groupId: "room-1", schedule: { type: "daily", time: "09:00", weekdays: [1] } });
+    const run = h.manager.runNow(routine.id)!; await h.manager.tick();
+    expect(h.manager.finishRoomMessageRun(run.id, false, "The member could not start")).toMatchObject({ status: "failed", error: "The member could not start" });
+    const refused = h.manager.runNow(routine.id)!; await h.manager.tick();
+    h.startedGoals.at(-1)!.onDispatchError("The room has no available responder");
+    expect(h.manager.listRuns().find((candidate) => candidate.id === refused.id)).toMatchObject({ status: "failed", error: "The room has no available responder" });
+  });
+
   it("rejects malformed or unbounded attachment metadata", () => {
     const h = harness();
     const base = {
@@ -2900,6 +3204,7 @@ describe("RoutineManager", () => {
     expect(h.started).toEqual([{ botId: "maus-webhook", threadId: "thread-1", prompt: "Handle ticket 42" }]);
     expect(h.runOns).toEqual(["cloud"]);
     expect(h.triggerSources).toEqual(["webhook"]);
+    expect(h.runIds).toEqual([queued.id]);
     expect(h.taskTitles).toHaveLength(1);
   });
 
@@ -3625,6 +3930,21 @@ describe("run on startup", () => {
     expect(booted.listRuns()).toHaveLength(1);
   });
 
+  it("records a skipped offline occurrence separately from the startup run", async () => {
+    const h = harness(start);
+    const routine = h.manager.create(daily({ runOnStartup: true, misfire: "skip" }));
+    h.setNow(routine.nextRunAt! + 60 * 60_000);
+    const booted = new RoutineManager(h.options);
+    booted.start();
+    try {
+      await expect.poll(() => h.started.length).toBe(1);
+      expect(h.triggerSources).toEqual(["startup"]);
+      expect(booted.listRuns()).toContainEqual(expect.objectContaining({ status: "missed", scheduledFor: routine.nextRunAt }));
+    } finally {
+      booted.stop();
+    }
+  });
+
   it("does not double a routine the scheduler is already catching up", async () => {
     const h = harness(start);
     const routine = h.manager.create(daily({ runOnStartup: true }));
@@ -4087,9 +4407,11 @@ describe("turning a schedule back on, and a deleted bot's schedules", () => {
     expect(h.started).toEqual([]);
   });
 
+  // The host hands this only a bot the person paused (bot-holds.ts): one the Starter limit paused is woken for its routine
+  // (host/starter-routine-wake.ts) and never reaches here.
   it("fails a paused bot's runs at once in the person's words, making no conversation and waking nothing for them", async () => {
     const h = harness(start);
-    let paused: string | null = "Paused: Starter keeps 5 bots awake.";
+    let paused: string | null = "Ada is paused, so it takes no new work.";
     h.options.pausedText = (botId) => (botId === "maus-1" ? paused : null);
     h.manager.create(once(start + 60_000));
     expect(h.manager.nextDueAt()).toBeNull();
@@ -4098,7 +4420,7 @@ describe("turning a schedule back on, and a deleted bot's schedules", () => {
     h.manager.enqueueWebhook({ webhookId: "hook", webhookName: "New lead", prompt: "Handle it", botId: "maus-1", runOn: "maus", deliveryId: "d1", receivedAt: start });
     await h.manager.tick();
     expect([h.taskTitles, h.started]).toEqual([[], []]);
-    expect(h.manager.listRuns().map((run) => [run.status, run.error])).toEqual([["failed", "Paused: Starter keeps 5 bots awake."], ["failed", "Paused: Starter keeps 5 bots awake."]]);
+    expect(h.manager.listRuns().map((run) => [run.status, run.error])).toEqual([["failed", "Ada is paused, so it takes no new work."], ["failed", "Ada is paused, so it takes no new work."]]);
 
     paused = null;
     h.manager.create(once(start + 120_000));
@@ -4110,7 +4432,7 @@ describe("turning a schedule back on, and a deleted bot's schedules", () => {
     const paused = "Ada is paused, so it takes no new work.";
     h.options.pausedText = (botId) => (botId === "maus-1" ? paused : null);
     h.options.held = (botId) => botId === "maus-1";
-    const routine = h.manager.create(once(start + 60_000));
+    const routine = h.manager.create({ ...once(start), schedule: { type: "interval", everyMinutes: 60, anchorAt: start + 60_000 } });
     h.setNow(start + 60_000);
     await h.manager.tick();
     h.manager.enqueueWebhook({ webhookId: "hook", webhookName: "New lead", prompt: "Handle it", botId: "maus-1", runOn: "maus", deliveryId: "d1", receivedAt: start });
@@ -4122,6 +4444,19 @@ describe("turning a schedule back on, and a deleted bot's schedules", () => {
     await h.manager.tick();
     expect(h.manager.listRuns().find((run) => run.manual)).toMatchObject({ status: "failed", error: paused });
     expect(h.failed).toHaveLength(1);
+  });
+});
+
+describe("an app-event run its automation refuses as it starts", () => {
+  it("does not start a queued app-event run its automation now refuses, and tells the hook which run it is", async () => {
+    const h = harness();
+    const refused = "Its bot may no longer use this account, so this event's run did not start";
+    h.options.pausedText = (_botId, run) => (run?.eventSource === "app" && run.webhookId === "trigger-1" ? refused : null);
+    h.manager.enqueueWebhook({ webhookId: "trigger-1", webhookName: "Sales mail", prompt: "Draft a reply.", botId: "maus-1", runOn: "maus", deliveryId: "msg_1", receivedAt: Date.now(), eventSource: "app" });
+    h.manager.enqueueWebhook({ webhookId: "trigger-2", webhookName: "Support mail", prompt: "Draft a reply.", botId: "maus-1", runOn: "maus", deliveryId: "msg_2", receivedAt: Date.now(), eventSource: "app" });
+    await h.manager.tick();
+    expect(h.started).toHaveLength(1);
+    expect(h.manager.listRuns().map((run) => [run.webhookId, run.status, run.error])).toEqual(expect.arrayContaining([["trigger-1", "failed", refused], ["trigger-2", "running", undefined]]));
   });
 });
 
@@ -4284,6 +4619,49 @@ describe("runs that report into a chat", () => {
     expect(h.taskTitles).toHaveLength(0);
   });
 
+  it("keeps whose turn set a wait on its follow-up's run across a restart, tells where it reports, and gives no other event that word", () => {
+    const h = harness();
+    const asked: unknown[] = [];
+    h.options.eventResultsThread = (event) => { asked.push(event); return "results"; };
+    const event = { prompt: "[Wait finished: the build] Deploy.", botId: "maus-1", runOn: "maus" as const, receivedAt: Date.now() };
+    const owners = h.manager.enqueueWebhook({ ...event, webhookId: "wait:w1", webhookName: "the build", deliveryId: "w1", eventSource: "wait", waitSetBy: "owner" });
+    const unknown = h.manager.enqueueWebhook({ ...event, webhookId: "wait:w2", webhookName: "the tests", deliveryId: "w2", eventSource: "wait" });
+    const app = h.manager.enqueueWebhook({ ...event, webhookId: "trigger-1", webhookName: "Mail", deliveryId: "m1", eventSource: "app", waitSetBy: "owner" });
+    const hook = h.manager.enqueueWebhook({ ...event, webhookId: "hook", webhookName: "Hook", deliveryId: "d1", waitSetBy: "owner" });
+    expect(asked[0]).toMatchObject({ eventSource: "wait", waitSetBy: "owner" });
+    for (const manager of [h.manager, new RoutineManager(h.options)]) {
+      const run = (id: string) => manager.listRuns().find((one) => one.id === id)!;
+      expect(run(owners.id)).toMatchObject({ triggerSource: "webhook", eventSource: "wait", waitSetBy: "owner" });
+      for (const other of [unknown, app, hook]) expect(run(other.id)).not.toHaveProperty("waitSetBy");
+    }
+  });
+
+  it("keeps that a wait's follow-up may use the lent computer only on a wait's run", () => {
+    const h = harness();
+    const event = { prompt: "[Wait finished: the build] Deploy.", botId: "maus-1", runOn: "maus" as const, receivedAt: Date.now() };
+    const lent = h.manager.enqueueWebhook({ ...event, webhookId: "wait:w1", webhookName: "the build", deliveryId: "w1", eventSource: "wait", waitLends: true });
+    const app = h.manager.enqueueWebhook({ ...event, webhookId: "trigger-1", webhookName: "Mail", deliveryId: "m1", eventSource: "app", waitLends: true });
+    const hook = h.manager.enqueueWebhook({ ...event, webhookId: "hook", webhookName: "Hook", deliveryId: "d1", waitLends: true });
+    for (const manager of [h.manager, new RoutineManager(h.options)]) {
+      const run = (id: string) => manager.listRuns().find((one) => one.id === id)!;
+      expect(run(lent.id)).toMatchObject({ eventSource: "wait", waitLends: true });
+      for (const other of [app, hook]) expect(run(other.id)).not.toHaveProperty("waitLends");
+    }
+  });
+
+  it("keeps the SDK tenant a wait's follow-up works for across a restart, and shows it on no copy of the run", () => {
+    const h = harness();
+    const event = { prompt: "[Wait finished: the build] Deploy.", botId: "maus-1", runOn: "maus" as const, receivedAt: Date.now(), waitTenant: "north" };
+    const follow = h.manager.enqueueWebhook({ ...event, webhookId: "wait:w1", webhookName: "the build", deliveryId: "w1", eventSource: "wait" });
+    const app = h.manager.enqueueWebhook({ ...event, webhookId: "trigger-1", webhookName: "Mail", deliveryId: "m1", eventSource: "app" });
+    for (const manager of [h.manager, new RoutineManager(h.options)]) {
+      expect([follow.id, app.id, "gone", undefined].map((id) => manager.waitTenantOf(id))).toEqual(["north", undefined, undefined, undefined]);
+      expect(JSON.stringify([manager.listRuns(), manager.runById(follow.id)])).not.toContain("north");
+    }
+    expect(h.emitted).not.toHaveLength(0);
+    expect(JSON.stringify([follow, h.emitted])).not.toContain("north");
+  });
+
   it("finds a conversation's live run before an older finished one", async () => {
     const h = harness();
     h.options.joinConversation = () => "chat";
@@ -4428,16 +4806,72 @@ describe("schedule automations that keep one conversation", () => {
     expect(new RoutineManager(h.options).listRoutines()[0]).toMatchObject({ sameConversation: true, continuity: true });
   });
 
-  it("opens a new conversation for every run by default and once turned off", async () => {
+  it("keeps one conversation by default for a new repeating routine, and opens a new one for every run once turned off", async () => {
     const h = harness();
     const routine = h.manager.create(daily);
-    expect(routine.sameConversation).toBeUndefined();
-    expect(await twoRuns(h, routine.id)).toEqual(["thread-1", "thread-2"]);
+    expect(routine.sameConversation).toBe(true);
+    expect(await twoRuns(h, routine.id)).toEqual(["thread-1", "thread-1"]);
 
     const other = harness();
-    const on = other.manager.create({ ...daily, sameConversation: true });
+    const on = other.manager.create(daily);
     expect(other.manager.update(on.id, { sameConversation: false })?.sameConversation).toBeUndefined();
+    expect(other.manager.update(on.id, { name: "Renamed brief" })?.sameConversation).toBeUndefined();
     expect(await twoRuns(other, on.id)).toEqual(["thread-1", "thread-2"]);
+  });
+
+  it("is off by default for a one-time, limit-reset, room-goal, lent-computer or several-bot routine, and when asked off", () => {
+    const h = harness();
+    const created = [
+      h.manager.create({ ...daily, schedule: { type: "once", at: Date.now() + 3_600_000 } }),
+      h.manager.create({ ...daily, schedule: { type: "limit_reset", engine: "claude", repeat: "every_reset" } as never }),
+      h.manager.create({ ...daily, target: "room-goal", botId: "chief-1", groupId: "room-1" }),
+      h.manager.create({ ...daily, useLentComputer: true }),
+      h.manager.create({ ...daily, botIds: ["maus-1", "maus-2"] }),
+      h.manager.create({ ...daily, sameConversation: false }),
+    ];
+    expect(created.map((routine) => routine.sameConversation)).toEqual([undefined, undefined, undefined, undefined, undefined, undefined]);
+  });
+
+  it("leaves a routine as it is when an edit leaves the setting out", () => {
+    const h = harness();
+    const on = h.manager.create(daily), off = h.manager.create({ ...daily, name: "Off", sameConversation: false });
+    expect(h.manager.update(on.id, { prompt: "Write a shorter brief" })?.sameConversation).toBe(true);
+    expect(h.manager.update(off.id, { prompt: "Write a shorter brief" })?.sameConversation).toBeUndefined();
+    expect(h.manager.update(off.id, { schedule: { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 3_600_000 } })?.sameConversation).toBeUndefined();
+  });
+
+  it("turns it on once for routines saved before it was the default, and a routine turned off afterwards stays off", () => {
+    const file = tempFile(), at = new Date(2026, 7, 17, 8, 0, 0).getTime();
+    const saved = (id: string, extra: Record<string, unknown> = {}) => ({
+      id, name: id, prompt: "Write the brief", target: "bot", botId: "maus-1", runOn: "maus", enabled: true, schedule: daily.schedule,
+      durationMinutes: 30, attachments: [], nextRunAt: at + 3_600_000, createdAt: at - 1000, updatedAt: at - 1000, ...extra,
+    });
+    writeFileSync(file, JSON.stringify({ version: 1, routines: [
+      saved("repeating"), saved("chosen-on", { sameConversation: true }), saved("once", { schedule: { type: "once", at: at + 3_600_000 } }),
+      saved("limit-reset", { schedule: { type: "limit_reset", engine: "claude", repeat: "every_reset", at: at + 3_600_000 } }),
+      saved("room-goal", { target: "room-goal", botId: "chief-1", groupId: "room-1" }), saved("lent", { useLentComputer: true }),
+      saved("several", { botIds: ["maus-1", "maus-2"] }), saved("brief", { checks: ["mail"], access: "read-and-draft", deliver: "brief" }),
+      saved("continuity", { continuity: true }),
+    ], runs: [] }));
+    const h = harness(at);
+    h.options.file = file;
+    h.manager = new RoutineManager(h.options);
+    const kept = () => Object.fromEntries(h.manager.listRoutines().map((routine) => [routine.id, routine.sameConversation]));
+    expect(kept()).toEqual({ repeating: true, "chosen-on": true, once: undefined, "limit-reset": undefined, "room-goal": undefined, lent: undefined, several: undefined, brief: undefined, continuity: true });
+    expect(h.manager.listRoutines().find((routine) => routine.id === "repeating")?.updatedAt).toBe(at - 1000);
+
+    h.manager.update("repeating", { sameConversation: false });
+    h.manager.close();
+    expect(JSON.parse(readFileSync(file, "utf8"))).toMatchObject({ oneConversationDefaulted: true });
+    h.manager = new RoutineManager(h.options);
+    expect(kept()).toMatchObject({ repeating: undefined, "chosen-on": true });
+  });
+
+  it("does not turn on a routine made off on a new install once it restarts", () => {
+    const h = harness();
+    const off = h.manager.create({ ...daily, sameConversation: false });
+    h.manager.close();
+    expect(new RoutineManager(h.options).listRoutines().find((routine) => routine.id === off.id)?.sameConversation).toBeUndefined();
   });
 
   it("is refused for room goals and limit-reset routines", () => {
@@ -4445,4 +4879,31 @@ describe("schedule automations that keep one conversation", () => {
     expect(() => h.manager.create({ ...daily, sameConversation: true, target: "room-goal", botId: "chief-1", groupId: "room-1" })).toThrow("Room goals do not keep one conversation");
     expect(() => h.manager.create({ ...daily, sameConversation: true, schedule: { type: "limit_reset", engine: "claude" } as never })).toThrow("already continues its conversation");
   });
+});
+
+describe("one routine as it is held (server/routines.ts)", () => {
+  it("has what the list's row says about the routine itself, with no health worked out, and nothing for an id no routine has", async () => {
+    const h = harness(Date.parse("2026-09-13T08:00:00Z"));
+    const input = () => ({ name: "Health check", prompt: "Check the fixture", botId: "maus-1", schedule: { type: "cron" as const, expression: "*/5 * * * *", timeZone: "UTC" } });
+    const first = h.manager.create(input()), second = h.manager.create({ ...input(), name: "Second", prompt: "Another" });
+    h.setNow(first.nextRunAt!); await h.manager.tick();
+    for (const id of [first.id, second.id]) {
+      const listed = h.manager.listRoutines().find((routine) => routine.id === id)!, held = h.manager.routineHeld(id)!;
+      // Everything who-wrote-it rests on is the same in both.
+      for (const field of ["id", "prompt", "target", "botId", "groupId", "attachments", "schedule", "runOn"] as const) expect(held[field]).toEqual(listed[field]);
+    }
+    expect(h.manager.routineHeld("missing")).toBeUndefined();
+  });
+});
+
+it("records the revision after allocating results and consuming a one-shot schedule", async () => {
+  const at = Date.parse("2026-10-01T21:26:00Z");
+  const h = harness(at);
+  h.options.resolveResultsThread = () => ({ threadId: "results" });
+  h.manager.create({ name: "Brief", prompt: "Summarize", botId: "maus-1", schedule: { type: "once", at: at + 1000 } });
+  h.setNow(at + 1000);
+  await h.manager.tick();
+  const saved = h.manager.listRoutines()[0]!;
+  expect(saved.enabled).toBe(false);
+  expect(h.manager.listRuns()[0]).toMatchObject({ resultsThreadId: "results", routineRevision: saved.updatedAt });
 });

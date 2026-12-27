@@ -68,10 +68,15 @@ function lineIdentity(line: string): string {
   return factIdentity(line.replace(LEARNED_LINE, ""));
 }
 
-export function planLearned(from: { botId: string; botName: string }, texts: readonly string[], aboutMe: string, today: string, now = Date.now()): LearnedFact[] {
+/** `ownProfile`: this About me is one person's own, not the server's one profile, so the records here (which are the
+ * server's: what was forgotten in it, and the facts removed from it) do not gate it. Without that, a passage the owner
+ * forgot would silence the same fact in a member's own About me, with no way for them to say it again. Asked for only
+ * where a person saves their own profile; what a bot learns by itself (index.ts addToAboutMe) is still gated by those
+ * records, wherever it lands. */
+export function planLearned(from: { botId: string; botName: string }, texts: readonly string[], aboutMe: string, today: string, now = Date.now(), ownProfile = false): LearnedFact[] {
   const file = load();
-  const known = new Set([...file.removed, ...aboutMe.split("\n").map(lineIdentity)]);
-  const forgotten = forgottenIn(file);
+  const known = new Set([...(ownProfile ? [] : file.removed), ...aboutMe.split("\n").map(lineIdentity)]);
+  const forgotten = ownProfile ? () => false : forgottenIn(file);
   const out: LearnedFact[] = [];
   for (const raw of texts) {
     const text = redactSecretsInText(raw.replace(/\s+/g, " ").trim()).slice(0, TEXT_MAX);
@@ -164,6 +169,7 @@ export function adoptLearned(facts: readonly LearnedFact[], removed: readonly st
   const next = appendAboutMe(aboutMe, lines);
   if (next === null) return null;
   const removals = [...new Set([...file.removed, ...removed])].slice(-MAX_REMOVED);
-  if (kept.length || removals.length !== file.removed.length) save({ ...file, learned: [...file.learned, ...kept].slice(-MAX_KEPT), removed: removals });
+  const removalsChanged = removals.length !== file.removed.length || removals.some((identity, i) => identity !== file.removed[i]);
+  if (kept.length || removalsChanged) save({ ...file, learned: [...file.learned, ...kept].slice(-MAX_KEPT), removed: removals });
   return { aboutMe: next, added: lines.length };
 }

@@ -3,6 +3,7 @@ import { createPortal } from "react-dom";
 import { Loader2, X } from "lucide-react";
 import { t } from "@/lib/i18n";
 import { listenLiveFrames } from "@/lib/live-events";
+import { usePageVisible } from "@/lib/page-visible";
 import { fetchTrace } from "@/lib/usage-trace";
 import type { TraceDetail } from "../../../shared/usage-trace";
 import { TraceWaterfall } from "./TraceWaterfall";
@@ -16,36 +17,45 @@ export function useTrace(id: string, at?: number): { detail: TraceDetail | null;
   const [error, setError] = useState<string | null>(null);
   const [now, setNow] = useState(() => Date.now());
   const running = Boolean(detail?.root.running);
+  const pageVisible = usePageVisible();
   const pending = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const load = useRef<() => void>(() => {});
+  const load = useRef({ ask: () => {}, done: Promise.resolve() });
 
   useEffect(() => {
-    let current = true;
-    load.current = () => {
-      void fetchTrace(id, at)
-        .then((next) => { if (current) { setDetail(next); setError(null); setNow(Date.now()); } })
-        .catch((cause) => { if (current) setError(cause instanceof Error ? cause.message : String(cause)); });
+    const asked = new AbortController();
+    const { signal } = asked;
+    load.current.ask = () => {
+      load.current.done = fetchTrace(id, at, signal)
+        .then((next) => { if (!signal.aborted) { setDetail(next); setError(null); setNow(Date.now()); } })
+        .catch((cause) => { if (!signal.aborted) setError(cause instanceof Error ? cause.message : String(cause)); });
     };
     setDetail(null);
-    load.current();
+    load.current.ask();
     return () => {
-      current = false;
+      asked.abort();
       if (pending.current) clearTimeout(pending.current);
       pending.current = null;
     };
   }, [id, at]);
 
   useEffect(() => {
-    if (!running) return;
+    if (!running || !pageVisible) return;
+    setNow(Date.now());
     const tick = setInterval(() => setNow(Date.now()), 1_000);
-    const stop = listenLiveFrames({
+    return () => clearInterval(tick);
+  }, [running, pageVisible]);
+
+  useEffect(() => {
+    if (!running) return;
+    return listenLiveFrames({
       onFrame: (frame) => {
         if (frame.kind !== "runtime" || pending.current) return;
-        pending.current = setTimeout(() => { pending.current = null; load.current(); }, LIVE_REFRESH_MS);
+        pending.current = setTimeout(() => {
+          void load.current.done.then(() => { pending.current = null; load.current.ask(); });
+        }, LIVE_REFRESH_MS);
       },
-      onMissedFrames: () => load.current(),
+      onMissedFrames: () => load.current.ask(),
     });
-    return () => { clearInterval(tick); stop(); };
   }, [running]);
 
   return { detail, error, now };

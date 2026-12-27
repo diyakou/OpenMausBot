@@ -9,6 +9,7 @@ import type { InstanceConfigMap } from "../contracts.ts";
 import { removeTempDir } from "../testing/cleanup.ts";
 import { makeFakeDriver, type FakeDriverOptions } from "../testing/fake-driver.ts";
 import { snapshotFrom, STATUS_SAVE_DELAY_MS } from "./engine-status-file.ts";
+import { afterStartupRead } from "../first-engine-read.ts";
 import { enginesByUse, ProviderRegistry, SNAPSHOT_DEADLINE_MS, START_READ_STEP_MS } from "./registry.ts";
 
 const AVAILABLE = { state: "available", version: "0.0.0-fake" } as const;
@@ -31,7 +32,7 @@ async function engines(options: Record<string, FakeDriverOptions>, registryOptio
     if (!kind.startsWith("api")) fake.driver.defaultConfig = () => ({ cli: `${kind}-cli` });
     return fake;
   });
-  const registry = new ProviderRegistry(fakes.map((fake) => fake.driver), registryOptions);
+  const registry = new ProviderRegistry(fakes.map((fake) => fake.driver), { allowFixtureDrivers: true, ...registryOptions });
   await registry.load(configs ?? Object.fromEntries(Object.keys(options).map((kind) => [kind, { driver: kind }])));
   const probes = () => Object.fromEntries(fakes.map((fake) => [fake.driver.driverKind, fake.probes.length]));
   return { registry, probes };
@@ -50,6 +51,20 @@ afterEach(async () => {
 });
 
 describe("the start-up read", () => {
+  it("holds work that waits for the whole read (a small box's model lists) until it ends", async () => {
+    const a = gate();
+    const { registry } = await engines({ a: { holdSnapshot: a.promise } });
+    const read = registry.readAtStart(["a"]);
+    let ended = false;
+    void afterStartupRead().then(() => { ended = true; });
+    await settle();
+    expect(ended).toBe(false);
+    a.open();
+    await read;
+    await settle();
+    expect(ended).toBe(true);
+  });
+
   it("probes CLIs one at a time, the most used first, engines without a CLI at once, and a turn's own engine at once", async () => {
     const [a, b, c, d, api] = [gate(), gate(), gate(), gate(), gate()];
     const { registry, probes } = await engines({ a: { holdSnapshot: a.promise }, b: { holdSnapshot: b.promise }, c: { holdSnapshot: c.promise },
@@ -239,6 +254,16 @@ describe("the engines' recorded status", () => {
         update: { title: "t", message: "m", command: "c" } });
     expect(snapshotFrom({ state: "maybe" })).toBeNull();
     expect(snapshotFrom(undefined)).toBeNull();
+    expect(snapshotFrom({ state: "available", billing: "local" })).toEqual({ state: "available", billing: "local" });
+  });
+
+  it("keeps a valid reason code and drops one the app cannot recognize", () => {
+    const reasonCode = { code: "cli-not-found", params: { cli: "codex" } };
+    expect(snapshotFrom({ state: "unavailable", reason: "`codex` CLI not found", reasonCode })).toEqual({
+      state: "unavailable", reason: "`codex` CLI not found", reasonCode,
+    });
+    expect(snapshotFrom({ state: "unavailable", reasonCode: { code: "newer-code", params: { cli: "codex" } } })).toEqual({ state: "unavailable" });
+    expect(snapshotFrom({ state: "unavailable" })).toEqual({ state: "unavailable" });
   });
 
   it("orders the engines by how many selections name them", () => {

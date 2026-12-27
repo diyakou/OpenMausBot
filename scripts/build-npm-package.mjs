@@ -51,10 +51,14 @@ writeFileSync(
       bin: { openmausbot: "cli.js" },
       // Never bundled, so npm installs them beside the server: DuckDB and
       // resvg are native addons that npm picks per platform from their
-      // optional packages, and the 1Password SDK reads its WebAssembly core
-      // from beside itself.
+      // optional packages, the 1Password SDK reads its WebAssembly core
+      // from beside itself, and the server loads the Claude Agent SDK and
+      // Grok Build's Cursor SDK by name at run time (see loadClaudeSdk and
+      // drivers/grok-build/bridge.ts), so they must ship in dependencies.
       dependencies: {
         "@1password/sdk": app.dependencies["@1password/sdk"],
+        "@anthropic-ai/claude-agent-sdk": app.dependencies["@anthropic-ai/claude-agent-sdk"],
+        "@cursor/sdk": app.dependencies["@cursor/sdk"],
         "@duckdb/node-api": app.dependencies["@duckdb/node-api"],
         "@resvg/resvg-js": app.dependencies["@resvg/resvg-js"],
       },
@@ -99,26 +103,27 @@ Tailscale must already be installed and signed in on both devices.
 
 After the HTTPS connection is checked, scan the QR with your phone. When
 you pair an Android phone the QR is an app link, so scan it inside the
-OpenMausBot app; the web address is printed beside it if you would rather
+OpenMausBot app; the web address is printed below it if you would rather
 use a browser. On iPhone or iPad, scan with Camera for Safari, or use the
 app's own scanner. Choose Connect on the phone; scanning alone is not a
 completed pairing. Codes
-are private, single-use, and expire after five minutes. Guided phone
+are private, single-use, and expire after ten minutes. Guided phone
 access permits chat and approvals, not settings or pairing administration.
 Localhost and a bare LAN address cannot connect your phone to this server.
 
 Later launches reuse your saved choices and open OpenMausBot on this computer.
 Keep the terminal open: this is a foreground server, not a background
-service. Ctrl-C stops the server without deleting saved work. Automatic
-browser opening uses only the local address; it is skipped for SSH and
-headless sessions, and can be disabled with \`--no-open\`.
+service. Ctrl-C or closing the terminal window stops the server without
+deleting saved work. Automatic browser opening uses only the local address;
+it is skipped for SSH and headless sessions, and can be disabled with
+\`--no-open\`. If the browser asks for a code, type the one on the screen.
 
 \`\`\`sh
 openmausbot setup          # reconfigure AI and optional phone access; not a reset
 openmausbot --no-open      # do not open a browser
 openmausbot --local        # ignore saved remote access for this launch
 openmausbot --no-pair      # suppress phone prompts and invitations
-openmausbot pair           # another phone while the HTTPS server is running
+openmausbot pair --phone   # another phone while the HTTPS server is running
 openmausbot sessions       # list devices; sessions revoke ID signs one out
 openmausbot serve          # no onboarding prompts; explicit remote flags for services
 \`\`\`
@@ -147,6 +152,14 @@ For a service, use \`serve --tunnel\` after \`login\` for managed HTTPS,
 \`serve --tailscale\` for your tailnet, or your own reverse proxy. The
 \`login\` command signs in to an OpenMausBot account, not an AI provider;
 it does not start the tunnel itself.
+
+Talk to your bots without leaving the terminal: every bot, group chat and
+conversation in one window, live.
+
+\`\`\`sh
+openmausbot chat
+openmausbot completion     # Tab finishes commands and the names of your bots
+\`\`\`
 
 Scripts, CI and other agents can drive a running workspace without a screen:
 set a team up from a file, give a bot one job and wait until it and every

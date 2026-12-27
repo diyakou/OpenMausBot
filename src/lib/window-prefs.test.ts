@@ -24,6 +24,17 @@ describe("window preferences", () => {
     expect(await windowPrefValues()).toMatchObject({ "general.sendKey": "mod-enter", "general.notificationSounds": false, "appearance.pinnedCircles": true });
   });
 
+  it("reports threads as Simple shows them: off until the person turns them on, though Advanced's unset default is on", async () => {
+    values.set("omb-advanced-mode", "1");
+    expect((await windowPrefValues())["appearance.showThreads"]).toBe(true);
+    values.set("omb-advanced-mode", "0");
+    expect((await windowPrefValues())["appearance.showThreads"]).toBe(false);
+    applyWindowPref({ kind: "window-pref", id: "appearance.showThreads", value: true });
+    expect([values.get("omb-show-threads"), (await windowPrefValues())["appearance.showThreads"]]).toEqual(["1", true]);
+    applyWindowPref({ kind: "window-pref", id: "appearance.showThreads", value: false });
+    expect([values.get("omb-show-threads"), (await windowPrefValues())["appearance.showThreads"]]).toEqual(["0", false]);
+  });
+
   it("reports the window's values once after a burst of setters", async () => {
     vi.useFakeTimers();
     const fetched = vi.fn(async () => new Response("{}"));
@@ -32,10 +43,10 @@ describe("window preferences", () => {
     reportWindowPrefs();
     reportWindowPrefs();
     await vi.advanceTimersByTimeAsync(250);
-    expect(fetched).toHaveBeenCalledTimes(1);
-    const [url, init] = fetched.mock.calls[0] as unknown as [string, RequestInit];
-    expect(url).toBe("/api/window-prefs");
-    expect(JSON.parse(String(init.body)).values).toMatchObject({ "general.sendKey": "shift-enter" });
+    // The page may ask first who is signed in; that answer is shared for a few seconds.
+    const reports = (fetched.mock.calls as unknown as [string, RequestInit][]).filter(([url]) => url === "/api/window-prefs");
+    expect(reports).toHaveLength(1);
+    expect(JSON.parse(String(reports[0]![1].body)).values).toMatchObject({ "general.sendKey": "shift-enter" });
   });
 
   it("leaves out a preference whose desktop bridge this window lacks, so the server refuses it here", async () => {

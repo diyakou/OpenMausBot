@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { DECIDER_LOG_DIR, type DeciderLogRow } from "./decider/log.ts";
 import { removeTempDir, waitForExit } from "./testing/cleanup.ts";
 import { freePortBlock } from "./testing/ports.ts";
 
@@ -30,6 +31,7 @@ let data = "";
 let base = "";
 let output = "";
 let engineDump = "";
+let titleFile = "";
 let titleDump = "";
 let fallbackTitleDump = "";
 const jevRequests: JevRequest[] = [];
@@ -39,6 +41,17 @@ let openrouterScript: RouteScript = {};
 
 const routeRequests = () => jevRequests.filter((request) => request.body?.questions?.answer?.type === "choice");
 const keyChecks = () => jevRequests.filter((request) => request.body?.questions?.answer?.type === "noul");
+
+async function expectDeciderLog(...expected: Partial<DeciderLogRow>[]): Promise<string> {
+  const dir = join(data, DECIDER_LOG_DIR);
+  let log = "";
+  await expect.poll(() => {
+    if (!existsSync(dir)) return [];
+    log = readdirSync(dir).map((name) => readFileSync(join(dir, name), "utf8")).join("");
+    return log.split("\n").slice(0, -1).map((line) => JSON.parse(line));
+  }, { timeout: 5_000 }).toEqual(expect.arrayContaining(expected.map((row) => expect.objectContaining(row))));
+  return log;
+}
 
 const api = async (method: string, path: string, body?: unknown): Promise<{ status: number; body: any; text: string }> => {
   const response = await fetch(`${base}${path}`, {
@@ -76,7 +89,7 @@ beforeAll(async () => {
       const other = keys.find((key) => key !== choice)!;
       send(200, {
         model: "jev-1.13.0",
-        answers: { answer: { type: "choice", choice, confidence: current.p, probabilities: { [choice]: current.p, [other]: Math.round((1 - current.p!) * 100) / 100 } } },
+        answers: { ...(body.questions.several ? { several: { type: "noul", noul: 0.01 } } : {}), answer: { type: "choice", choice, confidence: current.p, probabilities: { [choice]: current.p, [other]: Math.round((1 - current.p!) * 100) / 100 } } },
         usage: { input_tokens: 700 },
       });
     });
@@ -94,7 +107,7 @@ beforeAll(async () => {
   engineDump = join(home, "engine-dump.json");
   titleDump = join(home, "title-dump.json");
   fallbackTitleDump = join(home, "fallback-title-dump.json");
-  const titleFile = join(home, "title.txt");
+  titleFile = join(home, "title.txt");
   writeFileSync(titleFile, "Safari footer fix");
   writeFileSync(join(data, "config.json"), JSON.stringify({
     // a room task's first message is titled by the engine of whoever answers it
@@ -115,6 +128,7 @@ beforeAll(async () => {
   child = spawn(process.execPath, [join(SERVER_DIR, "index.ts")], {
     cwd: ROOT,
     env: {
+      ...(process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {}),
       ...(process.env.PATH ? { PATH: process.env.PATH } : {}),
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
       HOME: home,
@@ -176,7 +190,7 @@ describe("Auto rooms ask the decision model who answers", { timeout: 90_000 }, (
 
   it("reports only booleans in the config, and new rooms default to Auto", async () => {
     const config = await api("GET", "/api/config");
-    expect(config.body.decider).toEqual({ provider: "jev", configured: true, enabled: true, jobs: { roomRouting: true } });
+    expect(config.body.decider).toEqual({ provider: "jev", configured: true, enabled: true, jobs: { roomRouting: true }, meetings: { by: "key", enabled: true }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 } });
     expect(config.text).not.toContain(KEY);
 
     for (const name of ["Maya", "Theo", "Ravi"]) {
@@ -185,10 +199,7 @@ describe("Auto rooms ask the decision model who answers", { timeout: 90_000 }, (
       })).body.bot;
     }
     const created = await api("POST", "/api/groups", { name: "Launch", memberIds: [bots.Maya!.id, bots.Theo!.id, bots.Ravi!.id] });
-    expect(created.body.group.defaultResponder).toEqual({ kind: "auto" });
-    const setup = await api("PATCH", `/api/groups/${created.body.group.id}/setup`, { action: "complete", cwd: null, bulletin: "", defaultResponder: { kind: "auto" } });
-    expect(setup.status).toBe(200);
-    expect(setup.body.group.defaultResponder).toEqual({ kind: "auto" });
+    expect(created.body.group).toMatchObject({ defaultResponder: { kind: "auto", fallbackBotId: bots.Maya!.id }, setupCompletedAt: expect.any(Number) });
     room = created.body.group;
   });
 
@@ -276,16 +287,56 @@ describe("Auto rooms ask the decision model who answers", { timeout: 90_000 }, (
       .toEqual({ kind: "auto", fallbackBotId: bots.Ravi!.id });
   });
 
+  it("routes speech with the meeting question and typed lines with the room question", async () => {
+    script = { choice: bots.Theo!.id, p: 0.95 };
+    const asked = routeRequests().length;
+    const client = "decider-window-0001";
+    const started = await api("POST", `/api/groups/${room.id}/meetings`, { sendId: "decider-meeting-0001", title: "Meeting · 18 Dec", client });
+    expect(started.status, started.text).toBe(201);
+    const meeting = started.body.meeting as { id: string; threadId: string };
+    const spoken = await api("POST", `/api/groups/${room.id}/messages`, { text: "Where are we on the launch email?", threadId: meeting.threadId, meetingId: meeting.id, sendId: "decider-meeting-line-0001" });
+    expect(spoken.status, spoken.text).toBe(202);
+    await expect.poll(async () => {
+      const messages = (await api("GET", `/api/threads/${meeting.threadId}/messages?limit=50`)).body.messages as RoomMessage[];
+      return messages.filter((message) => message.kind === "text" && message.role === "bot").map((message) => message.from!.name);
+    }, { timeout: 20_000, interval: 150 }).toEqual(["Theo"]);
+    expect(routeRequests().length).toBe(asked + 1);
+    expect(routeRequests().at(-1)?.body.questions.answer.criteria).not.toHaveProperty("__everyone__");
+    const check = await api("POST", `/api/groups/${room.id}/messages`, { text: "So are there any pending", threadId: meeting.threadId, meetingId: meeting.id, sendId: "decider-pending-0002" });
+    expect(check.status, check.text).toBe(202);
+    await expect.poll(async () => {
+      const messages = (await api("GET", `/api/threads/${meeting.threadId}/messages?limit=50`)).body.messages as RoomMessage[];
+      return messages.filter(message => message.kind === "text" && message.role === "bot").slice(1).map(message => message.from!.name);
+    }, { timeout: 20_000, interval: 150 }).toEqual(["Maya", "Theo", "Ravi"]);
+    expect(routeRequests()).toHaveLength(asked + 1);
+    // Jev refuses the line, so the lead's own model chooses.
+    script = { status: 402 };
+    writeFileSync(titleFile, '{"answer":[2]}');
+    const refused = await api("POST", `/api/groups/${room.id}/messages`, { text: "What is holding up the budget?", threadId: meeting.threadId, meetingId: meeting.id, sendId: "decider-refused-0003" });
+    expect(refused.status, refused.text).toBe(202);
+    await expect.poll(async () => {
+      const messages = (await api("GET", `/api/threads/${meeting.threadId}/messages?limit=50`)).body.messages as RoomMessage[];
+      return messages.filter(message => message.kind === "text" && message.role === "bot").slice(4).map(message => message.from!.name);
+    }, { timeout: 20_000, interval: 150 }).toEqual(["Theo"]);
+    script = { choice: bots.Theo!.id, p: 0.95 };
+    expect((await api("POST", `/api/groups/${room.id}/meetings/${meeting.id}/end`, { client })).status).toBe(200);
+    const meetingsOff = await api("PUT", "/api/config", { decider: { jobs: { meetingRouting: false } } });
+    expect(meetingsOff.body.decider).toMatchObject({ enabled: true, jobs: { roomRouting: true }, meetings: { by: "key", enabled: false } });
+    const { replies } = await round(room.id, "The signup button overlaps the footer again.");
+    expect(replies.map((reply) => reply.from!.name)).toEqual(["Theo"]);
+    expect(routeRequests().length).toBe(asked + 3);
+    expect((await api("PUT", "/api/config", { decider: { jobs: { meetingRouting: true } } })).body.decider.meetings).toEqual({ by: "key", enabled: true });
+  });
+
   it("engines never see the key; the decision log holds no text and no key", async () => {
     expect(existsSync(engineDump)).toBe(true);
     const dump = readFileSync(engineDump, "utf8");
     expect(JSON.parse(dump).env).not.toHaveProperty("OMB_JEV_API_KEY");
     expect(dump).not.toContain(KEY);
-    const dir = join(data, "decider-log");
-    const log = readdirSync(dir).map((name) => readFileSync(join(dir, name), "utf8")).join("");
-    const rows = log.trim().split("\n").map((line) => JSON.parse(line));
-    expect(rows.some((row) => row.seam === "roomRouting" && row.ok && row.choice === bots.Theo!.id)).toBe(true);
-    expect(rows.some((row) => row.seam === "roomRouting" && !row.ok && row.reason === "overloaded")).toBe(true);
+    const log = await expectDeciderLog(
+      { seam: "roomRouting", ok: true, choice: bots.Theo!.id },
+      { seam: "roomRouting", ok: false, reason: "overloaded" },
+    );
     expect(log).not.toContain(KEY);
     expect(log).not.toContain("Safari");
     expect(output).not.toContain(KEY);
@@ -300,7 +351,7 @@ describe("Auto rooms ask the decision model who answers", { timeout: 90_000 }, (
     // the desktop's path: the key goes to its encrypted store, config.json keeps an empty placeholder
     const saved = await api("PUT", "/api/config?secretStorage=external", { decider: { key: "tsk_new_valid_key" } });
     expect(saved.status).toBe(200);
-    expect(saved.body.decider).toEqual({ provider: "jev", configured: true, enabled: true, jobs: { roomRouting: true } });
+    expect(saved.body.decider).toEqual({ provider: "jev", configured: true, enabled: true, jobs: { roomRouting: true }, meetings: { by: "key", enabled: true }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 } });
     expect(keyChecks().at(-1)?.auth).toBe("Bearer tsk_new_valid_key");
     expect(saved.text).not.toContain("tsk_new_valid_key");
     const disk = readFileSync(join(data, "config.json"), "utf8");
@@ -376,7 +427,7 @@ describe("Auto rooms ask the decision model who answers", { timeout: 90_000 }, (
 
       const saved = await api("PUT", "/api/config?secretStorage=external", { decider: { provider: "openrouter", openrouterModel: MODEL, openrouterKey: OR_KEY } });
       expect(saved.status).toBe(200);
-      expect(saved.body.decider).toEqual({ provider: "openrouter", model: MODEL, api: "chat", configured: true, keySource: "own", enabled: true, jobs: { roomRouting: true } });
+      expect(saved.body.decider).toEqual({ provider: "openrouter", model: MODEL, api: "chat", configured: true, keySource: "own", enabled: true, jobs: { roomRouting: true }, meetings: { enabled: false }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 } });
       expect(saved.text).not.toContain(OR_KEY);
       const check = openrouterRequests.at(-1)!;
       expect(check.auth).toBe(`Bearer ${OR_KEY}`);
@@ -403,10 +454,7 @@ describe("Auto rooms ask the decision model who answers", { timeout: 90_000 }, (
         .toEqual([bots.Maya!.id, bots.Theo!.id, bots.Ravi!.id, "__everyone__"]);
       expect(jevRequests.every((jevRequest) => jevRequest.auth !== `Bearer ${OR_KEY}`)).toBe(true);
 
-      const dir = join(data, "decider-log");
-      const log = readdirSync(dir).map((name) => readFileSync(join(dir, name), "utf8")).join("");
-      const rows = log.trim().split("\n").map((line) => JSON.parse(line));
-      expect(rows.some((row) => row.provider === "openrouter" && row.model === MODEL && row.seam === "roomRouting" && row.ok && row.choice === bots.Theo!.id)).toBe(true);
+      const log = await expectDeciderLog({ provider: "openrouter", model: MODEL, seam: "roomRouting", ok: true, choice: bots.Theo!.id });
       expect(log).not.toContain(OR_KEY);
       expect(log).not.toContain("pricing page");
       expect(output).not.toContain(OR_KEY);
@@ -417,9 +465,7 @@ describe("Auto rooms ask the decision model who answers", { timeout: 90_000 }, (
       const { replies } = await round(room.id, "Who owns the invoice emails?");
       expect(replies.map((reply) => reply.from!.name)).toEqual(["Ravi"]);
       expect(replies[0]!.routedBy).toBeUndefined();
-      const dir = join(data, "decider-log");
-      const rows = readdirSync(dir).map((name) => readFileSync(join(dir, name), "utf8")).join("").trim().split("\n").map((line) => JSON.parse(line));
-      expect(rows.some((row) => row.provider === "openrouter" && !row.ok && row.reason === "http_error" && row.status === 402)).toBe(true);
+      await expectDeciderLog({ provider: "openrouter", ok: false, reason: "http_error", status: 402 });
     });
 
     it("a decisions model is tested through the Decisions API, and saved with its API", async () => {
@@ -441,7 +487,7 @@ describe("Auto rooms ask the decision model who answers", { timeout: 90_000 }, (
       const keyed = await api("PUT", "/api/config", { openrouter: { key: SHARED } });
       expect(keyed.status).toBe(200);
       // OpenRouter stays the chosen provider in Settings, still with no key of its own.
-      expect(keyed.body.decider).toEqual({ provider: "openrouter", model: MODEL, api: "chat", configured: false, enabled: false, jobs: { roomRouting: true } });
+      expect(keyed.body.decider).toEqual({ provider: "openrouter", model: MODEL, api: "chat", configured: false, enabled: false, jobs: { roomRouting: true }, meetings: { enabled: false }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 } });
       expect((await api("PUT", "/api/config", { decider: { enabled: true } })).status).toBe(400);
       expect(await api("POST", "/api/decider/test", {})).toMatchObject({ body: { ok: false, reason: "no_key" } });
 

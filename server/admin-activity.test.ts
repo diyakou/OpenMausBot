@@ -62,10 +62,12 @@ describe("what a row records", () => {
       {
         signIn: { admins: ["boss@example.test"], members: ["ada@example.test"] },
         budgets: { monthlyUsd: 250 },
+        customerCaps: { north: { monthlyTokens: 9 } },
         mcpServers: { github: { url: "https://mcp.example.test", headers: { Authorization: "Bearer ghp_abcdefghijklmnopqrstuvwxyz0123456789" }, env: { TEAM: "ops" } } },
       },
     );
     expect(rows.map((row) => row.category).sort()).toEqual(["budget", "mcp", "people"]);
+    expect(auditValues(rows.find((row) => row.category === "budget")!.after!)).toEqual({ "budgets.monthlyUsd": 250, "customerCaps.north.monthlyTokens": 9 });
     const people = rows.find((row) => row.category === "people")!;
     expect(people.changed).toEqual(["signIn.members"]);
     expect(auditValues(people.after!)).toEqual({ "signIn.members": ["ada@example.test"] });
@@ -258,4 +260,14 @@ describe("the Activity view", () => {
     expect(lines[1]).toContain("visibility.update,Payroll,visibility");
     expect(csv).toContain(",'=cmd|' /C calc'!A0,");
   });
+});
+
+it("records explicit tool selection and connected-app permission changes", () => {
+  const before = botAuditSnapshot({ id: "b" });
+  const after = botAuditSnapshot({ id: "b", toolScope: { allow: ["native:read"] }, connectorScopes: { apps: { gmail: "read" } }, connectorTools: { gmail: { tools: ["GMAIL_FETCH_EMAILS"] } } });
+  const rows = botChangeRows({ id: "b" }, before, after);
+  expect(rows.flatMap(row => row.changed).sort()).toEqual(["connectorScopes", "connectorTools", "toolScope"]);
+  const reset = botChangeRows({ id: "b" }, after, before);
+  expect(reset.flatMap(row => row.changed).sort()).toEqual(["connectorScopes", "connectorTools", "toolScope"]);
+  expect(botChangeRows({ id: "b" }, after, after)).toEqual([]);
 });

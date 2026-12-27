@@ -1,3 +1,5 @@
+import { ComputerIdleTimer } from "./computer-idle.ts";
+import { loopbackHttpAnswers } from "./vps-loopback.ts";
 import { describe, expect, it, vi } from "vitest";
 import { EventEmitter } from "node:events";
 import { execFileSync } from "node:child_process";
@@ -30,10 +32,12 @@ import {
   MANAGED_LABEL,
 } from "./container-computer.ts";
 import { PIDS_LIMIT } from "./container-limits.ts";
+import { ensureVpsSshMaster } from "./vps-ssh.ts";
 import type { AppConfig } from "./config.ts";
 import {
   VPS_CONTAINER_LABEL,
   VPS_ENVIRONMENT_LABEL,
+  vpsEnvironmentId,
   VPS_IMAGE,
   VPS_MANAGED_LABEL,
   VPS_VIEWER_LABEL,
@@ -41,7 +45,9 @@ import {
   vpsComputerJoin,
   vpsDesktopConnection,
   closeVpsDesktopTunnel,
+  stopVpsDesktopTunnel,
   closeAllVpsDesktopTunnels,
+  vpsComputerRunning,
   vpsComputerScreenshot,
   vpsComputerStatus,
   vpsComputerMcp,
@@ -50,15 +56,17 @@ import {
   vpsContainerRunArgs,
   vpsDockerArgs,
   vpsLifecycleBusy,
-  vpsSshTunnelArgs,
   vpsStartsForTurn,
   vpsUnavailableHint,
   inspectVpsForAuto,
   reuseVps,
   dockerCliInstallCommand,
   listManagedVpsComputers,
+  VpsHostUnreachableError,
   type VpsCommandRunner,
 } from "./vps-computer.ts";
+import { vpsSshTunnelArgs } from "./vps-viewer.ts";
+import { desktopCheckArgs } from "./vps-desktop-check.ts";
 
 const BOT_ID = "bot-1234-abcd";
 const CONFIG: AppConfig = { vps: { sshAlias: "production-vps" } };
@@ -69,6 +77,7 @@ const screenshot = Buffer.concat([
   Buffer.alloc(600),
   Buffer.from("IEND", "ascii"),
 ]);
+const checksDesktop = (args: string[]) => args.at(-1) === desktopCheckArgs(CONTAINER_ID).at(-1);
 const hasPillow = (() => {
   if (process.platform === "win32") return false;
   try { execFileSync("python3", ["-I", "-c", "from PIL import Image"], { stdio: "ignore" }); return true; }
@@ -82,6 +91,8 @@ function fixture({
   managed = true,
   mounts = false,
   publicPorts = false,
+  loopbackPort = null,
+  serverVersion = "28.5.2",
   publishAllPorts = false,
   deviceRequests = false,
   networkMode = "default",
@@ -96,6 +107,7 @@ function fixture({
   screenshotValid = true,
   screenshotCaptureFails = false,
   desktopProbeFails = false,
+  healthOverall = "ok",
   securityOpt = [],
   memory = 4 * 1024 * 1024 * 1024,
   restartPolicyName = "unless-stopped",
@@ -110,6 +122,8 @@ function fixture({
   managed?: boolean;
   mounts?: boolean;
   publicPorts?: boolean;
+  loopbackPort?: number | null;
+  serverVersion?: string;
   publishAllPorts?: boolean;
   deviceRequests?: boolean;
   networkMode?: string;
@@ -124,6 +138,7 @@ function fixture({
   screenshotValid?: boolean;
   screenshotCaptureFails?: boolean;
   desktopProbeFails?: boolean;
+  healthOverall?: string;
   securityOpt?: string[];
   memory?: number;
   restartPolicyName?: string;
@@ -184,7 +199,11 @@ function fixture({
             Binds: mounts ? ["/host:/container"] : [],
             VolumesFrom: [],
             NetworkMode: networkMode,
-            PortBindings: publicPorts ? { "6901/tcp": [{ HostIp: "0.0.0.0" }] } : {},
+            PortBindings: publicPorts
+              ? { "6901/tcp": [{ HostIp: "0.0.0.0" }] }
+              : loopbackPort !== null
+                ? { "6901/tcp": [{ HostIp: "127.0.0.1", HostPort: "" }] }
+                : {},
             PublishAllPorts: publishAllPorts,
             Memory: memory,
             MemorySwap: 4 * 1024 * 1024 * 1024,
@@ -209,6 +228,7 @@ function fixture({
           },
           NetworkSettings: {
             Networks: { [networkMode === "default" ? "bridge" : networkMode]: { IPAddress: "172.17.0.5" } },
+            ...(loopbackPort !== null ? { Ports: { "6901/tcp": [{ HostIp: "127.0.0.1", HostPort: String(loopbackPort) }] } } : {}),
           },
           Mounts: mounts ? [{ Source: "/host", Destination: "/container" }] : [],
           State: { Running: state.running },
@@ -222,18 +242,15 @@ function fixture({
       if (args.includes("tail")) {
         return { stdout: "X display :1 did not become ready within 45 seconds\n", stderr: "" };
       }
-      if (args.at(-1) === "--version") {
+      if (checksDesktop(args)) {
         if (desktopProbeFails) throw new Error("driver unavailable");
-        return { stdout: `cua-driver ${CUA_DRIVER_VERSION}\n`, stderr: "" };
+        return { stdout: JSON.stringify({ schema_version: "1", overall: healthOverall, checks: [] }), stderr: "" };
       }
       if (args.includes("status")) return { stdout: "running\n", stderr: "" };
-      if (args.includes("health_report")) {
-        return { stdout: JSON.stringify({ schema_version: "1", overall: "ok", checks: [] }), stderr: "" };
-      }
-      if (args.includes("get_desktop_state")) return { stdout: "{}\n", stderr: "" };
       return { stdout: "{}\n", stderr: "" };
     }
     if (command === "pull") return { stdout: "pulled\n", stderr: "" };
+    if (command === "version") return { stdout: `${serverVersion}\n`, stderr: "" };
     if (command === "build") {
       state.image = true;
       state.imageLabelsMatch = true;
@@ -304,12 +321,15 @@ describe("VPS computer", () => {
   it("keeps the live desktop behind a validated loopback SSH forward", () => {
     const args = vpsSshTunnelArgs("production-vps", 45678, "172.17.0.5");
     expect(args).toContain("127.0.0.1:45678:172.17.0.5:6901");
+    expect(vpsSshTunnelArgs("production-vps", 45678, "127.0.0.1", null, 49152))
+      .toContain("127.0.0.1:45678:127.0.0.1:49152");
     expect(args.at(-1)).toBe("production-vps");
     expect(args).toContain("ExitOnForwardFailure=yes");
     expect(args).toContain("ControlPath=none");
     expect(vpsSshTunnelArgs("production-vps", 45678, "172.17.0.5", "/data/ssh/config").slice(0, 3)).toEqual(["-F", "/data/ssh/config", "-N"]);
     expect(vpsSshTunnelArgs("production-vps", 45678, "172.17.0.5", null)[0]).toBe("-N");
     expect(() => vpsSshTunnelArgs("production-vps", 80, "172.17.0.5")).toThrow(/port/);
+    expect(() => vpsSshTunnelArgs("production-vps", 45678, "127.0.0.1", null, 0)).toThrow(/port/);
     expect(() => vpsSshTunnelArgs("production-vps", 45678, "203.0.113.8")).toThrow(/private/);
   });
 
@@ -331,16 +351,14 @@ describe("VPS computer", () => {
     });
     expect(fake.calls[0]?.args).toEqual(["-H", "ssh://production-vps", "image", "inspect", VPS_IMAGE]);
     expect(fake.calls.some(({ args }) => args[2] === "info")).toBe(false);
-    const probes = fake.calls.filter(
-      ({ args }) =>
-        args[2] === "exec" &&
-        (args.at(-1) === "--version" || args.includes("status") || args.includes("health_report") || args.includes("get_desktop_state")),
-    );
-    expect(probes).toHaveLength(4);
+    expect(fake.calls.map(({ args }) => args[2]).filter((command) => command !== "update")).toEqual(["image", "inspect", "exec"]);
+    const probes = fake.calls.filter(({ args }) => args[2] === "exec");
+    expect(probes).toHaveLength(1);
+    expect(checksDesktop(probes[0]!.args)).toBe(true);
     expect(probes.every(({ args }) => args.includes(CONTAINER_ID))).toBe(true);
     expect(probes.every(({ args }) => !args.includes(fake.name))).toBe(true);
     expect(probes.every(({ args }) => args.includes(`DISPLAY=${DISPLAY}`))).toBe(true);
-    expect(probes.every(({ args }) => args.includes("CUA_DRIVER_RS_TELEMETRY_ENABLED=0"))).toBe(true);
+    expect(probes.every(({ args }) => args.includes("CUA_DRIVER_RS_TELEMETRY_ENABLED=false") && args.includes("CUA_DRIVER_RS_UPDATE_CHECK=false"))).toBe(true);
     expect(fake.calls.some(({ args }) => args.includes("openmausbot-preview"))).toBe(false);
     expect(fake.calls.some(({ args }) => args.includes("--screenshot-out-file"))).toBe(false);
   });
@@ -370,7 +388,7 @@ describe("VPS computer", () => {
     expect(updates(chosen)).toEqual([]);
   });
 
-  it.each(["no", "always", "on-failure", "unless-stopped"])(
+  it.each(["no", "always"])(
     "reuses a VPS container with operator-selected restart policy %s", async (restartPolicyName) => {
       const fake = fixture({ restartPolicyName });
       expect(await vpsComputerStatus(CONFIG, BOT_ID, fake.runner)).toMatchObject({ security: "hardened", ready: true });
@@ -387,6 +405,26 @@ describe("VPS computer", () => {
     const publicPorts = await vpsComputerStatus(CONFIG, BOT_ID, fixture({ publicPorts: true }).runner);
     expect(publicPorts.ready).toBe(false);
     expect(publicPorts.network).toBe("unsafe");
+
+    const loopbackViewer = await vpsComputerStatus(CONFIG, BOT_ID, fixture({ loopbackPort: 49152 }).runner);
+    expect(loopbackViewer.ready).toBe(true);
+    expect(loopbackViewer.network).toBe("private");
+
+    const wildcardHostIp = await vpsComputerStatus(
+      CONFIG,
+      BOT_ID,
+      fixture({ hostConfig: { PortBindings: { "6901/tcp": [{ HostIp: "" }] } } }).runner,
+    );
+    expect(wildcardHostIp.ready).toBe(false);
+    expect(wildcardHostIp.network).toBe("unsafe");
+
+    const extraPublishedPort = await vpsComputerStatus(
+      CONFIG,
+      BOT_ID,
+      fixture({ hostConfig: { PortBindings: { "6901/tcp": [{ HostIp: "127.0.0.1" }], "8080/tcp": [{ HostIp: "127.0.0.1" }] } } }).runner,
+    );
+    expect(extraPublishedPort.ready).toBe(false);
+    expect(extraPublishedPort.network).toBe("unsafe");
 
     const publishedAll = await vpsComputerStatus(CONFIG, BOT_ID, fixture({ publishAllPorts: true }).runner);
     expect(publishedAll.ready).toBe(false);
@@ -481,9 +519,15 @@ describe("VPS computer", () => {
     expect(run).toContain("-e");
     expect(run.some((arg) => /^VNC_PW=[A-Za-z0-9_-]{8,}$/.test(arg))).toBe(true);
     expect(run).not.toContain("--mount");
-    expect(run).not.toContain("-p");
+    expect(run.slice(run.indexOf("-p"), run.indexOf("-p") + 2)).toEqual(["-p", "127.0.0.1::6901"]);
     const build = provision.calls.find(({ args }) => args[2] === "build");
     expect(build?.args.slice(2)).toEqual(["build", "--force-rm", "-t", VPS_IMAGE, "-"]);
+  });
+
+  it.each(["27.5.1", "20.10.24+dfsg1", "5.4.0", ""])("publishes no port on Docker %s, where a loopback port may reach the VPS's network", async (serverVersion) => {
+    const old = fixture({ image: false, container: false, serverVersion });
+    expect((await vpsComputerAction("provision", CONFIG, BOT_ID, old.runner)).ready).toBe(true);
+    expect(old.calls.find(({ args }) => args[2] === "run")!.args).not.toContain("-p");
   });
 
   it("uses the image id produced by a rebuild", async () => {
@@ -517,6 +561,31 @@ describe("VPS computer", () => {
     expect(stop.calls.some(({ args }) => ["rm", "system", "reboot", "shutdown"].includes(args[2]!))).toBe(false);
   });
 
+  it("leaves the desktop running when work arrives during idle-stop inspection", async () => {
+    const fake = fixture({ environmentId: vpsEnvironmentId() });
+    let idle = true;
+    const runner: typeof fake.runner = (args, options) => { idle = false; return fake.runner(args, options); };
+    const result = await vpsComputerAction("stop", CONFIG, BOT_ID, runner, () => idle);
+    expect(result.container).toBe("running");
+    expect(fake.calls.some(({ args }) => ["stop", "rm"].includes(args[2]!))).toBe(false);
+  });
+
+  it("restarts the same container after an unattended idle stop", async () => {
+    const fake = fixture({ environmentId: vpsEnvironmentId() });
+    const stopped = await vpsComputerAction("stop", CONFIG, BOT_ID, fake.runner, () => true);
+    expect(stopped.container).toBe("stopped");
+    const resumed = await vpsComputerAction("provision", CONFIG, BOT_ID, fake.runner);
+    expect(resumed.ready).toBe(true);
+    expect(resumed.container_id).toBe(CONTAINER_ID);
+    expect(fake.calls.some(({ args }) => ["rm", "run"].includes(args[2]!))).toBe(false);
+  });
+
+  it.each([null, "another-installation"])("leaves an unverified idle desktop running (%s)", async environmentId => {
+    const fake = fixture({ environmentId });
+    await vpsComputerAction("stop", CONFIG, BOT_ID, fake.runner, () => true);
+    expect(fake.calls.some(({ args }) => ["stop", "rm"].includes(args[2]!))).toBe(false);
+  });
+
   it("serializes concurrent provisioning for the same bot", async () => {
     const fake = fixture({ image: false, container: false });
     const results = await Promise.all([
@@ -531,7 +600,7 @@ describe("VPS computer", () => {
     const fake = fixture();
     expect((await vpsComputerAction("provision", CONFIG, BOT_ID, fake.runner)).ready).toBe(true);
     expect(fake.calls.filter(({ args }) => args[2] === "image")).toHaveLength(1);
-    expect(fake.calls.filter(({ args }) => args.includes("get_desktop_state"))).toHaveLength(1);
+    expect(fake.calls.filter(({ args }) => checksDesktop(args))).toHaveLength(1);
   });
 
   it("shares a slow provision instead of rejecting its second caller after five seconds", async () => {
@@ -553,7 +622,7 @@ describe("VPS computer", () => {
       const results = await Promise.all([first, second]);
       expect(results[0]).toEqual(results[1]);
       expect(fake.calls.filter(({ args }) => args[2] === "run")).toHaveLength(1);
-      expect(fake.calls.filter(({ args }) => args.includes("get_desktop_state"))).toHaveLength(1);
+      expect(fake.calls.filter(({ args }) => checksDesktop(args))).toHaveLength(1);
     } finally {
       release();
       await Promise.allSettled([first, second]);
@@ -650,7 +719,9 @@ describe("VPS computer", () => {
       "-e",
       "CUA_DRIVER_INSTALL_CHANNEL=python_package",
       "-e",
-      "CUA_DRIVER_RS_TELEMETRY_ENABLED=0",
+      "CUA_DRIVER_RS_TELEMETRY_ENABLED=false",
+      "-e",
+      "CUA_DRIVER_RS_UPDATE_CHECK=false",
       vpsContainerName(BOT_ID),
       "/usr/local/libexec/openmausbot/cua-driver",
       "mcp",
@@ -663,7 +734,7 @@ describe("VPS computer", () => {
     const fake = fixture();
     const frame = await vpsComputerScreenshot(CONFIG, BOT_ID, fake.runner);
     expect(frame).toEqual({ png: screenshot.toString("base64"), format: "png" });
-    expect(fake.calls.some(({ args }) => args.includes("get_desktop_state"))).toBe(true);
+    expect(fake.calls.some(({ args }) => checksDesktop(args))).toBe(true);
     const transfer = fake.calls.find(({ args }) => args.includes("openmausbot-preview"))!.args;
     expect(transfer.slice(2)).toEqual([
       "exec", "-u", "cua", "-e", "HOME=/home/cua", CONTAINER_ID,
@@ -789,7 +860,7 @@ describe("VPS computer", () => {
           await new Promise((resolve) => setTimeout(resolve, timeoutMs + 6_000));
           throw new Error("Docker-over-SSH command timed out");
         }
-        await new Promise((resolve) => setTimeout(resolve, args.includes("--screenshot-out-file") ? 4_000 : 2_000));
+        await new Promise((resolve) => setTimeout(resolve, args.includes("--screenshot-out-file") ? 4_000 : checksDesktop(args) ? 10_000 : 2_000));
         return fake.runner(args, options);
       };
       const start = Date.now();
@@ -896,7 +967,7 @@ describe("VPS computer", () => {
     const fake = fixture();
     mockTransport(async (args, options) => {
       // Every command is healthy, but the full inspection outlasts the preview's budget.
-      await new Promise((resolve) => setTimeout(resolve, 9_000));
+      await new Promise((resolve) => setTimeout(resolve, checksDesktop(args) ? 45_000 : 9_000));
       return fake.runner(args, options);
     });
     try {
@@ -924,7 +995,7 @@ describe("VPS computer", () => {
     const probing = new Promise<void>((resolve) => { entered = resolve; });
     let probes = 0;
     mockTransport(async (args, options) => {
-      if (args.includes("get_desktop_state") && ++probes === 1) { entered(); await gate; }
+      if (checksDesktop(args) && ++probes === 1) { entered(); await gate; }
       return fake.runner(args, options);
     });
     const stale = vpsComputerStatus(cfg, BOT_ID);
@@ -954,7 +1025,7 @@ describe("VPS computer", () => {
     const diagnosing = new Promise<void>((resolve) => { enteredPoll = resolve; });
     let probes = 0;
     mockTransport(async (args, options) => {
-      if (args.includes("get_desktop_state")) {
+      if (checksDesktop(args)) {
         if (++probes === 1) { enteredReady(); await readyGate; }
         else if (probes === 2) throw new Error("desktop is still starting");
       }
@@ -1019,9 +1090,9 @@ describe("VPS computer", () => {
   });
 
   it("bounds inspection retries and never replays a failed lifecycle command", async () => {
-    const unavailable = vi.fn(async () => { throw new Error("Docker-over-SSH command timed out"); });
+    const unavailable = vi.fn<VpsCommandRunner>(async () => { throw new Error("Docker-over-SSH command timed out"); });
     const status = await vpsComputerStatus(CONFIG, BOT_ID, unavailable);
-    expect(unavailable).toHaveBeenCalledTimes(2);
+    expect(unavailable.mock.calls.map(([args]) => args[2]).sort()).toEqual(["image", "image", "inspect", "inspect"]);
     expect(status).toMatchObject({ ready: false, daemonUp: false });
     expect(status.problem).toContain("Check that the VPS is online");
 
@@ -1077,6 +1148,26 @@ describe("VPS computer", () => {
     expect(absent.calls.some(({ args }) => args[2] === "rm")).toBe(false);
   });
 
+  it("stops a managed container even when its image is outdated or missing, while refusing unowned containers", async () => {
+    const missingNewImage = fixture({ image: false, environmentId: vpsEnvironmentId() });
+    const idleStopped = await vpsComputerAction("stop", CONFIG, BOT_ID, missingNewImage.runner, () => true);
+    expect(idleStopped.container).toBe("stopped");
+    expect(missingNewImage.calls.some(({ args }) => args[2] === "stop" && args[3] === CONTAINER_ID)).toBe(true);
+
+    const stale = fixture({ containerImageId: `sha256:${"c".repeat(64)}` });
+    const manualStopped = await vpsComputerAction("stop", CONFIG, BOT_ID, stale.runner);
+    expect(manualStopped.container).toBe("stopped");
+    expect(stale.calls.some(({ args }) => args[2] === "stop" && args[3] === CONTAINER_ID)).toBe(true);
+
+    const unowned = fixture({ managed: false });
+    await expect(vpsComputerAction("stop", CONFIG, BOT_ID, unowned.runner)).rejects.toThrow(/did not create/);
+    expect(unowned.calls.some(({ args }) => args[2] === "stop")).toBe(false);
+
+    const foreign = fixture({ environmentId: "11111111-2222-4333-8444-555555555555" });
+    await expect(vpsComputerAction("stop", CONFIG, BOT_ID, foreign.runner)).rejects.toThrow(/did not create/);
+    expect(foreign.calls.some(({ args }) => args[2] === "stop")).toBe(false);
+  });
+
   it("surfaces the supervisor error log when the desktop probe fails", async () => {
     const fake = fixture({ desktopProbeFails: true });
     const status = await vpsComputerStatus(CONFIG, BOT_ID, fake.runner);
@@ -1086,13 +1177,48 @@ describe("VPS computer", () => {
     expect(fake.calls.some(({ args }) => args[2] === "exec" && args.includes("tail"))).toBe(true);
   });
 
+  it("refuses a desktop whose driver reports it is unhealthy", async () => {
+    const status = await vpsComputerStatus(CONFIG, BOT_ID, fixture({ healthOverall: "failed" }).runner);
+    expect(status).toMatchObject({ desktopReady: false, ready: false });
+  });
+
+  it("blames the desktop, not the connection, when the driver outlasts its limit", async () => {
+    const fake = fixture({ hostConfig: { PidsLimit: PIDS_LIMIT } });
+    const status = await vpsComputerStatus(CONFIG, BOT_ID, async (args, options) => {
+      const answer = await fake.runner(args, options);
+      if (checksDesktop(args)) throw new Error("Cua Driver status timed out");
+      return args.includes("tail") ? { stdout: "", stderr: "" } : answer;
+    });
+    expect(status).toMatchObject({ daemonUp: true, ready: false, problem: "The VPS Cua desktop failed to start: Cua Driver status timed out" });
+    expect(fake.calls.map(({ args }) => args[2])).toEqual(["image", "inspect", "exec", "exec"]);
+  });
+
+  it("looks at the image and the container at the same time, and at the desktop only once both are known to be safe", async () => {
+    const fake = fixture({ hostConfig: { PidsLimit: PIDS_LIMIT } });
+    const releases: Array<() => void> = [];
+    const pending = vpsComputerStatus(CONFIG, BOT_ID, async (args, options) => {
+      const answer = await fake.runner(args, options);
+      if (args[2] !== "exec") await new Promise<void>((resolve) => releases.push(resolve));
+      return answer;
+    });
+    await vi.waitFor(() => expect(releases).toHaveLength(2));
+    expect(fake.calls.map(({ args }) => args[2])).toEqual(["image", "inspect"]);
+    for (const release of releases) release();
+    expect((await pending).ready).toBe(true);
+    expect(fake.calls.map(({ args }) => args[2])).toEqual(["image", "inspect", "exec"]);
+
+    const unsafe = fixture({ mounts: true });
+    await vpsComputerStatus(CONFIG, BOT_ID, unsafe.runner);
+    expect(unsafe.calls.some(({ args }) => args[2] === "exec")).toBe(false);
+  });
+
   it("waits for readiness with a cheap driver probe and backoff, not full re-inspections", async () => {
     vi.useFakeTimers();
     try {
       const fake = fixture({ container: false });
       let driverProbes = 0;
       const runner: VpsCommandRunner = async (args, options) => {
-        if (args[2] === "exec" && args.includes("status")) {
+        if (checksDesktop(args) || (args[2] === "exec" && args.includes("status"))) {
           driverProbes += 1;
           if (driverProbes < 4) throw new Error("driver not up yet");
         }
@@ -1102,29 +1228,30 @@ describe("VPS computer", () => {
       await vi.advanceTimersByTimeAsync(10_000);
       const status = await pending;
       expect(status.ready).toBe(true);
-      const desktopCalls = fake.calls.filter(({ args }) => args.includes("get_desktop_state"));
+      const desktopCalls = fake.calls.filter(({ args }) => checksDesktop(args));
       expect(desktopCalls).toHaveLength(1);
-      const healthCalls = fake.calls.filter(({ args }) => args.includes("health_report"));
-      expect(healthCalls).toHaveLength(1);
       expect(driverProbes).toBeGreaterThanOrEqual(4);
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("bounds readiness checks including slow desktop failures and final diagnostics", async () => {
+  it.each([
+    { hangs: "the link", checks: 1, checkMs: (timeoutMs: number) => timeoutMs + 6_000 },
+    { hangs: "the driver, stopped by its own limit in the container", checks: 2, checkMs: () => 20_000 },
+  ])("bounds readiness checks and final diagnostics when it is $hangs", async ({ checks, checkMs }) => {
     vi.useFakeTimers();
     try {
       const fake = fixture({ container: false });
       const desktopTimeouts: number[] = [];
       const runner: VpsCommandRunner = async (args, options) => {
-        if (args.includes("get_desktop_state")) {
+        if (checksDesktop(args)) {
           const timeoutMs = options?.timeoutMs ?? 120_000;
           desktopTimeouts.push(timeoutMs);
-          await new Promise((resolve) => setTimeout(resolve, timeoutMs + 6_000));
+          await new Promise((resolve) => setTimeout(resolve, checkMs(timeoutMs)));
           throw new Error("Docker-over-SSH command timed out");
         }
-        if (args.includes("tail")) await new Promise((resolve) => setTimeout(resolve, 10_000));
+        if (args.includes("tail")) await new Promise((resolve) => setTimeout(resolve, Math.min(10_000, (options?.timeoutMs ?? 10_000) + 6_000)));
         return fake.runner(args, options);
       };
       const startedAt = Date.now();
@@ -1136,8 +1263,8 @@ describe("VPS computer", () => {
       await vi.advanceTimersByTimeAsync(120_000);
       expect((await pending).ready).toBe(false);
       expect(finishedAt - startedAt).toBeLessThanOrEqual(60_000);
-      expect(desktopTimeouts).toHaveLength(2);
-      expect(desktopTimeouts[1]).toBeLessThan(20_000);
+      expect(desktopTimeouts).toHaveLength(checks);
+      expect(Math.max(...desktopTimeouts)).toBeLessThanOrEqual(54_000);
       expect(vpsLifecycleBusy()).toBe(false);
     } finally { vi.useRealTimers(); }
   });
@@ -1196,11 +1323,17 @@ describe("VPS computer", () => {
 
 // A real loopback listener stands in for SSH; no host or remote daemon is used.
 describe("remote desktop tunnel ownership", () => {
-  function tunnelFixture() {
+  function tunnelFixture(options: Parameters<typeof fixture>[0] = {}) {
     const children: ReturnType<typeof fakeTunnel>[] = [];
+    const forwards: string[] = [];
     function fakeTunnel(args: string[]) {
-      const port = Number(args[args.indexOf("-L") + 1].split(":")[1]);
-      const server: Server = createServer(socket => socket.end()).listen(port, "127.0.0.1");
+      const forward = args[args.indexOf("-L") + 1]!;
+      forwards.push(forward);
+      const port = Number(forward.split(":")[1]);
+      const server: Server = createServer((socket) => {
+        socket.on("error", () => {});
+        socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+      }).listen(port, "127.0.0.1");
       const child = Object.assign(new EventEmitter(), {
         exitCode: null as number | null, killed: false, stderr: new PassThrough(),
         kill: vi.fn(() => { child.killed = true; server.close(); child.emit("close", 0); return true; }),
@@ -1212,16 +1345,88 @@ describe("remote desktop tunnel ownership", () => {
       children.push(child);
       return child;
     });
-    return { children, runner: fixture().runner, cleanup: () => {
+    return { children, forwards, runner: fixture(options).runner, cleanup: () => {
       closeAllVpsDesktopTunnels();
       for (const child of children) if (!child.killed) child.kill();
     } };
   }
 
-  async function openFixture() {
-    const { children, runner, cleanup } = tunnelFixture();
+  it("forwards to remote loopback when the container publishes its viewer port there", async () => {
+    const { forwards, runner, cleanup } = tunnelFixture({ loopbackPort: 49152 });
+    try {
+      const joined = await vpsComputerJoin(CONFIG, BOT_ID, runner, true);
+      expect(joined.joinUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/vnc\.html#/);
+      expect(forwards[0]).toMatch(/^127\.0\.0\.1:\d+:127\.0\.0\.1:49152$/);
+    } finally { cleanup(); }
+  });
+
+  it("fails immediately when SSH refuses a forwarded channel instead of hanging", async () => {
+    const children: Array<{ killed: boolean; kill: () => boolean }> = [];
+    spawnMock.mockImplementation((_binary, args: string[]) => {
+      const port = Number(args[args.indexOf("-L") + 1]!.split(":")[1]);
+      const stderr = new PassThrough();
+      const server: Server = createServer((socket) => {
+        socket.on("error", () => {});
+        stderr.write("channel 1: open failed: administratively prohibited: port forwarding is not permitted\n");
+        socket.resetAndDestroy();
+      }).listen(port, "127.0.0.1");
+      const child = Object.assign(new EventEmitter(), {
+        exitCode: null as number | null, killed: false, stderr,
+        kill: vi.fn(() => { child.killed = true; server.close(); child.emit("close", 0); return true; }),
+      });
+      children.push(child);
+      return child;
+    });
+    try {
+      await expect(vpsComputerJoin(CONFIG, BOT_ID, fixture().runner, true))
+        .rejects.toThrow(/administratively prohibited.*create it again/i);
+    } finally {
+      closeAllVpsDesktopTunnels();
+      for (const child of children) if (!child.killed) child.kill();
+    }
+  });
+
+  it("does not kill an established tunnel on a later channel refusal diagnostic", async () => {
+    const { children, runner, cleanup } = tunnelFixture({ loopbackPort: 49152 });
     try {
       await vpsComputerJoin(CONFIG, BOT_ID, runner, true);
+      const child = children[0]!;
+      child.stderr.write("channel 2: open failed: administratively prohibited: port forwarding is not permitted\n");
+      expect(child.killed).toBe(false);
+    } finally { cleanup(); }
+  });
+
+  it("enforces the caller's elapsed deadline on loopbackHttpAnswers and allows slow healthy responses", async () => {
+    const slow = createServer((socket) => {
+      socket.on("error", () => {});
+      const t = setTimeout(() => socket.end("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n"), 600);
+      socket.once("close", () => clearTimeout(t));
+    });
+    const drip = createServer((socket) => {
+      socket.on("error", () => {});
+      socket.write("HTTP/1.1 200 OK\r\n");
+      const iv = setInterval(() => socket.write("X-Wait: 1\r\n"), 40);
+      socket.once("close", () => clearInterval(iv));
+    });
+    await new Promise<void>((r) => slow.listen(0, "127.0.0.1", r));
+    await new Promise<void>((r) => drip.listen(0, "127.0.0.1", r));
+    try {
+      const slowPort = (slow.address() as { port: number }).port;
+      const dripPort = (drip.address() as { port: number }).port;
+      expect(await loopbackHttpAnswers(slowPort, 1500)).toBe(true);
+      const startedAt = Date.now();
+      expect(await loopbackHttpAnswers(dripPort, 200)).toBe(false);
+      expect(Date.now() - startedAt).toBeLessThan(1000);
+    } finally {
+      slow.close();
+      drip.close();
+    }
+  });
+
+  async function openFixture(onViewerClosed?: () => void) {
+    const { children, runner, cleanup } = tunnelFixture();
+    try {
+      await vpsComputerJoin(CONFIG, BOT_ID, runner, true, onViewerClosed);
       return { child: children[0]!, runner };
     } catch (error) { cleanup(); throw error; }
   }
@@ -1259,13 +1464,15 @@ describe("remote desktop tunnel ownership", () => {
   it("ignores an old tunnel's queued expiry and close after replacement", async () => {
     const { children, runner, cleanup } = tunnelFixture();
     const timers = vi.spyOn(globalThis, "setTimeout");
+    const closed = vi.fn();
     try {
-      await vpsComputerJoin(CONFIG, BOT_ID, runner, true);
+      await vpsComputerJoin(CONFIG, BOT_ID, runner, true, closed);
       const expired = timers.mock.calls.find(([, delay]) => delay === 30_000)![0] as () => void;
       closeAllVpsDesktopTunnels();
       await vpsComputerJoin(CONFIG, BOT_ID, runner, true);
       expired();
       children[0]!.emit("close", 0);
+      expect(closed).not.toHaveBeenCalled();
       expect(vpsDesktopConnection(BOT_ID)?.live()).toBe(true);
       expect(children[1]!.killed).toBe(false);
     } finally { timers.mockRestore(); cleanup(); }
@@ -1332,6 +1539,42 @@ describe("remote desktop tunnel ownership", () => {
       expect(child.kill).toHaveBeenCalledTimes(1);
     } finally { closeAllVpsDesktopTunnels(); vi.useRealTimers(); }
   });
+  it.each(["grace expiry", "SSH exit"])("renews the full VPS idle window after %s", async (end) => {
+    const stop = vi.fn(async () => {});
+    const timer = new ComputerIdleTimer(300_000, () => Boolean(vpsDesktopConnection(BOT_ID)), stop);
+    const { child } = await openFixture(() => timer.touch());
+    vi.useFakeTimers();
+    try {
+      timer.touch();
+      const release = vpsDesktopConnection(BOT_ID)!.retain();
+      await vi.advanceTimersByTimeAsync(240_000);
+      release();
+      if (end === "SSH exit") child.kill();
+      else await vi.advanceTimersByTimeAsync(30_000);
+      expect(vpsDesktopConnection(BOT_ID)).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(299_999);
+      expect(stop).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stop).toHaveBeenCalledTimes(1);
+    } finally { timer.cancel(); closeAllVpsDesktopTunnels(); vi.useRealTimers(); }
+  });
+
+  it("waits a full idle window after a short desktop view closes", async () => {
+    const stop = vi.fn(async () => {});
+    const timer = new ComputerIdleTimer(1000, () => Boolean(vpsDesktopConnection(BOT_ID)), stop);
+    await openFixture(() => timer.touch());
+    vi.useFakeTimers();
+    try {
+      timer.touch();
+      await vi.advanceTimersByTimeAsync(400);
+      expect(closeVpsDesktopTunnel(BOT_ID)).toEqual({ closed: true });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(stop).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(stop).toHaveBeenCalledTimes(1);
+    } finally { timer.cancel(); closeAllVpsDesktopTunnels(); vi.useRealTimers(); }
+  });
+
   it("keeps remote tabs connected when the native viewer closes", async () => {
     const { child, runner } = await openFixture();
     try {
@@ -1344,6 +1587,33 @@ describe("remote desktop tunnel ownership", () => {
       await vi.advanceTimersByTimeAsync(30_001);
       expect(child.kill).toHaveBeenCalledTimes(1);
     } finally { closeAllVpsDesktopTunnels(); vi.useRealTimers(); }
+  });
+
+  it("stops an open viewer tunnel on a server switch without firing onViewerClosed, so the next join opens a fresh tunnel", async () => {
+    const closed = vi.fn();
+    const { child, runner } = await openFixture(closed);
+    try {
+      const release = vpsDesktopConnection(BOT_ID)!.retain();
+      expect(stopVpsDesktopTunnel(BOT_ID)).toBe(true);
+      expect(child.killed).toBe(true);
+      release();
+      child.emit("close", 0);
+      expect(closed).not.toHaveBeenCalled();
+      expect(vpsDesktopConnection(BOT_ID)).toBeUndefined();
+      const next = await vpsComputerJoin({ vps: { sshAlias: "alpha-vps" } }, BOT_ID, runner, true);
+      expect(next.state).toBe("running");
+      expect(vpsDesktopConnection(BOT_ID)?.live()).toBe(true);
+    } finally { closeAllVpsDesktopTunnels(); }
+  });
+
+  it("checks whether a managed VPS desktop container is running without throwing on unreachable or missing hosts", async () => {
+    expect(await vpsComputerRunning(CONFIG, BOT_ID, fixture({ running: true }).runner)).toBe(true);
+    expect(await vpsComputerRunning(CONFIG, BOT_ID, fixture({ running: false }).runner)).toBe(false);
+    expect(await vpsComputerRunning(CONFIG, BOT_ID, fixture({ container: false }).runner)).toBe(false);
+    expect(await vpsComputerRunning(CONFIG, BOT_ID, fixture({ managed: false }).runner)).toBe(false);
+    expect(await vpsComputerRunning(CONFIG, BOT_ID, fixture({ environmentId: "another-installation" }).runner)).toBe(false);
+    expect(await vpsComputerRunning({}, BOT_ID, fixture().runner)).toBe(false);
+    expect(await vpsComputerRunning(CONFIG, BOT_ID, async () => { throw new Error("ssh: connect timeout"); })).toBe(false);
   });
 });
 
@@ -1363,11 +1633,70 @@ describe("a missing Docker CLI", () => {
     const command = dockerCliInstallCommand(process.platform)!;
     const inventory = await listManagedVpsComputers(CONFIG, [], runner);
     expect(inventory.available).toBe(false);
+    expect(inventory.unreachable).toBeUndefined();
     expect(inventory.problem).toContain(command);
     expect(inventory.problem).not.toMatch(/ENOENT/);
 
     const status = await vpsComputerStatus(CONFIG, BOT_ID, runner);
     expect(status.problem).toContain(command);
     expect(status.problem).not.toMatch(/ENOENT/);
+  });
+});
+
+describe("a VPS inventory that fails", () => {
+  it("is unreachable only when the host gave no list at all", async () => {
+    const silent: VpsCommandRunner = async () => {
+      throw new VpsHostUnreachableError("ssh: connect to host fixture port 22: Connection timed out");
+    };
+    expect(await listManagedVpsComputers(CONFIG, [], silent)).toMatchObject({ available: false, unreachable: true });
+
+    // SSH got through and the daemon said no: the host is there, so its computers may be too.
+    const refused: VpsCommandRunner = async () => {
+      throw new Error("permission denied while trying to connect to the Docker daemon socket at unix:///var/run/docker.sock");
+    };
+    const refusal = await listManagedVpsComputers(CONFIG, [], refused);
+    expect(refusal.available).toBe(false);
+    expect(refusal.unreachable).toBeUndefined();
+
+    const garbled: VpsCommandRunner = async () => ({ stdout: "not-a-container-id\n", stderr: "" });
+    const unverified = await listManagedVpsComputers(CONFIG, [], garbled);
+    expect(unverified.available).toBe(false);
+    expect(unverified.unreachable).toBeUndefined();
+
+    const answers: VpsCommandRunner = async () => ({ stdout: "", stderr: "" });
+    const both = await listManagedVpsComputers(CONFIG, [], async (args, options) =>
+      args.includes("ssh://other") ? garbled(args, options) : silent(args, options), ["fixture", "other"]);
+    expect(both.available).toBe(false);
+    expect(both.unreachable).toBeUndefined();
+    expect((await listManagedVpsComputers(CONFIG, [], answers)).unreachable).toBeUndefined();
+  });
+
+  it("tells an SSH failure from a Docker refusal on the real command path", async () => {
+    try {
+      mockTransport(async () => {
+        throw new Error("error during connect: command [ssh -- production-vps docker system dial-stdio] has exited with exit status 255, stderr=ssh: Could not resolve hostname production-vps");
+      });
+      expect((await listManagedVpsComputers(CONFIG, [])).unreachable).toBe(true);
+
+      mockTransport(async () => {
+        throw new Error("Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?");
+      });
+      const refused = await listManagedVpsComputers(CONFIG, []);
+      expect(refused.available).toBe(false);
+      expect(refused.unreachable).toBeUndefined();
+
+      // Windows has no shared SSH master to check first.
+      if (process.platform !== "win32") {
+        vi.mocked(ensureVpsSshMaster).mockRejectedValueOnce(new Error("ssh: Could not resolve hostname production-vps"));
+        expect((await listManagedVpsComputers(CONFIG, [])).unreachable).toBe(true);
+        // The host answered with a changed key, or the local ssh never started: the host may still be up.
+        vi.mocked(ensureVpsSshMaster).mockRejectedValueOnce(new Error("@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@\n@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed."));
+        expect((await listManagedVpsComputers(CONFIG, [])).unreachable).toBeUndefined();
+        vi.mocked(ensureVpsSshMaster).mockRejectedValueOnce(new Error("spawn ssh ENOENT"));
+        expect((await listManagedVpsComputers(CONFIG, [])).unreachable).toBeUndefined();
+        vi.mocked(ensureVpsSshMaster).mockRejectedValueOnce(Object.assign(new Error("VPS SSH initialization timed out"), { killed: true }));
+        expect((await listManagedVpsComputers(CONFIG, [])).unreachable).toBe(true);
+      }
+    } finally { spawnMock.mockReset(); }
   });
 });

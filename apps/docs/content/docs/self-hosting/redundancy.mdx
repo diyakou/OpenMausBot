@@ -1,0 +1,288 @@
+---
+title: A standby server
+description: Keep a second server ready to take over.
+---
+
+A standby is a second server in another place, with a copy of everything on your main server. When the main server dies, you switch to the standby and carry on with the same address, bots and chats.
+
+Most people don’t need one. With [daily backups](/docs/self-hosting/data-and-backups#back-up-every-day), you can start again on a new server and lose a day at most.
+
+## What to expect
+
+| | With a copy every minute |
+|---|---|
+| What is lost | The last minute or two |
+| What is interrupted | The work bots were doing. Ask for it again. |
+| How long the switch takes | A few minutes, once you decide to do it |
+| Who does it | You. Nothing switches by itself. |
+
+<Callout type="warn" title="Never run both">
+Two servers with the same data grow apart, and nothing can merge them again. The main server must be off for good before the standby starts.
+</Callout>
+
+MausBot has no standby of its own: the steps below use standard Linux tools. The whole switch hasn’t been tested between two real servers, so [do a test switch](#do-a-test-switch) before you rely on it.
+
+## Set up the standby
+
+Both servers need Ubuntu 24.04 and MausBot from [the installer](/docs/self-hosting/deploy-vps). Here the main server is `203.0.113.7` and the standby is `198.51.100.4`.
+
+<Steps>
+<Step>
+On the standby, run the installer with the domain of your main server:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/milind-soni/OpenMausBot/main/deploy/install.sh |
+  sudo OMB_INSTALL_SKIP_DNS=1 sh -s -- --domain maus.example.com
+```
+
+It ends by saying that `https://maus.example.com` did not answer. That is right, because the domain still leads to the main server. Stop MausBot here:
+
+```sh
+cd /opt/openmausbot && sudo docker compose stop
+```
+
+</Step>
+<Step>
+On both servers, install two tools:
+
+```sh
+sudo apt-get update && sudo apt-get install -y sqlite3 rsync
+```
+
+</Step>
+<Step>
+On the standby, make a key for the copies. The second command shows it as one line:
+
+```sh
+sudo ssh-keygen -t ed25519 -N '' -C mausbot-standby -f /root/.ssh/mausbot-standby
+sudo cat /root/.ssh/mausbot-standby.pub
+```
+
+</Step>
+<Step>
+On the main server, paste two scripts. One copies the databases while MausBot runs. The other makes sure that the standby’s key can only read.
+
+<Accordions>
+<Accordion title="Scripts for the main server">
+
+```sh
+sudo tee /usr/local/bin/mausbot-db-copies >/dev/null <<'EOF'
+#!/bin/sh
+# Copies each of MausBot's databases whole while MausBot runs. A plain copy would miss the newest messages.
+set -eu
+umask 077
+cd /opt/openmausbot
+[ -f data/.openmausbot/messages.db ] || { echo "refused: MausBot's data is not here" >&2; exit 1; }
+mkdir -p db-copies
+for db in messages.db runtime.db bursts.db registry.db; do
+  if [ -f "data/.openmausbot/$db" ]; then
+    rm -f "db-copies/$db.tmp"
+    sqlite3 "data/.openmausbot/$db" ".timeout 5000" "VACUUM INTO 'db-copies/$db.tmp'"
+    [ "$(sqlite3 "db-copies/$db.tmp" 'PRAGMA quick_check;')" = ok ]
+    mv "db-copies/$db.tmp" "db-copies/$db"
+  else
+    rm -f "db-copies/$db"
+  fi
+done
+echo "owner=$(stat -c %u:%g data/.openmausbot)"
+EOF
+sudo tee /usr/local/bin/mausbot-standby-serve >/dev/null <<'EOF'
+#!/bin/sh
+# All that the standby's key may do: make the database copies, or read files below one folder. Never a write.
+case "${SSH_ORIGINAL_COMMAND:-}" in
+  mausbot-db-copies) exec /usr/local/bin/mausbot-db-copies ;;
+  "rsync --server --sender "*) exec rrsync -ro /opt/openmausbot ;;
+  *) echo "refused: ${SSH_ORIGINAL_COMMAND:-}" >&2; exit 1 ;;
+esac
+EOF
+sudo chmod 755 /usr/local/bin/mausbot-db-copies /usr/local/bin/mausbot-standby-serve
+```
+
+</Accordion>
+</Accordions>
+</Step>
+<Step>
+On the main server, let the key in. Put the line from the standby between the quotes in the first line:
+
+```sh
+key='ssh-ed25519 AAAA… mausbot-standby'
+echo "restrict,command=\"/usr/local/bin/mausbot-standby-serve\" $key" |
+  sudo tee -a /root/.ssh/authorized_keys
+```
+
+</Step>
+<Step>
+On the standby, try the key. Type `yes` when it asks whether to connect:
+
+```sh
+sudo ssh -i /root/.ssh/mausbot-standby root@203.0.113.7 mausbot-db-copies
+```
+
+It ends with `owner=` and two numbers.
+</Step>
+<Step>
+On the standby, paste its two scripts. One brings the copy up to date. The other is for the switch.
+
+<Accordions>
+<Accordion title="Scripts for the standby">
+
+```sh
+sudo tee /usr/local/bin/mausbot-standby-pull >/dev/null <<'EOF'
+#!/bin/sh
+# Brings the copy of the main server up to date. Cron runs it; it is safe to run by hand.
+set -eu
+main=${MAIN:?set MAIN, such as root@203.0.113.7}
+cd /opt/openmausbot
+state=data/.openmausbot lease=data/.openmausbot/openmausbot-server.lease
+fail() { echo "mausbot-standby-pull: $*" >&2; exit 1; }
+
+# One copy at a time, never after a takeover, never into a folder that MausBot has used.
+exec 9>/run/mausbot-standby.lock
+flock -n 9 || exit 0
+[ ! -e "$state/.standby-taken-over" ] || fail "this server has taken over, so nothing is copied to it any more"
+if [ -f "$lease" ] && ! grep -q '"host":"mausbot-standby"' "$lease"; then fail "MausBot has run on this copy"; fi
+# With this lease, which names no real machine, MausBot refuses to start here by mistake.
+printf '%s\n' '{"version":1,"pid":1,"host":"mausbot-standby","token":"00000000-0000-4000-8000-000000000000","createdAt":1,"machine":"00000000000000000000000000000000"}' > "$lease"
+
+ssh="ssh -i /root/.ssh/mausbot-standby -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=10 -o ServerAliveCountMax=3"
+# 1. Fresh database copies on the main server. The data must belong to the same user ids on both.
+owner=$($ssh "$main" mausbot-db-copies) || fail "the main server made no database copies"
+[ "${owner##*owner=}" = "$(stat -c %u:%g "$state")" ] || fail "the data has another owner on the main server"
+# 2. Every other file, but no database in use, lease, socket or half-written file. Exit 24: a file vanished meanwhile.
+rsync -a --delete --delete-excluded --numeric-ids --max-delete="${MAX_DELETE:-2000}" --timeout=60 -e "$ssh" \
+  -f "P /.openmausbot/openmausbot-server.lease" -f "P /.ssh/" \
+  --exclude "/.openmausbot/messages.db*" --exclude "/.openmausbot/runtime.db*" --exclude "/.openmausbot/bursts.db*" \
+  --exclude "/.openmausbot/registry.db*" --exclude "/.openmausbot/sync/index.db*" --exclude "/.openmausbot/engine-runs/" \
+  --exclude "/.openmausbot/openmausbot-server.lease*" --exclude "/.openmausbot/.standby-taken-over" \
+  --exclude /.ssh/ --exclude '*.sock' --exclude '*.tmp' "$main:data/" data/ || [ $? -eq 24 ]
+# 3. The database copies and the settings, kept beside the data until a takeover.
+rsync -a --delete --exclude /main.env --timeout=60 -e "$ssh" "$main:db-copies/" db-copies/
+rsync -a --timeout=60 -e "$ssh" "$main:.env" db-copies/main.env
+echo "$(date -u +%FT%TZ) copied"
+EOF
+sudo tee /usr/local/bin/mausbot-takeover >/dev/null <<'EOF'
+#!/bin/sh
+# Once the main server is cut off: ends the copies for good and puts the last one in place.
+set -eu
+cd /opt/openmausbot
+state=data/.openmausbot
+fail() { echo "mausbot-takeover: $*" >&2; exit 1; }
+# A second run would put the old copy over the data written here since the first.
+[ ! -e "$state/.standby-taken-over" ] || fail "this server has already taken over: nothing was changed"
+[ -f db-copies/messages.db ] || fail "there is no copy yet"
+age=$(( $(date +%s) - $(stat -c %Y db-copies/messages.db) ))
+echo "the last copy is $age seconds old"
+[ "$age" -le 600 ] || [ "${FORCE:-}" = 1 ] || fail "older than 10 minutes; FORCE=1 takes it anyway"
+
+# No copy starts, or finishes, after this.
+rm -f /etc/cron.d/mausbot-standby
+exec 9>/run/mausbot-standby.lock
+flock -w 300 9 || fail "a copy is still running; run this again"
+touch "$state/.standby-taken-over"
+for db in messages.db runtime.db bursts.db registry.db; do
+  rm -f "$state/$db" "$state/$db-wal" "$state/$db-shm"
+  [ -f "db-copies/$db" ] || continue
+  cp "db-copies/$db" "$state/$db"
+  chown --reference="$state" "$state/$db"
+done
+[ ! -f db-copies/main.env ] || cp db-copies/main.env .env
+rm -f "$state/openmausbot-server.lease"
+echo "ready: start MausBot"
+EOF
+sudo chmod 755 /usr/local/bin/mausbot-standby-pull /usr/local/bin/mausbot-takeover
+```
+
+</Accordion>
+</Accordions>
+</Step>
+<Step>
+On the standby, start a copy every minute, with the address of your main server:
+
+```sh
+sudo tee /etc/cron.d/mausbot-standby >/dev/null <<'EOF'
+MAIN=root@203.0.113.7
+* * * * * root /usr/local/bin/mausbot-standby-pull >> /var/log/mausbot-standby.log 2>&1
+EOF
+```
+
+After a few minutes, `tail /var/log/mausbot-standby.log` shows a line such as `2026-11-10T15:30:04Z copied` for each minute.
+</Step>
+<Step>
+Where you manage your domain, set the TTL of its record to 60 seconds, so that a switch reaches everyone quickly.
+</Step>
+</Steps>
+
+To hear about trouble, have an uptime monitor open `https://maus.example.com/api/health` every minute.
+
+## Switch to the standby
+
+<Steps>
+<Step>
+Be sure that the main server is gone, and then cut it off. In your provider’s panel, block all its traffic in the firewall and power it off. Do both: MausBot starts by itself whenever that server does.
+</Step>
+<Step>
+On the standby, put the last copy in place:
+
+```sh
+sudo mausbot-takeover
+```
+
+It says how old the copy is, then `ready: start MausBot`. If the copy is older than 10 minutes, it changes nothing. To use that copy anyway, run `sudo FORCE=1 mausbot-takeover`.
+</Step>
+<Step>
+Change your domain’s DNS record to the standby’s address, `198.51.100.4`. Do this before the next step, because MausBot asks for its HTTPS certificate when it starts.
+</Step>
+<Step>
+Start MausBot on the standby:
+
+```sh
+cd /opt/openmausbot && sudo docker compose pull && sudo docker compose up -d
+```
+
+</Step>
+<Step>
+Open your address. Your devices stay signed in. Ask again for the work that was interrupted.
+</Step>
+</Steps>
+
+If it doesn’t start, read [its log](/docs/self-hosting/deploy-vps#if-something-goes-wrong).
+
+The standby is your main server now, and needs a standby of its own. Rent a new server, or have your provider rebuild the old one with a fresh Ubuntu, and repeat the setup. Never start the old server as it was: your bots would work twice, with old data.
+
+## Do a test switch
+
+On the main server, stop MausBot:
+
+```sh
+cd /opt/openmausbot && sudo docker compose stop
+```
+
+Wait for two more `copied` lines on the standby, so that nothing is lost. Then switch from the second step above, without cutting the server off.
+
+Afterwards the old server can be the new standby. Repeat the setup from its second step, with the two servers swapped. Until then, don’t start or update MausBot there.
+
+## Good to know
+
+- The standby holds all your chats, keys and sign-ins. Protect it like the main server.
+- After you update the main server, run `cd /opt/openmausbot && sudo cp db-copies/main.env .env && sudo docker compose pull` on the standby. Otherwise the switch has to wait for that download.
+- An automation can run twice. The standby only knows the runs in the last copy, and may run the latest one again.
+- Data tables, direct messages between people, browser sign-ins, the SDK’s runs and bots’ files are copied as they are. One that was being written at that moment may not open on the standby.
+
+<Accordions>
+<Accordion title="If the copies stop">
+
+The last line of `/var/log/mausbot-standby.log` says why.
+
+If it mentions `--max-delete`, the main server lost more than 2,000 files since the last copy. Look there first, because a wiped disk would be copied too. If the files were meant to go, run this on the standby:
+
+```sh
+sudo MAIN=root@203.0.113.7 MAX_DELETE=50000 mausbot-standby-pull
+```
+
+</Accordion>
+<Accordion title="If your databases are several GB">
+
+Each copy writes them again in full, so copy every ten minutes. Write `*/10` in place of the first `*` in `/etc/cron.d/mausbot-standby`. The main server needs free disk space for two more sets of them.
+
+</Accordion>
+</Accordions>

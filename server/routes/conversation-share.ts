@@ -129,7 +129,7 @@ export function createConversationSharing(deps: ConversationShareDeps): { routes
       const saved = deps.shares.share(threadId, me.person, to);
       deps.audienceChanged(bot.id, threadId);
       deps.changed(bot.id);
-      if (recipient) tell(to, bot, threadId, "server.share.withYouTitle", "server.share.withYou", { name: deps.nameOf(me.email), title: task.title || bot.name, bot: bot.name }, { name: deps.nameOf(me.email), email: me.email });
+      if (recipient) tell(to, bot, threadId, "server.share.withYouTitle", "server.share.withYou", { name: deps.nameOf(me.email), title: task.title || bot.name, bot: bot.name }, { name: deps.nameOf(me.email), email: me.email }, "shared");
       return json(res, 200, { shared: sharedAs(saved) });
     }
 
@@ -159,10 +159,13 @@ export function createConversationSharing(deps: ConversationShareDeps): { routes
   };
 
   /** Someone left the team: a conversation shared between them and one other person becomes the other's own, and the
-   * lines they saved to team memory stay without them. */
+   * lines they saved to team memory stay without them. Security invariant: a share ends only once its conversation is
+   * saved as the other person's. Without a share, one still under the person who left is deleted as their private chat. */
   function personLeft(person: string): void {
-    for (const { threadId, to } of deps.shares.personLeft(person)) {
-      deps.handTo(threadId, to);
+    const ending = deps.shares.endingWith(person);
+    for (const { threadId, to } of ending) deps.handTo(threadId, to);
+    deps.shares.forget(ending.map(({ threadId }) => threadId));
+    for (const { threadId } of ending) {
       const botId = deps.botOf(threadId);
       if (botId) deps.audienceChanged(botId, threadId);
     }
@@ -173,11 +176,11 @@ export function createConversationSharing(deps: ConversationShareDeps): { routes
   return { routes, personLeft };
 
   /** The one line in `to`'s inbox about this conversation, and one notification linking it when the line is new. */
-  function tell(to: string, bot: BotRecord, threadId: string, titleKey: ServerLineKey, textKey: ServerLineKey, params: Record<string, string>, from: { name: string; email?: string; botId?: string }): void {
+  function tell(to: string, bot: BotRecord, threadId: string, titleKey: ServerLineKey, textKey: ServerLineKey, params: Record<string, string>, from: { name: string; email?: string; botId?: string }, reason?: "shared"): void {
     const language = deps.language(to);
     const heading = serverLine(language, titleKey, params);
     const kept = deps.inbox().keepOne(to, {
-      kind: "message", from, origin: { botId: bot.id, threadId },
+      kind: "message", ...(reason ? { reason } : {}), from, origin: { botId: bot.id, threadId },
       text: serverLine(language, textKey, params), title: heading, notify: "mention",
     });
     if (kept?.created) deps.notify({ kind: "mention", botId: bot.id, botName: bot.name, threadId, title: heading, body: params.title ?? "", forPerson: to, ...(bot.avatarUrl ? { avatarUrl: bot.avatarUrl } : {}) });

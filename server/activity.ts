@@ -7,7 +7,7 @@ import { isRuntimeEvent, readRecentLines } from "./thread-events.ts";
 
 import type { ActivityOutcome, ActivityRow } from "../shared/activity.ts";
 
-export type { ActivityOutcome, ActivityRow };
+export type { ActivityRow };
 
 /** Composio toolkit slugs whose display name is not just a capitalised word. */
 const TOOLKIT_NAMES: Record<string, string> = {
@@ -41,6 +41,7 @@ const BUILTIN_LABELS: Record<string, readonly [key: string, label: string]> = {
   Agent: ["activity.tool.ranSubagent", "Ran a subagent"],
   AskUserQuestion: ["activity.tool.askedQuestion", "Asked you a question"],
   TodoWrite: ["activity.tool.updatedTasks", "Updated its task list"],
+  update_plan: ["activity.tool.updatedTasks", "Updated its task list"],
 };
 
 function humanize(raw: string): string {
@@ -75,10 +76,12 @@ const RESEARCH_TOOL_LABELS: Record<string, Described> = {
 };
 
 const TEAM_ACTION_KEYS: Record<string, string> = {
+  automation_event: "activity.tool.team.automationEvent",
   cancel_wait: "activity.tool.team.cancelWait",
   delete_trigger: "activity.tool.team.deleteTrigger",
   list_waits: "activity.tool.team.listWaits",
   wait_until: "activity.tool.team.waitUntil",
+  check_back: "activity.tool.team.checkBack",
   add_mcp_server: "activity.tool.team.addMcpServer",
   app_settings: "activity.tool.team.appSettings",
   ask_bot: "activity.tool.team.askBot",
@@ -86,6 +89,8 @@ const TEAM_ACTION_KEYS: Record<string, string> = {
   attach_file: "activity.tool.team.attachFile",
   close_thread: "activity.tool.team.closeThread",
   rename_thread: "activity.tool.team.renameThread",
+  set_main_thread: "activity.tool.team.setMainThread",
+  chat_folders: "activity.tool.team.chatFolders",
   coordinate_bots: "activity.tool.team.coordinateBots",
   create_bot: "activity.tool.team.createBot",
   create_room: "activity.tool.team.createRoom",
@@ -93,9 +98,17 @@ const TEAM_ACTION_KEYS: Record<string, string> = {
   decide: "activity.tool.team.decide",
   delegate_bot: "activity.tool.team.delegateBot",
   extract: "activity.tool.team.extract",
+  what_changed: "activity.tool.team.whatChanged",
   fill_login: "activity.tool.team.fillLogin",
   find_tool: "activity.tool.team.findTool",
   generate_image: "activity.tool.team.generateImage",
+  edit_image: "activity.tool.team.editImage",
+  generate_video: "activity.tool.team.generateVideo",
+  generate_speech: "activity.tool.team.generateSpeech",
+  hindsight_recall: "activity.tool.team.hindsightRecall",
+  hindsight_reflect: "activity.tool.team.hindsightReflect",
+  hindsight_retain: "activity.tool.team.hindsightRetain",
+  call_phone: "activity.tool.team.callPhone",
   list_bots: "activity.tool.team.listBots",
   list_room_targets: "activity.tool.team.listRoomTargets",
   list_rooms: "activity.tool.team.listRooms",
@@ -119,6 +132,7 @@ const TEAM_ACTION_KEYS: Record<string, string> = {
   propose_profile: "activity.tool.team.proposeProfile",
   propose_team_memory: "activity.tool.team.proposeTeamMemory",
   propose_team_setup: "activity.tool.team.proposeTeamSetup",
+  react: "activity.tool.team.react",
   check_app_hosting: "activity.tool.team.checkAppHosting",
   publish_app: "activity.tool.team.publishApp",
   publish_page: "activity.tool.team.publishPage",
@@ -136,10 +150,16 @@ const TEAM_ACTION_KEYS: Record<string, string> = {
   shared_computer: "activity.tool.team.sharedComputer",
   show_html: "activity.tool.team.showHtml",
   show_widget: "activity.tool.team.showWidget",
+  show_draft: "activity.tool.team.showDraft",
+  pin_widget: "activity.tool.team.pinWidget",
+  unpin_widget: "activity.tool.team.unpinWidget",
   skill_manage: "activity.tool.team.skillManage",
   skills_list: "activity.tool.team.skillsList",
+  run_workflow: "activity.tool.team.runWorkflow",
+  workflow_edit: "activity.tool.team.workflowEdit",
   start_thread: "activity.tool.team.startThread",
-  burst: "activity.tool.team.burst",
+  swarm: "activity.tool.team.burst",
+  burst: "activity.tool.team.burst", // the swarm tool's earlier name, in activity saved before it changed
   tool_result_read: "activity.tool.team.toolResultRead",
   unpublish_page: "activity.tool.team.unpublishPage",
   update_html: "activity.tool.team.updateHtml",
@@ -226,6 +246,7 @@ export function describedTool(name: string, input?: unknown): Described {
     }
     if (server === "email") return { app: "Email", appKey: "activity.app.email", label: humanize(action.replace(/^EMAIL_/, "")) };
     if (server === "device") return { app: "Phone", label: humanize(action.replace(/^PHONE_/, "")) };
+    if (server === "icloudcalendar") return { app: "iCloud Calendar", label: humanize(action.replace(/^ICLOUDCALENDAR_/, "")) };
     if (server.startsWith("claude_ai_")) {
       return { app: server.slice("claude_ai_".length).replace(/_/g, " "), label: humanize(action) };
     }
@@ -239,7 +260,7 @@ export function describedTool(name: string, input?: unknown): Described {
 }
 
 const DECISION_SCAN = 20_000;
-const EVENTS_PER_THREAD = 2_000;
+export const EVENTS_PER_THREAD = 2_000;
 /** A verdict is written as the request opens and the run follows, occasionally a clock skew's worth earlier. */
 const MATCH_BEFORE_MS = 5_000;
 const MATCH_AFTER_MS = 30_000;
@@ -290,7 +311,8 @@ function foldDecisions(rows: DecisionRow[]): ActivityRow[] {
 }
 
 function readToolRuns(eventsDir: string, threadId: string): ActivityRow[] {
-  const { lines } = readRecentLines(join(eventsDir, `${threadId}.ndjson`), EVENTS_PER_THREAD, isRuntimeEvent);
+  // Rows come from the tail; the whole-file count scan would read every old event before it.
+  const { lines } = readRecentLines(join(eventsDir, `${threadId}.ndjson`), EVENTS_PER_THREAD, isRuntimeEvent, { total: false });
   const runs = new Map<string, ActivityRow>();
   for (const event of lines) {
     if (event.type === "item.started" && event.itemType === "tool") {
@@ -307,6 +329,30 @@ function readToolRuns(eventsDir: string, threadId: string): ActivityRow[] {
           outcome: "running",
         }, event.input),
       );
+    } else if (event.type === "item.updated" && event.itemType === "tool" && event.itemId) {
+      const key = JSON.stringify([event.turnId ?? "", event.itemId]);
+      const run = runs.get(key);
+      if (run && (event.title !== undefined || event.summary !== undefined || event.input !== undefined || event.step !== undefined)) {
+        const nextSummary = event.step ? (event.step.detail ?? event.step.target) : (event.summary ?? run.summary);
+        const resolvedTool = event.title !== undefined ? bridgedCallName(event.title, event.input, { serverNamed: true }) : run.tool;
+        const genericTool = run.tool === "tool" || run.tool === "unknown" || (resolvedTool !== run.tool && (run.tool.endsWith("__use_tool") || run.tool === "use_tool"));
+        if (genericTool || event.input !== undefined) {
+          runs.set(
+            key,
+            describeRow({
+              at: run.at,
+              threadId: run.threadId,
+              ...(run.turnId ? { turnId: run.turnId } : {}),
+              ...(run.requestId ? { requestId: run.requestId } : {}),
+              tool: genericTool ? resolvedTool : run.tool,
+              ...(nextSummary ? { summary: nextSummary } : {}),
+              outcome: run.outcome,
+            }, event.input),
+          );
+        } else if (nextSummary) {
+          run.summary = nextSummary;
+        }
+      }
     } else if (event.type === "item.completed" && event.itemType === "tool" && event.itemId) {
       const run = runs.get(JSON.stringify([event.turnId ?? "", event.itemId]));
       if (run) run.outcome = event.ok ? "ran" : "failed";
@@ -327,6 +373,14 @@ export function readBotActivity(input: {
   const runs = threadIds.flatMap((threadId) => readToolRuns(eventsDir, threadId));
   const decisions = foldDecisions(readDecisions(dataDir, DECISION_SCAN).filter((row) => row.botId === botId));
 
+  const runsByThreadAndTool = new Map<string, ActivityRow[]>();
+  for (const run of runs) {
+    const key = JSON.stringify([run.threadId, run.tool]);
+    const group = runsByThreadAndTool.get(key);
+    if (group) group.push(run);
+    else runsByThreadAndTool.set(key, [run]);
+  }
+
   const matched = new Set<ActivityRow>();
   const rows: ActivityRow[] = [...runs];
   for (const decision of decisions) {
@@ -336,8 +390,8 @@ export function readBotActivity(input: {
     }
     const askedAt = Date.parse(decision.at);
     let best: ActivityRow | null = null;
-    for (const run of runs) {
-      if (matched.has(run) || run.threadId !== decision.threadId || run.tool !== decision.tool) continue;
+    for (const run of runsByThreadAndTool.get(JSON.stringify([decision.threadId, decision.tool])) ?? []) {
+      if (matched.has(run)) continue;
       const delta = Date.parse(run.at) - askedAt;
       if (delta < -MATCH_BEFORE_MS || delta > MATCH_AFTER_MS) continue;
       if (!best || Math.abs(delta) < Math.abs(Date.parse(best.at) - askedAt)) best = run;

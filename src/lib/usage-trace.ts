@@ -5,11 +5,11 @@ import { en, type LocaleKey } from "@/locales";
 import { toolStepLabel } from "@/lib/tool-step-label";
 import { formatUsd, hasFiniteCost, usdText } from "@/lib/usage";
 import type {
-  TraceDetail, TraceGroup, TraceList, TraceNode, TraceRootSummary, TraceStep, TraceTokens, TraceTool, TraceTurn,
+  TraceDetail, TraceGroup, TraceList, TraceNode, TraceRootSummary, TraceTool, TraceTurn,
 } from "../../shared/usage-trace.ts";
 
-export type UsagePeriod = "today" | "week" | "month" | "lastMonth" | "days30";
-export const USAGE_PERIODS: readonly UsagePeriod[] = ["today", "week", "month", "lastMonth", "days30"];
+export type UsagePeriod = "today" | "week" | "month" | "lastMonth" | "days30" | "days90";
+export const USAGE_PERIODS: readonly UsagePeriod[] = ["today", "week", "month", "lastMonth", "days30", "days90"];
 
 const DAY_MS = 24 * 60 * 60_000;
 const day = (date: Date) => date.toISOString().slice(0, 10);
@@ -21,7 +21,13 @@ export function usagePeriodRange(period: UsagePeriod, now = new Date()): { from:
   if (period === "week") return { from: day(new Date(now.getTime() - 6 * DAY_MS)), to: day(now) };
   if (period === "month") return { from: day(new Date(Date.UTC(year, month, 1))), to: day(now) };
   if (period === "lastMonth") return { from: day(new Date(Date.UTC(year, month - 1, 1))), to: day(new Date(Date.UTC(year, month, 0))) };
+  if (period === "days90") return { from: day(new Date(now.getTime() - 89 * DAY_MS)), to: day(now) };
   return { from: day(new Date(now.getTime() - 29 * DAY_MS)), to: day(now) };
+}
+
+export function localPeriodRange(period: UsagePeriod, now = new Date()): { from: string; to: string } {
+  const shifted = new Date(Date.UTC(now.getFullYear(), now.getMonth(), now.getDate(), 12));
+  return usagePeriodRange(period, shifted);
 }
 
 /** A cost as the trace prints it: a sliver of a cent reads "<$0.001", never "$0.000". */
@@ -34,12 +40,12 @@ export function usageExportHref(range: { from: string; to: string }): string {
   return `/api/usage.csv?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}`;
 }
 
-export function fetchTraces(range: { from: string; to: string }, offset = 0): Promise<TraceList> {
-  return api(`/api/usage/traces?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}&offset=${offset}&limit=50`);
+export function fetchTraces(range: { from: string; to: string }, offset = 0, signal?: AbortSignal): Promise<TraceList> {
+  return api(`/api/usage/traces?from=${encodeURIComponent(range.from)}&to=${encodeURIComponent(range.to)}&offset=${offset}&limit=50`, { signal });
 }
 
-export function fetchTrace(id: string, at?: number): Promise<TraceDetail> {
-  return api(`/api/usage/traces/${encodeURIComponent(id)}${at ? `?at=${Math.round(at)}` : ""}`);
+export function fetchTrace(id: string, at?: number, signal?: AbortSignal): Promise<TraceDetail> {
+  return api(`/api/usage/traces/${encodeURIComponent(id)}${at ? `?at=${Math.round(at)}` : ""}`, { signal });
 }
 
 type TimeUnit = "millisecond" | "second" | "minute" | "hour";
@@ -109,12 +115,6 @@ export function costOf(node: TraceNode): number | null {
   return total;
 }
 
-export function tokensOf(node: TraceNode): TraceTokens | null {
-  if (node.kind === "turn") return node.tokens;
-  if (node.kind === "step") return node.tokens ?? null;
-  return null;
-}
-
 const ACTION_PREFIX = /^(?:mcp__.+?__|[a-z][a-z0-9_-]{0,31}__)?(?:agent_browser_|browser_|computer_)?/i;
 const sentence = (words: string) => words ? words[0]!.toLocaleUpperCase() + words.slice(1) : words;
 
@@ -176,7 +176,8 @@ export function toolLabel(tool: Pick<TraceTool, "name" | "icon">): string {
   const step = toolStepLabel({ name: tool.name, summary: undefined });
   const agents = /^mcp__agents__([a-z0-9_]+)$/.exec(tool.name)?.[1];
   if (!agents || step !== sentence(agents.replace(/_+/g, " "))) return step;
-  const key = `activity.tool.team.${agents.replace(/_([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())}`;
+  // The swarm tool's label kept the key of its earlier name, burst.
+  const key = `activity.tool.team.${(agents === "swarm" ? "burst" : agents).replace(/_([a-z0-9])/g, (_, letter: string) => letter.toUpperCase())}`;
   return Object.hasOwn(en, key) ? t(key as LocaleKey) : step;
 }
 
@@ -249,10 +250,6 @@ export function threadsOf(turns: readonly TraceTurn[]): Set<string> {
   };
   turns.forEach(visit);
   return threads;
-}
-
-export function isStep(node: TraceNode): node is TraceStep {
-  return node.kind === "step";
 }
 
 type NamedBot = { id: string; name: string };

@@ -1,5 +1,10 @@
 {
   "title": "Computers",
-  "icon": "Monitor",
-  "pages": ["index", "local-computer", "local-vm", "cloud-and-vps", "byo-vps"]
+  "pages": [
+    "browser",
+    "private-desktop",
+    "cloud-desktop",
+    "byo-vps",
+    "android"
+  ]
 }

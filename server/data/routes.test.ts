@@ -8,6 +8,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { json, readBody } from "../harness/http.ts";
 import { dispatchRoutes } from "../routes/table.ts";
 import { FakeDataDatabase } from "../testing/fake-data-database.ts";
+import { hostTimeout } from "../testing/host-timeout.ts";
 import { createDataRoutes, dataErrorStatus, type DataRouteDeps } from "./routes.ts";
 import { createDataEngine } from "./engine.ts";
 import { DataSheetRegistry } from "./sheet.ts";
@@ -73,6 +74,18 @@ describe("the Data routes", () => {
     expect(sheet.body.tables).toEqual([{ name: "orders", rowCount: 3, columns: [{ name: "id", type: "INTEGER" }, { name: "total", type: "DOUBLE" }] }]);
     expect((await call("GET", "/api/bots/nobody/data")).status).toBe(404);
     expect((await call("GET", "/api/bots/bot-1/data/nothing")).status).toBe(400);
+  });
+
+  it("answers a table name that is not valid percent-encoding as a bad request, not a 500", async () => {
+    const { call } = await serve();
+    for (const path of [
+      "/api/bots/bot-1/data/tables/%/stats",
+      "/api/bots/bot-1/data/tables/%/histogram?column=total",
+    ]) {
+      const answer = await call("GET", path);
+      expect(answer.status, path).toBe(400);
+      expect(String(answer.body.error), path).not.toMatch(/URI malformed/);
+    }
   });
 
   it("reads the sheet without writing it or telling every client about the catalog", async () => {
@@ -239,7 +252,7 @@ describe("the Data routes", () => {
     } finally {
       await engine.closeAll();
     }
-  }, 15_000);
+  }, hostTimeout(15_000));
 
   it("serves the explorer's stats and histograms by resolved table", async () => {
     const { call, database } = await serve();

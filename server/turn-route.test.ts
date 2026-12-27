@@ -40,6 +40,16 @@ describe("classifyTurn", () => {
     expect(classifyTurn({ text: "and the other one?", attachments: 0, priorTurnUsedTools: true })).toBe("complex");
     expect(classifyTurn({ text: "thanks!", attachments: 0, priorTurnUsedTools: true })).toBe("simple");
   });
+
+  it.each([
+    "Продолжи",
+    "продолжай",
+    "Продолжайте, пожалуйста",
+    "давай дальше",
+    "дальше",
+  ])("a Russian continuation is complex: %s", (text) => {
+    expect(classifyTurn({ ...plain, text })).toBe("complex");
+  });
 });
 
 const claude: ModelCatalog = {
@@ -56,6 +66,15 @@ const mixed: ModelCatalog = {
     { id: "gpt-5.4", label: "GPT 5.4", provider: "openai" },
     { id: "gemini-3.8-flash", label: "Gemini Flash", provider: "google" },
     { id: "gpt-5.4-mini", label: "GPT 5.4 Mini", provider: "openai" },
+  ],
+};
+
+const openAIKey: ModelCatalog = {
+  default: "gpt-6.2-sol",
+  options: [
+    { id: "gpt-6.2-sol", label: "gpt-6.2-sol" },
+    { id: "gpt-6-luna", label: "gpt-6-luna", quick: { variant: "none" } },
+    { id: "gpt-5.4-mini", label: "gpt-5.4-mini" },
   ],
 };
 
@@ -78,6 +97,47 @@ describe("fastModelFor", () => {
     expect(fastModelFor(claude, "claude-haiku-4-5")).toBe("claude-haiku-4-5");
     expect(fastModelFor(undefined, "claude-opus-5")).toBeUndefined();
   });
+
+  it("takes a small model the engine points out by itself, and keeps a bot already on it", () => {
+    expect(fastModelFor(openAIKey, "gpt-6.2-sol")).toBe("gpt-6-luna");
+    expect(fastModelFor(openAIKey, "gpt-6-luna")).toBe("gpt-6-luna");
+    expect(fastModelFor(openAIKey, "gpt-6.2-sol", new Set(["gpt-6-luna"]))).toBe("gpt-5.4-mini");
+  });
+
+  it("does not treat two absent provider identities from different model families as compatible", () => {
+    const catalog: ModelCatalog = {
+      default: "gpt-6.1-sol",
+      options: [
+        { id: "gpt-6.1-sol", label: "GPT-6.1-Sol" },
+        { id: "glm-5.3-flash", label: "GLM-5.3-Flash" },
+      ],
+    };
+    expect(fastModelFor(catalog, "gpt-6.1-sol")).toBeUndefined();
+  });
+
+  it("does not guess a provider when the selected model is absent from the catalog", () => {
+    expect(fastModelFor(mixed, "unlisted-model")).toBeUndefined();
+  });
+
+  it("does not substitute a fast model for a custom model", () => {
+    expect(fastModelFor({
+      default: "custom-model",
+      options: [
+        { id: "custom-model", label: "Custom", provider: "openai", custom: true },
+        { id: "gpt-5.4-mini", label: "Mini", provider: "openai" },
+      ],
+    }, "custom-model")).toBeUndefined();
+  });
+
+  it("does not substitute an unqualified candidate for a provider-tagged model", () => {
+    expect(fastModelFor({
+      default: "gpt-6.1-sol",
+      options: [
+        { id: "gpt-6.1-sol", label: "GPT", provider: "openai" },
+        { id: "glm-5.3-flash", label: "GLM Flash" },
+      ],
+    }, "gpt-6.1-sol")).toBeUndefined();
+  });
 });
 
 describe("routeTurn", () => {
@@ -89,6 +149,12 @@ describe("routeTurn", () => {
 
   it("moves a simple line of a conversational bot to the quick model", () => {
     expect(routeTurn(base)).toEqual({ tier: "simple", model: "claude-haiku-4-5", quickModel: "Claude Haiku 4.5" });
+  });
+
+  it("runs a simple line at the quick model's own level", () => {
+    const onKey = { ...base, model: "gpt-6.2-sol", effort: undefined, variant: "high", catalog: openAIKey };
+    expect(routeTurn(onKey)).toEqual({ tier: "simple", model: "gpt-6-luna", variant: "none", quickModel: "gpt-6-luna" });
+    expect(routeTurn({ ...onKey, model: "gpt-6-luna" })).toEqual({ tier: "simple", model: "gpt-6-luna", variant: "high" });
   });
 
   it("keeps the configured model and effort for complex work", () => {
@@ -136,6 +202,13 @@ describe("routeDirectTurn", () => {
     expect(routeDirectTurn(bot, {}, worked, message, instance, false).tier).toBe("complex");
   });
 
+  it("keeps a message whose only attachment is a video on the configured model", () => {
+    const video = { text: "and the other one?", images: [], videos: [{ path: "/attachments/clip.mp4" }] };
+    const route = routeDirectTurn(bot, {}, [], video, instance, false);
+    expect(route.tier).toBe("complex");
+    expect(route.quickModel).toBeUndefined();
+  });
+
   it("never moves a short line when the sign-in can refuse a catalog model, as Codex on a ChatGPT account does", () => {
     const codex = { models: mixed, adapter: { capabilities: { effortLevels: ["low", "high"] as const } } };
     const own = { replyStyle: "conversational" as const, modelSelection: { instanceId: "codex", model: "gpt-5.4", effort: "high" as const } };
@@ -149,5 +222,46 @@ describe("routeDirectTurn", () => {
   it("leaves a thread with its own model and an automated turn alone", () => {
     expect(routeDirectTurn(bot, { modelSelection: bot.modelSelection }, [], message, instance, false).tier).toBeNull();
     expect(routeDirectTurn(bot, {}, [], message, instance, true).tier).toBeNull();
+  });
+
+  it.each(["Продолжи", "продолжай", "давай дальше", "дальше"])(
+    "keeps a Russian continuation on the configured model and effort: %s",
+    (text) => {
+      const codexBot = { replyStyle: "conversational" as const, modelSelection: { instanceId: "codex", model: "gpt-6.1-sol", effort: "high" as const } };
+      const codexInstance = {
+        models: {
+          default: "gpt-6.1-sol",
+          options: [
+            { id: "gpt-6.1-sol", label: "GPT-6.1-Sol" },
+            { id: "glm-5.3-flash", label: "GLM-5.3-Flash" },
+          ],
+        },
+        adapter: { capabilities: { effortLevels: ["low", "high"] as const } },
+      };
+      expect(routeDirectTurn(codexBot, {}, [{ role: "bot", kind: "compaction" }], { text, images: [] }, codexInstance, false)).toEqual({
+        tier: "complex",
+        model: "gpt-6.1-sol",
+        effort: "high",
+        variant: undefined,
+      });
+    },
+  );
+
+  it("respects per-model effortLevels when stepping down a conversational turn", () => {
+    const codexBot = { replyStyle: "conversational" as const, modelSelection: { instanceId: "codex", model: "gpt-5.4", effort: "ultra" as const } };
+    const codexInstance = {
+      models: {
+        default: "gpt-5.4",
+        options: [{ id: "gpt-5.4", label: "GPT-5.4", effortLevels: ["medium", "high", "ultra"] as const }],
+      },
+      adapter: { capabilities: { effortLevels: ["low", "medium", "high", "ultra"] as const } },
+    };
+    const hi = { text: "hey, how are you?", images: [] };
+    expect(routeDirectTurn(codexBot, {}, [], hi, codexInstance, false)).toEqual({
+      tier: "simple",
+      model: "gpt-5.4",
+      effort: "ultra",
+      variant: undefined,
+    });
   });
 });

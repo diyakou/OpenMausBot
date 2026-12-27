@@ -12,7 +12,7 @@ import { Store } from "../../server/store";
 import { recordEvents } from "../../server/testing/events";
 import { ApprovalCard } from "@/components/ApprovalCard";
 import { PendingApprovalPanel, pendingApprovals, spokenApprovalPrompt } from "@/components/PendingApproval";
-import type { Message } from "@/state/store";
+import { StoreProvider, type Message } from "@/state/store";
 import { approvalDetailText } from "./approval-summary";
 import { setLocale } from "./i18n";
 
@@ -26,15 +26,12 @@ const selection = () => ({ instanceId: "fixture", model: "fixture-model" });
 
 function claudeRequest(server: string, message: string): RequestOpened {
   const events: RequestOpened[] = [];
-  const elicitation = claudeElicitations(async () => true, (event) => {
+  const elicitation = claudeElicitations((event) => {
     if (event.type === "request.opened") events.push({
       eventId: randomUUID(), provider: "claude", threadId: randomUUID(), createdAt: new Date().toISOString(), ...event,
     });
   });
-  expect(elicitation.frame({
-    type: "control_request", request_id: "confirmation",
-    request: { subtype: "elicitation", mcp_server_name: server, message, mode: "form", requested_schema: { properties: {} } },
-  })).toBe(true);
+  void elicitation.ask({ serverName: server, message, mode: "form", requestedSchema: { properties: {} } }, { signal: new AbortController().signal, requestId: "confirmation" });
   expect(events).toHaveLength(1);
   return events[0]!;
 }
@@ -57,7 +54,7 @@ function expectDetails(message: Message, detail: string) {
   const [pending] = pendingApprovals([message]);
   expect(pending?.detail).toBe(detail);
   expect(renderToStaticMarkup(createElement(ApprovalCard, { message }))).toContain(detail);
-  expect(renderToStaticMarkup(createElement(PendingApprovalPanel, { pending: pending!, count: 1, index: 0 }))).toContain(detail);
+  expect(renderToStaticMarkup(createElement(StoreProvider, null, createElement(PendingApprovalPanel, { pending: pending!, count: 1, index: 0 })))).toContain(detail);
   expect(spokenApprovalPrompt(pending!, "Scout")).toContain(detail);
 }
 
@@ -120,7 +117,7 @@ describe("approval summary from driver event through persisted card to renderer"
     const [pending] = pendingApprovals([message]);
     setLocale("pt-br");
     expect(spokenApprovalPrompt(pending!, "Scout")).toContain("github pede para continuar");
-    expect(renderToStaticMarkup(createElement(PendingApprovalPanel, { pending: pending!, count: 1, index: 0 })))
+    expect(renderToStaticMarkup(createElement(StoreProvider, null, createElement(PendingApprovalPanel, { pending: pending!, count: 1, index: 0 }))))
       .toContain("github pede para continuar");
   });
 

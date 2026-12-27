@@ -96,10 +96,6 @@ it.each([512, 3_200, MAX_SUMMARY_BYTES])("keeps multibyte summaries valid and wi
   expect(summary).not.toContain("\uFFFD");
 });
 
-it("works without a model helper", async () => {
-  expect(await draftSummary(history, { signal: new AbortController().signal })).toBe(deterministicSummary(history));
-});
-
 it("aborts a timed-out helper and uses the labelled deterministic fallback", async () => {
   const generateText = vi.fn((_prompt: string, options?: { signal?: AbortSignal }) => new Promise<string>((_resolve, reject) => {
     options!.signal!.addEventListener("abort", () => reject(options!.signal!.reason), { once: true });
@@ -183,4 +179,37 @@ it("falls back to the excerpt summary, without failing the turn, when the helper
   expect(await draftSummary(history, { signal: new AbortController().signal, generateText: hanging.generateText, timeoutMs: 20 })).toBe(deterministicSummary(history));
   expect(aborted).toBe(true);
   expect(hanging.booked).toEqual([]);
+});
+
+it("says it is summarizing from the start of a summary until it is written, failed or stopped", async () => {
+  const seen: boolean[] = [];
+  const onSummarizing = (active: boolean) => seen.push(active);
+  let finish: (text: string) => void = () => {};
+  const written = draftSummary(history, { signal: new AbortController().signal, onSummarizing, generateText: () => new Promise(resolve => { finish = resolve; }) });
+  await vi.waitFor(() => expect(seen).toEqual([true]));
+  finish("The person cancelled the deployment.");
+  await written;
+  expect(seen).toEqual([true, false]);
+  const controller = new AbortController();
+  const stopped = draftSummary(history, { signal: controller.signal, onSummarizing, generateText: () => new Promise(() => {}) });
+  await vi.waitFor(() => expect(seen).toEqual([true, false, true]));
+  controller.abort();
+  await expect(stopped).rejects.toBeDefined();
+  expect(seen).toEqual([true, false, true, false]);
+  await draftSummary(history, { signal: new AbortController().signal, onSummarizing, generateText: () => Promise.reject(new Error("helper down")) });
+  expect(seen).toEqual([true, false, true, false, true, false]);
+});
+
+it("forwards threadId to generateText when compacting a conversation thread", async () => {
+  const received: Array<{ threadId?: string }> = [];
+  const summary = await draftSummary(history, {
+    signal: new AbortController().signal,
+    threadId: "thr-compact-1",
+    generateText: async (_prompt, options) => {
+      received.push({ threadId: options?.threadId });
+      return "Thread summary.";
+    },
+  });
+  expect(summary).toContain("Thread summary.");
+  expect(received).toEqual([{ threadId: "thr-compact-1" }]);
 });

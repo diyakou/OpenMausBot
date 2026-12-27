@@ -8,12 +8,12 @@ export type BulkDeleteResult = { responses: DeleteResponse[]; error?: string };
 type Selection = ReadonlySet<string>;
 
 /** One request per chunk, in order; a failed chunk stops the rest, and earlier chunks stay deleted. */
-export async function deleteThreadsInBulk(owner: { botId: string } | { groupId: string }, threadIds: string[], dispatch: (action: Action) => void): Promise<BulkDeleteResult> {
+export async function deleteThreadsInBulk(owner: { botId: string } | { groupId: string }, threadIds: string[], dispatch: (action: Action) => void, scope: "all" | "closed" = "all"): Promise<BulkDeleteResult> {
   const url = "botId" in owner ? `/api/bots/${owner.botId}/tasks/delete` : `/api/groups/${owner.groupId}/tasks/delete`;
   const responses: DeleteResponse[] = [];
   try {
     for (const part of chunkIds(threadIds)) {
-      const response = await api<DeleteResponse & { bot?: BotAnnouncement; group?: Partial<Group> & { id: string } }>(url, { method: "POST", body: JSON.stringify({ threadIds: part }) });
+      const response = await api<DeleteResponse & { bot?: BotAnnouncement; group?: Partial<Group> & { id: string } }>(url, { method: "POST", body: JSON.stringify(scope === "closed" ? { threadIds: part, scope } : { threadIds: part }) });
       responses.push(response);
       if (response.bot) dispatch({ type: "botPatched", bot: response.bot });
       if (response.group) dispatch({ type: "groupPatched", group: response.group });
@@ -52,10 +52,12 @@ export function bulkRetitleOutcome(outcome: BulkRetitleResult): string {
 
 export function bulkDeleteBody(rows: readonly SelectableRow[], selected: Selection, freshConversation: boolean): string {
   const pinned = rows.filter((row) => selected.has(row.threadId) && row.pinned === true).length;
+  const runs = rows.filter((row) => selected.has(row.threadId) && row.routineRunId).length;
   const everything = rows.length > 0 && rows.every((row) => selected.has(row.threadId));
   return [
     t("task.bulk.confirmBody"),
     pinned > 0 ? t("task.bulk.pinnedNote", { count: pinned }) : null,
+    runs > 0 ? t("task.bulk.runsNote", { count: runs }) : null,
     freshConversation && everything ? t("task.bulk.freshNote") : null,
   ].filter(Boolean).join(" ");
 }
@@ -66,6 +68,7 @@ export function bulkDeleteOutcome(outcome: BulkDeleteResult): string {
     t("task.bulk.result", { count: done.deleted }),
     done.busy > 0 ? t("task.bulk.resultBusy", { count: done.busy }) : null,
     done.missing > 0 ? t("task.bulk.resultMissing", { count: done.missing }) : null,
+    done.notClosed > 0 ? t("task.bulk.resultNotClosed", { count: done.notClosed }) : null,
     outcome.error ? t("task.bulk.resultError", { message: outcome.error }) : null,
   ].filter(Boolean).join(" ");
 }
@@ -111,7 +114,7 @@ export function BulkSelectFilters({ rows, selected, now, onChange, onDone }: {
   </div>;
 }
 
-export function BulkSelectBar({ rows, selected, maxDeletable, freshConversation, onChange, onDelete, onRetitle }: {
+export function BulkSelectBar({ rows, selected, maxDeletable, freshConversation, onChange, onDelete, onRetitle, onArchive }: {
   rows: readonly SelectableRow[];
   selected: Selection;
   /** A channel must keep one thread; omit for no limit. */
@@ -122,6 +125,8 @@ export function BulkSelectBar({ rows, selected, maxDeletable, freshConversation,
   onDelete: (threadIds: string[]) => Promise<BulkDeleteResult>;
   /** Names each selected thread from its conversation; omit where threads can't be renamed that way. */
   onRetitle?: (threadIds: string[]) => Promise<BulkRetitleResult>;
+  /** Archives every selected thread in one go; omit where the list cannot archive them. */
+  onArchive?: (threadIds: string[]) => void;
 }) {
   const [confirming, setConfirming] = useState(false);
   const [retitling, setRetitling] = useState(false);
@@ -163,6 +168,15 @@ export function BulkSelectBar({ rows, selected, maxDeletable, freshConversation,
         className="rounded-md px-2.5 py-1 text-[12px] font-medium text-ink hover:bg-raised disabled:opacity-40">
         {retitling ? t("task.bulk.retitling") : t("task.bulk.retitle")}
       </button>}
+      {onArchive && <button type="button" disabled={count === 0 || pending || retitling} onClick={() => {
+        const ids = [...selected];
+        onArchive(ids);
+        onChange(clearSelection());
+        setResult(t("task.bulk.archiveResult", { count: ids.length }));
+      }}
+        className="rounded-md px-2.5 py-1 text-[12px] font-medium text-ink hover:bg-raised disabled:opacity-40">
+        {t("task.bulk.archive", { count })}
+      </button>}
       <button type="button" disabled={count === 0 || overLimit || pending || retitling} aria-busy={pending || undefined} onClick={() => setConfirming(true)}
         className="rounded-md bg-danger px-2.5 py-1 text-[12px] font-medium text-white hover:brightness-110 disabled:opacity-40">
         {pending ? t("task.bulk.deleting") : t("task.bulk.delete", { count })}
@@ -173,7 +187,7 @@ export function BulkSelectBar({ rows, selected, maxDeletable, freshConversation,
   </div>;
 }
 
-export function ThreadListFooter({ bulk, rows, selected, total, canShowAll, canSelect, onShowAll, onShowFewer, maxDeletable, freshConversation, onDelete, onRetitle }: {
+export function ThreadListFooter({ bulk, rows, selected, total, canShowAll, canSelect, onShowAll, onShowFewer, maxDeletable, freshConversation, onDelete, onRetitle, onArchive }: {
   bulk: ReturnType<typeof useBulkSelect>;
   rows: readonly SelectableRow[];
   selected: Selection;
@@ -187,9 +201,10 @@ export function ThreadListFooter({ bulk, rows, selected, total, canShowAll, canS
   freshConversation: boolean;
   onDelete: (threadIds: string[]) => Promise<BulkDeleteResult>;
   onRetitle?: (threadIds: string[]) => Promise<BulkRetitleResult>;
+  onArchive?: (threadIds: string[]) => void;
 }) {
   if (bulk.active) {
-    return <BulkSelectBar rows={rows} selected={selected} maxDeletable={maxDeletable} freshConversation={freshConversation} onChange={bulk.setSelected} onDelete={onDelete} onRetitle={onRetitle} />;
+    return <BulkSelectBar rows={rows} selected={selected} maxDeletable={maxDeletable} freshConversation={freshConversation} onChange={bulk.setSelected} onDelete={onDelete} onRetitle={onRetitle} onArchive={onArchive} />;
   }
   if (!canShowAll && !onShowFewer && !canSelect) return null;
   const link = "inline-flex h-7 items-center text-[13px] font-medium leading-4 text-ink-secondary hover:text-ink";

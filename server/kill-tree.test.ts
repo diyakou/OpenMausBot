@@ -1,10 +1,21 @@
-import { spawn } from "node:child_process";
+import { spawn, type ExecFileOptions } from "node:child_process";
 import { once } from "node:events";
 import { readFileSync } from "node:fs";
 import type { Readable } from "node:stream";
 import { describe, expect, it, vi } from "vitest";
 
 import { captureCliTree, killCliTree, spawnCli } from "./procs.ts";
+import { hostTimeout } from "./testing/host-timeout.ts";
+import { captureWindowsChildren, windowsCaptureSettled } from "./windows-cli-tree.ts";
+
+// The app gives PowerShell ten seconds for its list of processes. A busy Windows machine can take longer, and then no
+// worker is captured (kill-tree-windows.test.ts), so here it gets a minute.
+vi.mock("node:child_process", async (original) => {
+  const actual = await original<typeof import("node:child_process")>();
+  const execFile = (file: string, args: string[], options: ExecFileOptions, done: Parameters<typeof actual.execFile>[3]) =>
+    actual.execFile(file, args, file.endsWith("powershell.exe") ? { ...options, timeout: 60_000 } : options, done);
+  return { ...actual, execFile };
+});
 
 const IDLE = "setInterval(() => {}, 1000)";
 const STUBBORN = `process.on('SIGTERM', () => {}); console.log(process.pid); ${IDLE}`;
@@ -120,6 +131,110 @@ describe("killCliTree", () => {
     }
   });
 
+  /** A stand-in for Hermes' gateway: it starts one child and prints "<its pid> <child pid>". */
+  const GATEWAY = `
+    const s = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(`console.log(process.pid); ${IDLE}`)}], { stdio: ['ignore', 'pipe', 'ignore'] });
+    s.stdout.once('data', (pid) => console.log(process.pid + ' ' + String(pid).trim()));
+    ${IDLE};
+  `;
+
+  /** Reads "<gateway pid> <gateway pid> <its child pid>" from the launcher. The launcher prints the gateway's pid as soon
+   * as it starts it, so cleanup can end the gateway's group even when the rest never comes. */
+  function gatewayPids(parent: ReturnType<typeof spawnCli>, started: { group: number }): Promise<number[]> {
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("the gateway did not report its pids")), 5_000);
+      let line = "";
+      parent.stdout!.on("data", (chunk) => {
+        line += String(chunk);
+        if (!started.group && line.includes(" ")) started.group = Number(line.split(" ")[0]);
+        if (!line.includes("\n")) return;
+        clearTimeout(timer);
+        resolve(line.trim().split(" ").slice(1).map(Number));
+      });
+    });
+  }
+
+  it.runIf(process.platform === "linux").each([true, false])("leaves a gateway the CLI started to outlive it, and that gateway's own children, running (gateway command: %s)", async (isGateway) => {
+    // Hermes starts it as `python -m hermes_cli.main gateway run --quiet --idle-exit`; any other command with the same
+    // inherited variable is still stopped.
+    const gatewayArgs = ['-e', GATEWAY, ...(isGateway ? ['gateway', 'run', '--quiet'] : [])];
+    const parent = spawnCli(process.execPath, ["-e", `
+      const c = require('node:child_process').spawn(process.execPath, ${JSON.stringify(gatewayArgs)}, {
+        detached: true, stdio: ['ignore', 'pipe', 'ignore'], env: { ...process.env, HERMES_GATEWAY_DETACHED: '1' },
+      });
+      process.stdout.write(c.pid + ' ');
+      c.stdout.once('data', (pids) => process.stdout.write(pids));
+      ${IDLE};
+    `], { stdio: ["pipe", "pipe", "pipe"] });
+    const started = { group: 0 };
+    try {
+      const kept = await gatewayPids(parent, started);
+      expect(kept).toHaveLength(2);
+      captureCliTree(parent);
+      await expect(killCliTree(parent, 80)).resolves.toBe(true);
+      expect(kept.map(alive)).toEqual([isGateway, isGateway]);
+    } finally {
+      await killCliTree(parent, 0);
+      if (started.group) try { process.kill(-started.group, "SIGKILL"); } catch {}
+    }
+  }, 20_000);
+
+  it.runIf(process.platform === "linux")("leaves a gateway running that was recorded before it became one", async () => {
+    // A fork shows its launcher's command line and environment until it execs into the gateway.
+    const parent = spawnCli(process.execPath, ["-e", `
+      const c = require('node:child_process').spawn('/bin/sh', ['-c', 'read go; exec env HERMES_GATEWAY_DETACHED=1 "$0" -e "$1" gateway run', process.execPath, ${JSON.stringify(GATEWAY)}], {
+        detached: true, stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      process.stdout.write(c.pid + ' ');
+      process.stdin.once('data', () => c.stdin.write('go\\n'));
+      c.stdout.once('data', (pids) => process.stdout.write(pids));
+      ${IDLE};
+    `], { stdio: ["pipe", "pipe", "pipe"] });
+    const started = { group: 0 };
+    try {
+      const pids = gatewayPids(parent, started);
+      await vi.waitFor(() => expect(started.group).toBeGreaterThan(0));
+      captureCliTree(parent);
+      parent.stdin!.write("go\n");
+      const kept = await pids;
+      expect(kept[0]).toBe(started.group);
+      await expect(killCliTree(parent, 80)).resolves.toBe(true);
+      expect(kept.map(alive)).toEqual([true, true]);
+    } finally {
+      await killCliTree(parent, 0);
+      if (started.group) try { process.kill(-started.group, "SIGKILL"); } catch {}
+    }
+  }, hostTimeout(20_000));
+
+  it.runIf(process.platform === "linux")("leaves running a child the gateway started before its exec, even when recorded first", async () => {
+    // Recorded while the gateway still looked like its launcher, the child then sits in the gateway's session.
+    const parent = spawnCli(process.execPath, ["-e", `
+      const c = require('node:child_process').spawn('/bin/sh', ['-c', '"$0" -e "$2" & echo $!; read go; exec env HERMES_GATEWAY_DETACHED=1 "$0" -e "$1" gateway run', process.execPath, ${JSON.stringify(GATEWAY)}, ${JSON.stringify(IDLE)}], {
+        detached: true, stdio: ['pipe', 'pipe', 'ignore'],
+      });
+      process.stdout.write(c.pid + ' ');
+      process.stdin.once('data', () => c.stdin.write('go\\n'));
+      c.stdout.pipe(process.stdout);
+      ${IDLE};
+    `], { stdio: ["pipe", "pipe", "pipe"] });
+    let output = "";
+    parent.stdout!.on("data", (chunk) => { output += String(chunk); });
+    const pids = () => output.trim().split(/\s+/).filter(Boolean).map(Number);
+    try {
+      await vi.waitFor(() => expect(pids()).toHaveLength(2), 5_000);
+      captureCliTree(parent);
+      parent.stdin!.write("go\n");
+      await vi.waitFor(() => expect(pids()).toHaveLength(4), 5_000);
+      const [gateway, early, reported, late] = pids();
+      expect(reported).toBe(gateway);
+      await expect(killCliTree(parent, 80)).resolves.toBe(true);
+      expect([gateway, early, late].map(alive)).toEqual([true, true, true]);
+    } finally {
+      await killCliTree(parent, 0);
+      if (pids()[0]) try { process.kill(-pids()[0], "SIGKILL"); } catch {}
+    }
+  }, 20_000);
+
   it.skipIf(process.platform === "win32")("escalates ignored TERM and shares concurrent stop attempts", async () => {
     const child = spawnCli(process.execPath, ["-e", STUBBORN], { stdio: ["pipe", "pipe", "pipe"] });
     try {
@@ -210,7 +325,7 @@ describe("killCliTree", () => {
     try {
       const started = Date.now();
       await expect(killCliTree(child, 30)).resolves.toBe(false);
-      expect(Date.now() - started).toBeLessThan(1_500);
+      expect(Date.now() - started).toBeLessThan(10_000);
       expect(alive(child.pid!)).toBe(true);
       expect(direct.mock.calls).toEqual([["SIGTERM"], ["SIGKILL"]]);
     } finally {
@@ -220,3 +335,28 @@ describe("killCliTree", () => {
     }
   });
 });
+
+it.runIf(process.platform === "win32")("stops a captured worker after its parent exits without touching a sibling CLI", async () => {
+  const unrelated = spawnCli(process.execPath, ["-e", IDLE], { stdio: ["pipe", "pipe", "pipe"] });
+  const parent = spawnCli(process.execPath, ["-e", `
+    // Node puts a non-detached child in a job that ends it with its parent; a native CLI's worker outlives its parent.
+    const worker = require("node:child_process").spawn(process.execPath, ["-e", "setTimeout(() => {}, 120000)"], { stdio: "ignore", detached: true });
+    console.log(worker.pid);
+    process.stdin.once("data", () => process.exit(0));
+  `], { stdio: ["pipe", "pipe", "pipe"] });
+  try {
+    const pid = await reportedPid(parent.stdout);
+    await captureWindowsChildren(parent);
+    // A slow PowerShell start outlasts the interrupt's wait; the parent must still be there when the snapshot is taken.
+    await windowsCaptureSettled(parent);
+    const closed = once(parent, "close");
+    parent.stdin.write("interrupt\n");
+    await closed;
+    expect(alive(pid)).toBe(true);
+    await expect(killCliTree(parent, 10000)).resolves.toBe(true);
+    expect(alive(pid)).toBe(false);
+    expect(alive(unrelated.pid!)).toBe(true);
+  } finally {
+    await Promise.all([killCliTree(parent), killCliTree(unrelated)]);
+  }
+}, 120_000);

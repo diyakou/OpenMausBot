@@ -26,6 +26,9 @@ type Bot = {
 };
 type OAuth = Pick<McpOAuthManager, "authState" | "tokenRefused" | "endsAt">;
 
+/** A bot the team shares, as the Admin's report names them: not hidden, not moved away, not a member's own MausBot. */
+export const isTeamBot = (bot: Pick<Bot, "hidden" | "movedTo" | "defaultBot">): boolean => !bot.hidden && !bot.movedTo && !bot.defaultBot?.person;
+
 export interface ConnectionHealthHostDeps<B extends Bot = Bot> {
   /** Where health is kept: a Team Cloud's data folder. Null elsewhere, where only the sign-in check runs. */
   dataDir: string | null;
@@ -106,7 +109,7 @@ export function createConnectionHealthHost<B extends Bot>(deps: ConnectionHealth
     now,
   }) : null;
 
-  const teamBots = () => deps.bots().filter((bot) => !bot.hidden && !bot.movedTo && !bot.defaultBot?.person);
+  const teamBots = () => deps.bots().filter(isTeamBot);
   const usesApp = (bot: B, slug: string) => bot.composio !== false
     && (!bot.connectorScopes || Object.hasOwn(bot.connectorScopes.apps, slug))
     && (bot.connectorTools === undefined || Object.hasOwn(bot.connectorTools, slug));
@@ -215,13 +218,17 @@ export function createConnectionHealthHost<B extends Bot>(deps: ConnectionHealth
       if (outcome) store.observe({ kind: "mcp", id: name }, outcome);
     },
 
-    /** An admin added the team's MCP server or started connecting an app (`email`: who, when known). */
-    added(kind: "app" | "mcp", id: string, email: string | null): void {
-      if (!store) return;
+    /** An admin added the team's MCP server or started connecting an app (`email`: who, when known). True when it is new to the team. */
+    added(kind: "app" | "mcp", id: string, email: string | null): boolean {
+      if (!store) return false;
       if (kind === "mcp") store.forget("mcp", id);
       else store.reset({ kind, id });
-      if (email && (kind === "mcp" || !store.addedBy(kind, id))) store.added(kind, id, email);
+      if (!email || (kind === "app" && store.addedBy(kind, id))) return false;
+      store.added(kind, id, email);
+      return true;
     },
+    /** Whether someone connected it for the team since this is kept. */
+    brought: (kind: "app" | "mcp", id: string): boolean => Boolean(store?.addedBy(kind, id)),
     removed(kind: "app" | "mcp", id: string): void { store?.forget(kind, id); },
     /** The team's sign-in to a server succeeded, or a member connected their own again. */
     connectedAgain(ref: ConnectionRef): void { store?.reset(ref); },
@@ -286,5 +293,3 @@ export function createConnectionHealthHost<B extends Bot>(deps: ConnectionHealth
     checkNow: () => background?.tick() ?? Promise.resolve(null),
   };
 }
-
-export type ConnectionHealthHost = ReturnType<typeof createConnectionHealthHost>;

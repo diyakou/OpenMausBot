@@ -38,14 +38,14 @@ function retiredIn(text: string, boat: RegExp = BOAT): string[] {
 }
 
 const PENDING_KEY_PREFIXES: string[] = [];
-const CHECKED_PACKS = ["pt-br"];
+const CHECKED_PACKS = ["pt-br", "it"];
 const EN_ALLOWED: Record<string, string> = {
   "botAccess.cloud.boat": "the own-key provider picker names its two providers, Boat and a VPS",
   "botAccess.cloud.hostedBackendDescription": "the own-key provider picker names its two providers, Boat and a VPS",
   "botAccess.cloud.vpsAutoDescription": "the own-key provider picker's VPS line names its Cloud choice",
-  "boatOffer.title": "Boat's credit offer names Boat, whose credit and plan it is",
-  "boatOffer.body": "Boat's credit offer names Boat, whose credit and plan it is",
-  "boatOffer.get": "Boat's credit offer names Boat, whose credit and plan it is",
+  "boatSignIn.button": "the owner's wording for signing in with a person's own Boat account",
+  "boatSignIn.signedInAs": "names the person's own Boat account, as the key row does",
+  "boatSignIn.signedIn": "names the person's own Boat account, as the key row does",
 };
 
 const ROOT = fileURLToPath(new URL("../../", import.meta.url));
@@ -58,8 +58,10 @@ const isSource = (name: string) => /\.(?:ts|tsx|mjs|cjs|js)$/.test(name) && !/\.
 const ALLOWED: ReadonlyArray<{ file: string; snippet?: string; why: string }> = [
   { file: "packages/phone-protocol/src/credential-request.ts", snippet: "when Boat is selected", why: "the card that asks for a person's own Boat key" },
   { file: "server/boat-create-idempotency.ts", snippet: "unnamed Boat", why: "own-key repair: boat.dev's own name for a machine" },
-  { file: "src/lib/boat-offer.ts", snippet: "MausBot introduced me", why: "the email a person sends Boat to claim its credit" },
+  { file: "server/boat-call.ts", snippet: "Sign in to Boat again", why: "Sign in with Boat: the person's own Boat account, named as the key is" },
+  { file: "server/boat-sign-in.ts", why: "Sign in with Boat: the person's own Boat account, named as the key is" },
   { file: "server/workspace-backup.ts", snippet: "OMB-WORKSPACE-1", why: "a backup file's format marker" },
+  { file: "server/workspace-backup-v2-format.ts", snippet: "OMB-WORKSPACE-2", why: "a backup file's format marker" },
   { file: "electron/company-backups.mjs", snippet: "OMB-WORKSPACE-1", why: "a backup file's format marker" },
 ];
 
@@ -72,15 +74,18 @@ function* sources(dir: string): Generator<string> {
   }
 }
 
+// Taken off `ts` once: Vitest hands the module over behind a proxy, and these are asked for at every node.
+const { createSourceFile, forEachChild, isJsxText, isStringLiteralLike, isTemplateHead, isTemplateMiddle, isTemplateTail, ScriptKind, ScriptTarget } = ts;
+
 function literals(path: string): Array<{ line: number; text: string }> {
-  const kind = path.endsWith(".tsx") ? ts.ScriptKind.TSX : /\.(?:mjs|cjs|js)$/.test(path) ? ts.ScriptKind.JS : ts.ScriptKind.TS;
-  const file = ts.createSourceFile(path, readFileSync(path, "utf8"), ts.ScriptTarget.Latest, false, kind);
+  const kind = path.endsWith(".tsx") ? ScriptKind.TSX : /\.(?:mjs|cjs|js)$/.test(path) ? ScriptKind.JS : ScriptKind.TS;
+  const file = createSourceFile(path, readFileSync(path, "utf8"), ScriptTarget.Latest, false, kind);
   const found: Array<{ line: number; text: string }> = [];
   const visit = (node: ts.Node) => {
-    if (ts.isStringLiteralLike(node) || ts.isJsxText(node) || ts.isTemplateHead(node) || ts.isTemplateMiddle(node) || ts.isTemplateTail(node)) {
+    if (isStringLiteralLike(node) || isJsxText(node) || isTemplateHead(node) || isTemplateMiddle(node) || isTemplateTail(node)) {
       found.push({ line: file.getLineAndCharacterOfPosition(node.getStart(file)).line + 1, text: node.text });
     }
-    ts.forEachChild(node, visit);
+    forEachChild(node, visit);
   };
   visit(file);
   return found;
@@ -171,7 +176,7 @@ describe("one name per thing", () => {
       ["native.dialog.unreachable.detail", [label("native.menu.server")]],
       ["native.boot.folderMissing.body", [label("native.menu.server")]],
       ["native.boot.unhealthy.body", [label("native.menu.server")]],
-      ["native.dialog.connectFailed.detail", [withoutEllipsis("native.menu.connect")]],
+      ["native.dialog.connectFailed.detailOther", [withoutEllipsis("native.menu.connectOther")]],
       ["native.dialog.share.detail", [settings("settings.page.app", "settings.app.computers")]],
     ];
     const staleIn = (text: Text, prefix: string) => pointers.flatMap(([key, labels]) => labels.map((of) => of(text))

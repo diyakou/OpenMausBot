@@ -1,7 +1,6 @@
 // @vitest-environment happy-dom
-// Simple mode's composer: one pill with a round + (attach, Work until done or Finish together, Teach a task), a chip for a
+// Simple mode's composer: one pill with a round + (attach, and Work until done or Finish together), a chip for a
 // mode only while this conversation turns it on, and one round button in the bot's tone that calls, sends or stops.
-// Advanced keeps its row of buttons.
 import { createElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
@@ -14,6 +13,7 @@ import { BOT_BUTTON, botButtonTone } from "@/lib/bot-button";
 
 const fixture = vi.hoisted(() => ({
   advanced: false,
+  admin: true,
   agentsMcp: true,
   dispatch: vi.fn(),
   call: null as Record<string, unknown> | null,
@@ -33,7 +33,7 @@ vi.mock("@/state/store", async (importOriginal) => {
 });
 vi.mock("@/lib/analytics", () => ({ track: vi.fn() }));
 vi.mock("@/lib/cloud-guest", async (importOriginal) => ({ ...await importOriginal<typeof import("@/lib/cloud-guest")>(), useReactor: () => "user" }));
-vi.mock("@/lib/use-owner-or-admin", () => ({ useOwnerOrAdmin: () => true }));
+vi.mock("@/lib/use-owner-or-admin", () => ({ useOwnerOrAdmin: () => fixture.admin }));
 vi.mock("@/lib/interface-mode", () => ({ useAdvancedMode: () => fixture.advanced, setAdvancedMode: vi.fn() }));
 vi.mock("./CallView", () => ({ CallButton: (props: Record<string, unknown>) => {
   fixture.call = props;
@@ -80,6 +80,15 @@ function expectBotButton(button: HTMLElement | null, color: Bot["color"]) {
 }
 const sendButton = () => container.querySelector<HTMLButtonElement>('button[aria-label="Send message"]');
 
+/** This Mac app's own Show and tell bridge, as the Settings switch uses it. */
+function pointBridge(start: { available: boolean; enabled: boolean; paired?: boolean; pointScope?: string }) {
+  let now = { ...start, accessibility: true };
+  const bridge = { state: vi.fn(async () => now), set: vi.fn(async (enabled: boolean) => (now = { ...now, enabled })) };
+  vi.stubGlobal("ogb", { pointAndAsk: bridge });
+  return bridge;
+}
+const settle = async () => { for (let i = 0; i < 3; i++) await new Promise((resolve) => setTimeout(resolve, 0)); };
+
 function openPlus() {
   click(plus());
   expect(menu()).not.toBeNull();
@@ -87,6 +96,7 @@ function openPlus() {
 
 beforeEach(() => {
   fixture.advanced = false;
+  fixture.admin = true;
   fixture.agentsMcp = true;
   fixture.liveCall = null;
   fixture.config = undefined;
@@ -110,39 +120,110 @@ afterEach(() => {
 });
 
 describe("the Simple composer in a bot chat", () => {
-  it("is one pill: a round + with three rows, the field, and one round button in the bot's tone", () => {
+  it("offers Show and tell where Work until done is, on this Mac's own app: it turns Show and tell on for this bot and shows the gesture once", async () => {
+    const bridge = pointBridge({ available: true, enabled: false });
+    render({ bot });
+    await settle();
+    openPlus();
+    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.textContent)).toEqual(["Attach files", "Work until done", "Show and tell⌃⌥"]);
+    expect(item("show-and-tell")!.querySelector("kbd")?.textContent).toBe("⌃⌥");
+    click(item("show-and-tell"));
+    await settle();
+    expect(bridge.set).toHaveBeenCalledWith(true);
+    expect(localStorage.getItem("openmausbot.pointBot.v1")).toBe(bot.id);
+    expect(container.querySelector("[data-show-and-tell-hint]")?.textContent).toBe("Hold ⌃⌥ and point at anything");
+    expect(document.body.querySelector("[role=dialog]")).toBeNull();
+  });
+
+  it("chooses the composer bot only for its pairing", async () => {
+    const pointScope = "a".repeat(64);
+    const bridge = pointBridge({ available: true, enabled: false, paired: true, pointScope });
+    localStorage.setItem("openmausbot.pointBot.v1", "previous");
+    render({ bot });
+    await settle();
+    openPlus();
+    click(item("show-and-tell"));
+    await settle();
+    expect(bridge.set).toHaveBeenCalledWith(true, pointScope);
+    expect(localStorage.getItem("openmausbot.pointBot.v1." + pointScope)).toBe(bot.id);
+    expect(localStorage.getItem("openmausbot.pointBot.v1")).toBe("previous");
+  });
+
+  it("ignores an open Show and tell menu after a server switch", async () => {
+    const bridge = pointBridge({ available: true, enabled: false, paired: true, pointScope: "a".repeat(64) });
+    render({ bot });
+    await settle();
+    openPlus();
+    const pointScope = "b".repeat(64);
+    bridge.state.mockResolvedValueOnce({ available: true, enabled: false, accessibility: true, paired: true, pointScope });
+    click(item("show-and-tell"));
+    await settle();
+    expect(bridge.set).not.toHaveBeenCalled();
+    expect(localStorage.getItem("openmausbot.pointBot.v1." + pointScope)).toBeNull();
+  });
+
+  it("leaves Show and tell out where it cannot run, and in a room", async () => {
+    pointBridge({ available: false, enabled: false });
+    render({ bot });
+    await settle();
+    openPlus();
+    expect(item("show-and-tell")).toBeNull();
+    pointBridge({ available: true, enabled: true });
+    render({ group: room, members: [bot, peer] });
+    await settle();
+    expect(item("show-and-tell")).toBeNull();
+  });
+
+  it("is one pill: a round + with two rows, the field, and one round button in the bot's tone", () => {
     render({ bot });
     expect(plus()?.getAttribute("aria-label")).toBe("Add");
     const pill = container.querySelector('[data-tour="composer"]')!.className.split(" ");
     expect(pill).toEqual(expect.arrayContaining(["rounded-[22px]", "bg-composer", "p-2", "ring-[0.5px]", "hover:ring-ink/[0.22]", "focus-within:ring-ink/[0.22]",
       "[transition:border-radius_300ms,box-shadow_150ms]"]));
-    expect(pill.filter((name) => name.startsWith("shadow"))).toEqual(["shadow-[0_2px_8px_-1px_rgb(0_0_0/0.05),0_1px_2px_rgb(0_0_0/0.03),0_0_0_1px_rgb(228_228_228/0.04)]"]);
+    expect(pill.filter((name) => name.startsWith("shadow"))).toEqual(["shadow-(--shadow-composer)"]);
+    expect(pill).toContain("composer-shell");
     expect(container.querySelector("[data-composer-row]")!.className).not.toContain("flex-wrap");
     expect(container.querySelector("[data-composer-actions]")!.className.split(" ")).toContain("gap-2");
-    expect(container.querySelector("[data-composer-plus]")!.className.split(" ")).toEqual(expect.arrayContaining(["size-7", "bg-ink/[0.05]", "ring-inset", "text-ink-tertiary"]));
+    expect(container.querySelector("[data-composer-plus]")!.className.split(" ")).toEqual(expect.arrayContaining(["size-7", "bg-ink/[0.06]", "inset-ring-[0.5px]", "inset-ring-ink/[0.08]", "text-ink-tertiary"]));
     expect(container.querySelector('button[aria-label="Attach a file"]')).toBeNull();
     expect(container.querySelector("[data-goal-chip]")).toBeNull();
     expect(container.querySelector("[data-approval-chip]")).toBeNull();
     const tone = userBubbleTone("purple");
     expect(fixture.call).toMatchObject({ bot: { id: "atlas" }, placement: "composer", fill: tone.background, ink: tone.ink });
     openPlus();
-    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.getAttribute("data-menu-key"))).toEqual(["attach", "goal", "teach"]);
-    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.textContent)).toEqual(["Attach files", "Work until done", "Teach a task"]);
+    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.getAttribute("data-menu-key"))).toEqual(["attach", "goal"]);
+    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.textContent)).toEqual(["Attach files", "Work until done"]);
     const row = menu()!.querySelector("[data-menu-key='attach']")!.className.split(" ");
-    expect(row).toEqual(expect.arrayContaining(["h-[34px]", "gap-2", "px-3", "text-[15px]"]));
+    expect(row).toEqual(expect.arrayContaining(["h-8", "gap-2", "px-2", "rounded-md", "text-[14px]", "leading-5"]));
     expect(menu()!.className.split(" ")).toEqual(expect.arrayContaining(["popover-surface", "rounded-[12px]", "w-max", "min-w-[200px]", "max-w-[280px]"]));
   });
 
-  it("starts a /learn draft from Teach a task, ahead of anything already typed", () => {
-    restoreComposerDraft(`bot:${bot.id}:${bot.threadId}`, { text: "how I file expenses", attachments: [] });
-    render({ bot });
+  it("has no place picker, and only marks a conversation an Advanced choice put somewhere other than its bot", () => {
+    const onVm = { ...bot, computer: "vm" as const };
+    const chat = (surface?: "cloud" | "vm", surfaceAuto?: true) => ({ ...onVm, tasks: [{ threadId: bot.threadId, title: "Chat", createdAt: 1, surface, surfaceAuto }] });
+    render({ bot: chat() });
+    expect(container.querySelector('[data-testid="place-chip"]')).toBeNull();
+    expect(container.querySelector('[data-testid="place-mark"]')).toBeNull();
     openPlus();
-    click(item("teach"));
-    expect(container.querySelector("textarea")!.value).toBe("/learn how I file expenses");
+    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.getAttribute("data-menu-key"))).toEqual(["attach", "goal"]);
+    expect(document.body.textContent).not.toContain("Works on");
+
+    for (const [shown, marked] of [[chat("cloud"), true], [chat("vm"), false], [chat("cloud", true), false]] as const) {
+      flushSync(() => root.unmount());
+      root = createRoot(container);
+      render({ bot: shown });
+      const mark = container.querySelector<HTMLElement>('[data-testid="place-mark"]');
+      expect(Boolean(mark), JSON.stringify(shown.tasks)).toBe(marked);
+      expect(container.querySelector('[data-testid="place-chip"]')).toBeNull();
+      if (!mark) continue;
+      expect(mark.getAttribute("aria-label")).toBe("Where this conversation works: Cloud desktop");
+      expect(mark.closest("button")).toBeNull();
+      expect(mark.querySelector("button, [role=menu], [tabindex]")).toBeNull();
+    }
+    expect(fixture.dispatch).not.toHaveBeenCalledWith(expect.objectContaining({ type: "updateTask" }));
   });
 
   it("opens the file picker straight from the + when attaching is its only row", () => {
-    fixture.config = { features: { skillAuthoring: false } };
     const picker = vi.spyOn(HTMLInputElement.prototype, "click").mockImplementation(() => {});
     render({ group: { ...room, dm: true }, members: [bot, peer] });
     const attach = container.querySelector<HTMLButtonElement>('button[aria-label="Attach files"]')!;
@@ -168,10 +249,11 @@ describe("the Simple composer in a bot chat", () => {
     expect(pill.className.split(" ")).toContain("rounded-[18px]");
   });
 
-  it("sets the composer on plain canvas from its top edge down, with no fade above it", () => {
+  it("sets the composer on plain canvas from its middle down, with no fade above it", () => {
     render({ bot });
     const backdrop = container.querySelector("[data-composer-backdrop]")!.className.split(" ");
-    expect(backdrop).toEqual(expect.arrayContaining(["bg-app", "top-0", "-bottom-4", "-left-5", "-right-5"]));
+    expect(backdrop).toEqual(expect.arrayContaining(["bg-app", "top-1/2", "-bottom-4", "-left-4", "-right-4"]));
+    expect(backdrop).not.toContain("top-0");
     expect(backdrop.some((name) => /gradient|blur|^from-|^to-|^opacity/.test(name))).toBe(false);
   });
 
@@ -196,20 +278,22 @@ describe("the Simple composer in a bot chat", () => {
     expectBotButton(sendButton(), "yellow");
   });
 
-  it("turns its round button into Stop while the bot works, and keeps a quiet Stop beside Send while you type", () => {
+  it("keeps Call beside Stop while the bot works, including while typing", () => {
     const busy = { ...bot, busy: true };
     render({ bot: busy });
     const slot = container.querySelector<HTMLButtonElement>('[data-composer-stop="slot"]')!;
     expect(slot.getAttribute("aria-label")).toBe("Stop this turn");
     expectBotButton(slot, "purple");
-    expect(fixture.call).toBeNull();
+    expect(fixture.call).toMatchObject({ bot: { id: "atlas" }, placement: "composer" });
     click(slot);
     expect(fixture.dispatch).toHaveBeenCalledWith({ type: "interrupt", botId: "atlas", threadId: "atlas-thread" });
 
     restoreComposerDraft(`bot:${bot.id}:${bot.threadId}`, { text: "and also this", attachments: [] });
+    fixture.call = null;
     render({ bot: busy });
     expect(container.querySelector('[data-composer-stop="beside"]')).not.toBeNull();
     expect(container.querySelector('[data-composer-stop="slot"]')).toBeNull();
+    expect(fixture.call).toMatchObject({ bot: { id: "atlas" }, placement: "composer" });
   });
 
   it("shows the approval level as a chip only while this conversation overrides the bot, in the panel's words", () => {
@@ -219,10 +303,10 @@ describe("the Simple composer in a bot chat", () => {
     render({ bot: { ...bot, tasks: [{ ...task, approvalMode: "full" }] } });
     const chip = container.querySelector("[data-approval-chip]")!;
     expect(chip.getAttribute("data-approval-chip")).toBe("full");
-    expect(chip.textContent).toBe("Just do it");
+    expect(chip.textContent).toBe("Full access");
     click(chip.closest("button"));
     const level = popover()!;
-    expect(level.textContent).toContain("Ask me first");
+    expect(level.textContent).toContain("Ask for approval");
     expect(level.textContent).toContain("Command allowlist");
     expect(level.querySelector('[data-menu-key="approval:full"] .lucide-check')).not.toBeNull();
     click(level.querySelector('[data-menu-key="approval:ask"]'));
@@ -270,7 +354,7 @@ describe("the Simple composer in a group chat", () => {
     restoreComposerDraft(`group:${room.id}:${room.threadId}`, { text: "", attachments: [] });
     render({ group: room, members: [bot, peer] });
     openPlus();
-    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.getAttribute("data-menu-key"))).toEqual(["attach", "goal", "teach"]);
+    expect([...menu()!.querySelectorAll("[data-menu-key]")].map((row) => row.getAttribute("data-menu-key"))).toEqual(["attach", "goal"]);
     click(item("goal"));
     const chip = container.querySelector("[data-goal-chip]");
     expect(chip?.getAttribute("aria-label")).toBe("Turn off Finish together");
@@ -281,138 +365,73 @@ describe("the Simple composer in a group chat", () => {
     expect(container.querySelector("[data-goal-chip]")).toBeNull();
   });
 
+  it("is for a reply where it stands under one message", () => {
+    render({ group: room, members: [bot, peer], replies: true });
+    const field = container.querySelector("textarea")!;
+    expect([field.getAttribute("placeholder"), field.getAttribute("aria-label")]).toEqual(["Reply…", "Reply"]);
+  });
+
   it("keeps the room's @ hint only when the room answers to mentions", () => {
     render({ group: { ...room, defaultResponder: { kind: "mentions" } }, members: [bot, peer] });
     expect(container.querySelector("textarea")!.getAttribute("placeholder")).toBe("Message Launch planning (@ to bring a bot in)");
   });
 });
 
-describe("the Advanced composer", () => {
-  it("keeps the paperclip, the approval shield and the split call button, with no +, on Simple's floating surface", () => {
-    fixture.advanced = true;
+describe("the Simple composer beside Advanced", () => {
+  it("keeps Advanced's footer and its quiet + out of the pill, and the call button's own mode menu", () => {
     render({ bot });
-    expect(plus()).toBeNull();
-    expect(container.querySelector('[data-tour="composer"]')!.className.split(" ")).toEqual(expect.arrayContaining(["rounded-2xl", "bg-composer", "ring-[0.5px]", "shadow-(--shadow-float)"]));
-    expect(container.querySelector('button[aria-label="Attach a file"]')).not.toBeNull();
-    expect(container.querySelector('[aria-haspopup="menu"][aria-label$="for Claude"]')).not.toBeNull();
-    expect(fixture.call).toMatchObject({ placement: "composer" });
-    expect(fixture.call?.fill).toBeUndefined();
-    expect(container.querySelector("[data-composer-backdrop]")!.className.split(" ")).toContain("top-1/2");
+    expect(container.querySelector("[data-composer-tools]")).toBeNull();
+    expect(container.querySelector(".mention-editor")!.className.split(" ")).not.toContain("basis-full");
+    expect(fixture.call?.modeMenu).toBe(true);
   });
 
-  it("offers Teach a task as its own button, which starts a /learn draft ahead of anything typed", () => {
-    fixture.advanced = true;
-    restoreComposerDraft(`bot:${bot.id}:${bot.threadId}`, { text: "how I file expenses", attachments: [] });
+  it("never stacks the field over its buttons, however long the message", () => {
     render({ bot });
-    const teach = container.querySelector<HTMLButtonElement>('button[aria-label="Teach a task"]');
-    expect(teach).not.toBeNull();
-    click(teach);
-    expect(container.querySelector("textarea")!.value).toBe("/learn how I file expenses");
-  });
-
-  it("leaves Teach a task out when skill authoring is off", () => {
-    fixture.advanced = true;
-    fixture.config = { features: { skillAuthoring: false } };
-    render({ bot });
-    expect(container.querySelector('button[aria-label="Teach a task"]')).toBeNull();
-  });
-
-  it("leaves Teach a task out when the bot's engine can't run agents", () => {
-    fixture.advanced = true;
-    fixture.agentsMcp = false;
-    render({ bot });
-    expect(container.querySelector('button[aria-label="Teach a task"]')).toBeNull();
-  });
-
-  it("sends with the bot's own button too, and keeps the accent in a room", () => {
-    fixture.advanced = true;
-    restoreComposerDraft(`bot:${bot.id}:${bot.threadId}`, { text: "hello", attachments: [] });
-    render({ bot: { ...bot, color: "teal" } });
-    const send = sendButton()!;
-    expect(send.className.split(" ")).toContain("size-8");
-    expectBotButton(send, "teal");
-    expect(send.className).not.toMatch(/\bbg-accent\b|text-white/);
-    restoreComposerDraft(`group:${room.id}:${room.threadId}`, { text: "hello room", attachments: [] });
-    render({ group: room, members: [bot, peer] });
-    expect(sendButton()!.className.split(" ")).not.toContain(BOT_BUTTON);
-    expect(sendButton()!.style.backgroundColor).toBe("var(--color-accent)");
-  });
-
-  it("keeps the room's Goal chip and its header call button", () => {
-    fixture.advanced = true;
-    render({ group: room, members: [bot, peer] });
-    expect(container.querySelector('[aria-label="Finish together"]')?.getAttribute("aria-pressed")).toBe("false");
-    expect(fixture.groupCall).toBeNull();
-  });
-
-  describe("with a message longer than one line", () => {
-    const type = (value: string) => {
-      const field = container.querySelector("textarea")!;
-      flushSync(() => {
-        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, value);
-        field.dispatchEvent(new Event("input", { bubbles: true }));
-      });
-    };
-    const classes = (selector: string) => container.querySelector(selector)!.className.split(" ");
-    const stacked = () => classes(".mention-editor").includes("basis-full");
-    /** A field 20 characters wide: longer text wraps onto a second 24px line. */
-    const wrapPast20 = () => vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get")
-      .mockImplementation(function (this: HTMLTextAreaElement) { return this.value.length > 20 ? 48 : 24; });
-
-    it("gives the text the full width above the buttons, and puts it back beside them on one line", () => {
-      fixture.advanced = true;
-      render({ bot });
-      expect(stacked()).toBe(false);
-      type("Okay I have done my outreach.\nAnother line of text.");
-      expect(classes(".mention-editor")).toEqual(expect.arrayContaining(["order-first", "basis-full"]));
-      expect(classes("[data-composer-row]")).toContain("flex-wrap");
-      expect(classes("[data-composer-actions]")).toContain("ml-auto");
-      type("Okay I have done my outreach.");
-      expect(stacked()).toBe(false);
-      expect(classes("[data-composer-row]")).not.toContain("flex-wrap");
+    const field = container.querySelector("textarea")!;
+    flushSync(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")!.set!.call(field, "a".repeat(25) + "\nb");
+      field.dispatchEvent(new Event("input", { bubbles: true }));
     });
-
-    it("stacks once the text wraps beside the buttons, and stays stacked until it is shorter than where it wrapped", () => {
-      wrapPast20();
-      fixture.advanced = true;
-      render({ bot });
-      type("a".repeat(25));
-      expect(stacked()).toBe(true);
-      // Wider on its own line, it would fit on one row there; it still must not flip back and forth.
-      type("a".repeat(30));
-      expect(stacked()).toBe(true);
-      type("a".repeat(24));
-      expect(stacked()).toBe(true);
-      type("a".repeat(10));
-      expect(stacked()).toBe(false);
-    });
-
-    it("measures each new message afresh, so a wrap from a narrower composer does not stick", () => {
-      const wrap = wrapPast20();
-      fixture.advanced = true;
-      render({ bot });
-      type("a".repeat(25));
-      expect(stacked()).toBe(true);
-      type("");
-      // Wider now: 30 characters fit on the one row.
-      wrap.mockImplementation(function (this: HTMLTextAreaElement) { return this.value.length > 40 ? 48 : 24; });
-      type("a".repeat(30));
-      expect(stacked()).toBe(false);
-    });
-
-    it("never stacks an empty field, even when its placeholder wraps", () => {
-      vi.spyOn(HTMLTextAreaElement.prototype, "scrollHeight", "get").mockReturnValue(48);
-      fixture.advanced = true;
-      render({ bot });
-      expect(stacked()).toBe(false);
-    });
-
-    it("leaves Simple's pill alone", () => {
-      wrapPast20();
-      render({ bot });
-      type("a".repeat(25) + "\nb");
-      expect(stacked()).toBe(false);
-      expect(classes("[data-composer-row]")).not.toContain("flex-wrap");
-    });
+    expect(container.querySelector(".mention-editor")!.className.split(" ")).not.toContain("basis-full");
+    expect(container.querySelector("[data-composer-row]")!.className).not.toContain("flex-wrap");
   });
+});
+
+it.each([false, true])("keeps Call for a shared viewer without Stop permission (waiting for teammates: %s)", waiting => {
+  fixture.admin = false;
+  fixture.config = { team: true };
+  const shared: Bot = { ...bot, tasks: [{ threadId: bot.threadId, title: "Shared", createdAt: 1, busy: !waiting, waitingForTeammates: waiting, askedBy: { id: "other-person", name: "Other person" } }] };
+  restoreComposerDraft(`bot:${bot.id}:${bot.threadId}`, { text: "Follow-up from another viewer", attachments: [] });
+  render({ bot: shared });
+  expect(container.querySelector('[aria-label="Stop this turn"]')).toBeNull();
+  expect(fixture.call).toMatchObject({ bot: { id: "atlas" }, placement: "composer" });
+});
+
+it("a My Cloud bot open in place has no call here, and a file dropped on it says where files go instead of uploading", async () => {
+  const placed: Bot = { ...bot, id: "cloud:atlas", threadId: "cloud:atlas-thread" };
+  restoreComposerDraft(`bot:${placed.id}:${placed.threadId}`, { text: "", attachments: [] });
+  const uploads = vi.fn(async () => new Response("{}"));
+  vi.stubGlobal("fetch", uploads);
+  render({ bot: placed });
+  expect(fixture.call).toBeNull();
+  const field = container.querySelector("textarea")!;
+  const file = new File(["png"], "flat.png", { type: "image/png" });
+  const paste = new Event("paste", { bubbles: true, cancelable: true });
+  Object.defineProperty(paste, "clipboardData", { value: { files: [file], items: [{ kind: "file", type: "image/png", getAsFile: () => file }], types: ["Files"], getData: () => "" } });
+  flushSync(() => field.dispatchEvent(paste));
+  await vi.waitFor(() => expect(container.textContent).toContain("To send files to a My Cloud bot, open it on My Cloud's page"));
+  expect(uploads).not.toHaveBeenCalled();
+});
+
+it("a file picked for a My Cloud bot open in place says where files go and is never uploaded here", async () => {
+  const placed: Bot = { ...bot, id: "cloud:atlas", threadId: "cloud:atlas-thread" };
+  restoreComposerDraft(`bot:${placed.id}:${placed.threadId}`, { text: "", attachments: [] });
+  const uploads = vi.fn(async () => new Response("{}"));
+  vi.stubGlobal("fetch", uploads);
+  render({ bot: placed });
+  const input = container.querySelector<HTMLInputElement>('input[type="file"]')!;
+  Object.defineProperty(input, "files", { configurable: true, value: [new File(["%PDF"], "lease.pdf", { type: "application/pdf" })] });
+  flushSync(() => input.dispatchEvent(new Event("change", { bubbles: true })));
+  await vi.waitFor(() => expect(container.textContent).toContain("To send files to a My Cloud bot, open it on My Cloud's page"));
+  expect(uploads).not.toHaveBeenCalled();
 });

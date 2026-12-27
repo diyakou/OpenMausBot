@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -96,6 +96,12 @@ describe("OMP ACP driver", () => {
     expect(existsSync(join(scratch, "launch.json"))).toBe(false);
   });
 
+  it("offers OMP's own default before its models are read, so the picker lists it", async () => {
+    const { instance } = await create();
+    expect(instance.models).toEqual({ default: "agent-default", options: [{ id: "agent-default", label: "OMP default (configured)", custom: true }] });
+    expect(instance.modelsUnconfirmed).toBe(true);
+  });
+
   it("runs `omp acp` with its local credentials and the picked model", async () => {
     const { instance, recorder } = await create({ ANTHROPIC_API_KEY: "engine-fixture-key", OPENCODE_API_KEY: "workspace-fixture-key" });
     const { turnId } = await instance.adapter.sendTurn({
@@ -111,6 +117,38 @@ describe("OMP ACP driver", () => {
     expect(launch.env.OPENCODE_API_KEY).toBeUndefined();
     const promptRows = readFileSync(join(scratch, "launch.json.prompts.jsonl"), "utf8").trim().split("\n");
     expect(JSON.parse(promptRows.at(-1)!)).toMatchObject({ model: "fixture/beta" });
+  });
+
+  it("reports a Codex usage limit as a limit with its reset, and holds only that model's provider", async () => {
+    const failure = join(scratch, "prompt-failure.json");
+    writeFileSync(failure, JSON.stringify({
+      code: -32603,
+      message: "Provider request failed: Codex error event: The usage limit has been reached (code=usage_limit_reached) retry-after-ms=3600000",
+    }));
+    const { instance, recorder } = await create({ FAKE_ACP_MODELS: "openai-codex/gpt-6.1,anthropic/claude-4.5", FAKE_ACP_RPC_FAILURE_FILE: failure });
+    const { turnId } = await instance.adapter.sendTurn({
+      threadId: "omp-chat", text: "hello", model: "openai-codex/gpt-6.1", approvalMode: "ask",
+    });
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    const error = recorder.events.find((event) => event.type === "runtime.error" && event.turnId === turnId);
+    expect(error).toMatchObject({ limit: "model", limitModels: ["openai-codex/gpt-6.1"], limitResetsAt: expect.any(Number) });
+    expect((error as { limitResetsAt: number }).limitResetsAt - Date.now()).toBeGreaterThan(3_500_000);
+    expect(recorder.events.find((event) => event.type === "turn.completed" && event.turnId === turnId)).toMatchObject({ stopReason: "quota" });
+  });
+
+  it("holds the default selection too, since a turn on agent-default runs the model that was refused", async () => {
+    const failure = join(scratch, "prompt-failure.json");
+    writeFileSync(failure, JSON.stringify({
+      code: -32603,
+      message: "Provider request failed: Codex error event: The usage limit has been reached (code=usage_limit_reached) retry-after-ms=3600000",
+    }));
+    const { instance, recorder } = await create({ FAKE_ACP_MODELS: "openai-codex/gpt-6.1,anthropic/claude-4.5", FAKE_ACP_RPC_FAILURE_FILE: failure });
+    const { turnId } = await instance.adapter.sendTurn({
+      threadId: "omp-default", text: "hello", model: "agent-default", approvalMode: "ask",
+    });
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    const error = recorder.events.find((event) => event.type === "runtime.error" && event.turnId === turnId);
+    expect(error).toMatchObject({ limit: "model", limitModels: expect.arrayContaining(["agent-default", "openai-codex/gpt-6.1"]) });
   });
 
   it("turns OMP's session/request_permission into an approval card and answers with the person's choice", async () => {

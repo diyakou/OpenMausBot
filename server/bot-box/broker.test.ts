@@ -1,4 +1,5 @@
-import { createServer, request, type Server } from "node:http";
+import { Agent as HttpAgent, createServer, request, type RequestOptions, type Server } from "node:http";
+import { Agent as HttpsAgent } from "node:https";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { createConnection } from "node:net";
@@ -138,6 +139,20 @@ linuxBox("the credential broker", () => {
     expect(() => broker.mintForProcess({ grants: { "../x": { upstream: "http://127.0.0.1:9", headers: {} } } })).toThrow(/grant name/);
   });
 
+  it("lets go of an idle upstream connection before a server that closes one after 5 s does", async () => {
+    dir = mkdtempSync(join(tmpdir(), "omb-broker-"));
+    upstream = createServer();
+    const agents: unknown[] = [];
+    const seam = ((options: RequestOptions) => { agents.push(options.agent); throw new Error("Fixture: nothing is sent"); }) as unknown as typeof request;
+    broker = await openCredentialBroker({ socketPath: join(dir, "b.sock"), request: seam });
+    for (const at of ["http://tools.test/mcp", "https://tools.test/mcp"]) {
+      const { token } = broker.mintForProcess({ grants: { docs: { upstream: at, headers: {} } } });
+      await call(broker.socketPath, "POST", `/b/${token}/docs`, {}, "{}");
+    }
+    expect(agents).toEqual([HttpAgent, HttpsAgent].map((kind) => expect.any(kind)));
+    for (const agent of agents) expect(agent).toMatchObject({ keepAlive: true, options: { timeout: 4_000 } });
+  });
+
   it("forwards a request for the grant itself to the upstream exactly as given, and anything below it below the upstream", async () => {
     const port = await start();
     const headers = { authorization: `Bearer ${REAL_KEY}` };
@@ -161,5 +176,12 @@ describe("the upstream address", () => {
     expect(upstreamUrl("https://api.example", "/v1/messages", "")?.href).toBe("https://api.example/v1/messages");
     expect(upstreamUrl("https://hq.example/mcp?key=abc", "", "?session=2")?.href).toBe("https://hq.example/mcp?key=abc&session=2");
     expect(upstreamUrl("not a url", "", "")).toBeNull();
+    // A client path may not climb out of the grant's own prefix; the URL parser resolves both spellings of `..`.
+    expect(upstreamUrl("https://api.example/v1", "/../../organization/admins", "")).toBeNull();
+    expect(upstreamUrl("https://api.example/v1", "/%2e%2e/%2e%2e/organization/admins", "")).toBeNull();
+    expect(upstreamUrl("https://api.example/v1", "/models", "")?.href).toBe("https://api.example/v1/models");
+    expect(upstreamUrl("https://api.example/v1", "/", "")?.href).toBe("https://api.example/v1/");
+    // A grant that names only a host still reaches that host's paths.
+    expect(upstreamUrl("https://api.example", "/anything", "")?.href).toBe("https://api.example/anything");
   });
 });

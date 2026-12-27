@@ -4,13 +4,15 @@ import { t } from "@/lib/i18n";
 import { useCopyFeedback } from "@/lib/copy-text";
 import { botUnreadThreadIds, markBotRead } from "@/lib/folder-read";
 import { useShowThreads } from "@/lib/thread-preferences";
-import { api, useStore, type Bot } from "@/state/store";
-import { announceArchiveNotice, archiveBotWithNotice } from "../bot-archive";
+import { api, type Bot } from "@/state/store";
+import { announceArchiveNotice, archivableInstead, archiveBotWithNotice } from "../bot-archive";
 import { moveBotsToSection } from "../bot-sections";
 import { currentArchivableBot, type BotConfirmKind } from "../Sidebar";
+import { sameFields, useStoreDispatch, useStoreSelector } from "@/state/store-select";
+import { useStoreRef } from "@/state/store-ref";
 
 export function useBotActions(bot: Bot) {
-  const { state, dispatch } = useStore();
+  const state = useStoreSelector((s) => ({ deletingBots: s.deletingBots }), sameFields), store = useStoreRef(), dispatch = useStoreDispatch();
   const showThreads = useShowThreads();
   const [confirm, setConfirm] = useState<BotConfirmKind | null>(null);
   const [reading, setReading] = useState(false);
@@ -18,7 +20,7 @@ export function useBotActions(bot: Bot) {
   const readInFlight = useRef(false);
   const copy = useCopyFeedback(bot.threadId);
 
-  const visibleBotCount = state.bots.filter((candidate) => !candidate.hidden).length;
+  const visibleBotCount = useStoreSelector((s) => s.bots.filter((candidate) => !candidate.hidden).length);
   const archiveHint = bot.chiefOfStaff
     ? t("sidebar.bot.archiveBlockedChief")
     : visibleBotCount <= 1
@@ -44,13 +46,15 @@ export function useBotActions(bot: Bot) {
     }
   };
 
-  // The sidebar's own archive path: its corner notice says "Archived" with Undo, or why it failed.
-  const archive = async () => {
-    const current = currentArchivableBot(state.bots, bot.id);
+  // The sidebar's own archive path: its corner notice says "Archived" with Undo, or why it failed. The delete dialog's
+  // Archive instead may also archive a Chief of Staff, which the menu's Archive never does.
+  const archive = async (id: string, archivable = currentArchivableBot) => {
+    const { bots, selectedId } = store.state();
+    const current = archivable(bots, id);
     if (!current) return;
     await archiveBotWithNotice(current, {
-      bots: state.bots,
-      selectedId: state.selectedId,
+      bots,
+      selectedId,
       dispatch,
       showThreads,
       notify: (notice) => {
@@ -61,7 +65,10 @@ export function useBotActions(bot: Bot) {
   };
 
   const requestArchive = () => {
-    if (currentArchivableBot(state.bots, bot.id)) setConfirm("archive");
+    // Archiving is undone from the sidebar's notice, so it asks nothing first.
+    if (!currentArchivableBot(store.state().bots, bot.id)) return;
+    dispatch({ type: "toggleSettings", open: false });
+    void archive(bot.id);
   };
 
   const confirmed = () => {
@@ -69,8 +76,14 @@ export function useBotActions(bot: Bot) {
     setConfirm(null);
     if (!kind) return;
     dispatch({ type: "toggleSettings", open: false });
-    if (kind === "archive") void archive();
+    if (kind === "archive") void archive(bot.id);
     else dispatch({ type: "deleteBot", botId: bot.id });
+  };
+
+  const archiveInstead = (other: Pick<Bot, "id">) => {
+    setConfirm(null);
+    dispatch({ type: "toggleSettings", open: false });
+    void archive(other.id, archivableInstead);
   };
 
   const moveToTeam = (section: string) => {
@@ -93,6 +106,7 @@ export function useBotActions(bot: Bot) {
     confirm,
     cancelConfirm: () => setConfirm(null),
     confirmed,
+    archiveInstead,
     deleting: state.deletingBots[bot.id] === true,
     moveToTeam,
   };

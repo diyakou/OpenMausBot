@@ -76,7 +76,8 @@ export function remoteClipboardWriteAllowed(permission, requestingUrlOrOrigin, a
  *   computer's and the active remote server's.
  */
 export function appPermissionHandlers({ rendererOrigin, mainContents, cloudHomeOrigin, cloudHomeRestoring = () => null, activeRemoteOrigin = () => null,
-  activeRemoteMicrophone = () => false, askRemoteMicrophone = () => null, homeOrigin = () => null }) {
+  activeRemoteMicrophone = () => false, askRemoteMicrophone = () => null, homeOrigin = () => null,
+  systemMicrophone = () => "unknown", askSystemMicrophone = () => null }) {
   // Notifications for the main window's main frame on `origin`: My Cloud as home, or the remote server the person
   // switched to (Settings → Notifications there has no browser site settings to fall back on).
   // Fullscreen too, so a chat video's own fullscreen button works there (it still needs the person's click).
@@ -113,8 +114,19 @@ export function appPermissionHandlers({ rendererOrigin, mainContents, cloudHomeO
       };
       const restoring = !decide() && asksAsCloud(contents, permission, requesting, details) ? cloudHomeRestoring() : null;
       const answer = restoring ? settle(restoring).then(decideOrAsk) : decideOrAsk();
-      if (typeof answer === "boolean") return callback(answer);
-      void answer.then(callback);
+      // macOS lists an app under Microphone only once it has asked, and Chromium refuses the microphone without its
+      // grant: ask before a grant is answered, so the person is not sent to a settings pane that cannot help them.
+      const answerWithSystemMicrophone = (granted) => {
+        // Only a request for audio: display capture (mediaTypes: []) and a camera-only request never ask for the microphone.
+        const wantsAudio = Array.isArray(details?.mediaTypes) ? details.mediaTypes.includes("audio") : details?.mediaType === "audio";
+        if (granted !== true || permission !== "media" || !wantsAudio) return callback(granted);
+        const status = systemMicrophone();
+        if (status !== "not-determined" && status !== "unknown") return callback(granted);
+        const asking = askSystemMicrophone();
+        return asking ? void settle(asking).then(() => callback(decide())) : callback(granted);
+      };
+      if (typeof answer === "boolean") return answerWithSystemMicrophone(answer);
+      void answer.then(answerWithSystemMicrophone);
     },
     check: (contents, permission, requestingOrigin, details) =>
       allowed(contents, permission, requestingOrigin || contents?.getURL?.() || "", details),
@@ -127,9 +139,12 @@ export function appPermissionHandlers({ rendererOrigin, mainContents, cloudHomeO
   };
 }
 
-// Both explicit IPC links and window.open use this one policy: a web link, or an email draft the person sends themselves.
+// Both explicit IPC links and window.open use this one policy: a web link, an email draft the person sends themselves,
+// or an Obsidian note to open.
 export function externalLinkUrl(rawUrl) {
-  return typeof rawUrl === "string" && /^\s*mailto:/i.test(rawUrl) ? emailDraftUrl(rawUrl) : externalWebUrl(rawUrl);
+  if (typeof rawUrl === "string" && /^\s*mailto:/i.test(rawUrl)) return emailDraftUrl(rawUrl);
+  if (typeof rawUrl === "string" && /^\s*obsidian:/i.test(rawUrl)) return obsidianNoteUrl(rawUrl);
+  return externalWebUrl(rawUrl);
 }
 
 export function externalWebUrl(rawUrl) {
@@ -163,4 +178,55 @@ export function emailDraftUrl(rawUrl) {
     throw new Error("An email link carries only a subject and a body");
   }
   return url.toString();
+}
+
+const OBSIDIAN_NOTE_FIELDS = new Set(["vault", "file"]);
+
+/** Security: only `open` with a vault and a file inside it. Obsidian's other actions (`new`, `search`, …), `open`'s
+ * absolute `path`, and plugin-registered actions such as Advanced URI's `commandid` can write notes, open any folder
+ * or run commands. A raw `+` is refused (`%2B` is fine) so every query decoder reads the same fields as this check.
+ * Raw control characters are refused before parsing, since WHATWG URL parsing silently drops tabs and newlines. */
+export function obsidianNoteUrl(rawUrl) {
+  if (/\p{Cc}/u.test(rawUrl)) throw new Error("That Obsidian link is invalid");
+  let url;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    throw new Error("That Obsidian link is invalid");
+  }
+  if (url.protocol !== "obsidian:") throw new Error("Only Obsidian links can open notes");
+  if (url.host !== "open" || url.pathname !== "" || url.username || url.password || url.port || url.hash) {
+    throw new Error("An Obsidian link only opens a note");
+  }
+  if (url.search.includes("+")) throw new Error("That Obsidian link is invalid");
+  const fields = new Map();
+  const query = url.search.slice(1);
+  for (const pair of query ? query.split("&") : []) {
+    const parts = pair.split("=");
+    let name, value;
+    try {
+      [name, value] = parts.map(decodeURIComponent);
+    } catch {
+      throw new Error("That Obsidian link is invalid");
+    }
+    if (parts.length !== 2 || !OBSIDIAN_NOTE_FIELDS.has(name) || fields.has(name)) {
+      throw new Error("An Obsidian link carries only a vault and a file");
+    }
+    if (!value.trim() || /\p{Cc}/u.test(value)) throw new Error("That Obsidian link is invalid");
+    fields.set(name, value);
+  }
+  if (!fields.has("vault")) throw new Error("An Obsidian link names its vault");
+  const file = fields.get("file");
+  if (file !== undefined && (/^(?:[\\/~]|[a-zA-Z]:)/.test(file) || file.split(/[\\/]/).includes(".."))) {
+    throw new Error("An Obsidian link opens a file inside its vault");
+  }
+  return url.toString();
+}
+
+export function locationPermission(contents, page, current) {
+  return (sender, permission, origin, details) => Boolean(
+    sender === contents && permission === "geolocation" && details?.isMainFrame === true &&
+    details.requestingUrl === page && contents.getURL() === page &&
+    (origin === page || origin === "file://" || origin === "file:///") && current()
+  );
 }

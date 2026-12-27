@@ -1,10 +1,14 @@
-import { BookOpen, Trash2 } from "lucide-react";
+import { BookOpen, FolderOpen, Trash2, Users } from "lucide-react";
 import { t } from "@/lib/i18n";
+import { joinSkillScanWarnings } from "@/lib/skill-scan-warning";
+import { relayLink } from "@/lib/relay-server";
 import { skillImportLines } from "@/lib/skill-import";
-import type { SkillImportSummary } from "../../../shared/skill-import";
+import { isPlaceId } from "@/lib/place-chat";
+import type { SkillFolderProblem, SkillImportSummary } from "../../../shared/skill-import";
+import type { LocaleKey } from "@/locales";
 import { useEffect, useRef, useState } from "react";
 
-import { useStore, type Bot } from "@/state/store";
+import { type Bot } from "@/state/store";
 import { useBotEditor } from "./BotEditorContext";
 import { skillAuthoringEnabled, skillsLibraryEnabled } from "@/lib/feature-flags";
 import { Switch } from "../SettingsPrimitives";
@@ -12,6 +16,7 @@ import { inputCls } from "./field";
 import { OrgSkillsCard } from "./OrgSkillsCard";
 import { WriteCommandCard } from "./WriteCommandCard";
 import { Select } from "../Select";
+import { sameFields, useStoreSelector } from "@/state/store-select";
 
 export interface ManagedSkill {
   name: string;
@@ -19,13 +24,27 @@ export interface ManagedSkill {
   enabled: boolean;
   source: string;
   warnings: string[];
-  /** "imported": one copy brought in from this computer for every bot, switched per bot and never removed from one.
+  /** "imported": one copy brought in from this computer for every bot, switched per bot and removable from one bot.
    * "native": loaded by the bot's engine from a skills folder of its own; changed only there.
    * "project": shipped in the folder the bot works in; used while the owner trusts project skills, changed only there. */
-  origin?: "private" | "library" | "imported" | "native" | "project";
+  origin?: "private" | "library" | "all-bots" | "imported" | "native" | "project";
+  /** Why a library skill is on this bot: assigned to it, given to every bot, or given to its department. */
+  via?: "assigned" | "everyBot" | "department";
+  /** On all of the person's bots, a bot made later too; the switch is this bot's own. */
+  allBots?: boolean;
+  canUseOnAllBots?: boolean;
   /** An imported skill that is on but not in this bot's list: the bot finds it when a task needs it. */
   listed?: boolean;
+  /** An imported copy whose source folder is gone: removing it clears OpenMausBot's copy for every bot. */
+  sourceGone?: boolean;
 }
+
+/** On all of the person's bots, with this bot's own switch. */
+export const onAllBots = (skill: ManagedSkill): boolean => skill.allBots === true;
+export const fromDepartment = (skill: ManagedSkill): boolean => skill.via === "department";
+
+/** One of this bot's own skills, on, that this person may put on all of their bots (the server says so per skill). */
+export const canUseOnAllBots = (skill: ManagedSkill): boolean => skill.canUseOnAllBots === true;
 
 /** A skill that lives in a folder of the person's, read only here. */
 const inFolder = (skill: ManagedSkill): boolean => skill.origin === "native" || skill.origin === "project";
@@ -37,6 +56,7 @@ export const skillSwitchOn = (skill: ManagedSkill): boolean => skill.enabled;
 interface LibraryPoolSkill {
   name: string;
   description: string;
+  enabled?: boolean;
 }
 
 interface StagedSkillSummary {
@@ -57,10 +77,26 @@ export function useManagedSkills(bot: Bot) {
   const [error, setError] = useState("");
   const [reviewing, setReviewing] = useState<{ skill: ManagedSkill; text: string } | null>(null);
   const assignmentBusy = useRef(false);
+  const botSession = useRef({ id: bot.id, epoch: 0 });
+  if (botSession.current.id !== bot.id) {
+    botSession.current = { id: bot.id, epoch: botSession.current.epoch + 1 };
+    assignmentBusy.current = false;
+  }
+  const beginBotAction = () => {
+    const targetBotId = bot.id;
+    const epoch = botSession.current.epoch;
+    return {
+      targetBotId,
+      stale: () => botSession.current.epoch !== epoch || botSession.current.id !== targetBotId,
+    };
+  };
+  /** What the last "use on all bots" left to say: bots that keep a different copy of their own. */
+  const [note, setNote] = useState("");
 
-  const refresh = async (cancelled?: () => boolean) => {
+  const refresh = async (cancelled?: () => boolean, targetBotId = bot.id) => {
+    if (cancelled?.()) return;
     try {
-      const result = (await api(`/api/bots/${bot.id}/skills`)) as {
+      const result = (await api(`/api/bots/${targetBotId}/skills`)) as {
         skills?: ManagedSkill[];
         staged?: StagedSkillSummary[];
         library?: LibraryPoolSkill[];
@@ -82,104 +118,138 @@ export function useManagedSkills(bot: Bot) {
 
   useEffect(() => {
     let cancelled = false;
+    assignmentBusy.current = false;
+    setWorking("");
     setLoading(true);
     setReviewing(null);
-    void refresh(() => cancelled);
+    void refresh(() => cancelled, bot.id);
     return () => {
       cancelled = true;
+      botSession.current = { id: botSession.current.id, epoch: botSession.current.epoch + 1 };
     };
   }, [bot.id]);
 
-  const putAssignments = async (name: string, remove = false) => {
-    const listing = (await api(`/api/bots/${bot.id}/skills`)) as { assignedSkills?: string[] };
+  const putAssignments = async (name: string, remove = false, opts?: { targetBotId?: string; stale?: () => boolean }) => {
+    const targetBotId = opts?.targetBotId ?? bot.id;
+    const listing = (await api(`/api/bots/${targetBotId}/skills`)) as { assignedSkills?: string[] };
+    if (opts?.stale?.()) return;
     const current = listing.assignedSkills ?? assignedSkills;
     const next = remove ? current.filter((skill) => skill !== name) : [...new Set([...current, name])];
-    await api(`/api/bots/${bot.id}/skills-library`, {
+    await api(`/api/bots/${targetBotId}/skills-library`, {
       method: "PUT",
       body: JSON.stringify({ skills: next }),
     });
-    await refresh();
+    await refresh(opts?.stale, targetBotId);
   };
 
   const addToBot = async () => {
     const name = addFromLibrary.trim();
     if (!name || assignmentBusy.current) return;
     assignmentBusy.current = true;
+    const { targetBotId, stale } = beginBotAction();
     setWorking(name);
     setError("");
     try {
-      await putAssignments(name);
+      await putAssignments(name, false, { targetBotId, stale });
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t("skills.error.assign"));
+      if (!stale()) setError(cause instanceof Error ? cause.message : t("skills.error.assign"));
     } finally {
-      assignmentBusy.current = false;
-      setWorking("");
+      if (!stale()) {
+        assignmentBusy.current = false;
+        setWorking("");
+      }
     }
   };
 
   const toggle = async (skill: ManagedSkill) => {
+    if (assignmentBusy.current) return;
+    assignmentBusy.current = true;
+    const { targetBotId, stale } = beginBotAction();
     setWorking(skill.name);
     setError("");
     try {
-      // Native skills live in the engine's own folders; the switch only affects this bot.
-      if (skill.origin === "native") {
-        await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}`, {
+      // Native skills live in the engine's own folders, and one on all the person's bots is switched here for this bot
+      // only: the switch only affects this bot.
+      if (skill.origin === "native" || skill.allBots) {
+        await api(`/api/bots/${targetBotId}/skills/${encodeURIComponent(skill.name)}`, {
           method: "PATCH",
           body: JSON.stringify({ enabled: !skill.enabled }),
         });
-        await refresh();
+        await refresh(stale, targetBotId);
         return;
       }
+      // Switching a library skill off inside one bot's settings opts only this bot out instead of disabling it globally.
       if (skill.origin === "library" && skill.enabled) {
-        await api(`/api/skills-library/${encodeURIComponent(skill.name)}`, {
-          method: "PATCH",
-          body: JSON.stringify({ enabled: !skill.enabled }),
-        });
-        await refresh();
+        await api(`/api/bots/${targetBotId}/skills-library/${encodeURIComponent(skill.name)}`, { method: "DELETE" });
+        await refresh(stale, targetBotId);
         return;
       }
       if (!skill.enabled) {
         // Security: a disabled import has not necessarily been reviewed; its integrity-checked bytes need one explicit
         // review before they reach the prompt.
-        const result = (await api(skill.origin === "library" ? `/api/skills-library/${encodeURIComponent(skill.name)}` : `/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}`)) as { text?: string };
+        const result = (await api(skill.origin === "library" ? `/api/skills-library/${encodeURIComponent(skill.name)}` : `/api/bots/${targetBotId}/skills/${encodeURIComponent(skill.name)}`)) as { text?: string };
         if (!result.text) throw new Error(t("skills.error.contentsRelearn"));
-        setReviewing({ skill, text: result.text });
+        if (!stale()) setReviewing({ skill, text: result.text });
         return;
       }
-      await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}`, {
+      await api(`/api/bots/${targetBotId}/skills/${encodeURIComponent(skill.name)}`, {
         method: "PATCH",
         body: JSON.stringify({ enabled: false }),
       });
-      await refresh();
+      await refresh(stale, targetBotId);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t("skills.error.update"));
+      if (!stale()) setError(cause instanceof Error ? cause.message : t("skills.error.update"));
     } finally {
-      setWorking("");
+      if (!stale()) {
+        assignmentBusy.current = false;
+        setWorking("");
+      }
     }
   };
 
   const enableReviewed = async () => {
-    if (!reviewing) return;
+    if (!reviewing || assignmentBusy.current) return;
+    assignmentBusy.current = true;
+    const { targetBotId, stale } = beginBotAction();
     const { skill } = reviewing;
     setWorking(skill.name);
     setError("");
     try {
-      await api(skill.origin === "library" ? `/api/skills-library/${encodeURIComponent(skill.name)}` : `/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}`, {
+      await api(skill.origin === "library" ? `/api/skills-library/${encodeURIComponent(skill.name)}` : `/api/bots/${targetBotId}/skills/${encodeURIComponent(skill.name)}`, {
         method: "PATCH",
         body: JSON.stringify({ enabled: true }),
       });
-      setReviewing(null);
+      if (!stale()) setReviewing(null);
+      await refresh(stale, targetBotId);
+    } catch (cause) {
+      if (!stale()) setError(cause instanceof Error ? cause.message : t("skills.error.enable"));
+    } finally {
+      if (!stale()) {
+        assignmentBusy.current = false;
+        setWorking("");
+      }
+    }
+  };
+
+  /** Puts one of this bot's own skills on all of the person's bots; a bot with a different copy of its own keeps it. */
+  const putOnAllBots = async (skill: ManagedSkill) => {
+    setWorking(skill.name);
+    setError("");
+    setNote("");
+    try {
+      const result = (await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}/all-bots`, { method: "POST" })) as { kept?: string[] };
+      if (result.kept?.length) setNote(t("skills.allBots.kept", { names: result.kept.join(", ") }));
       await refresh();
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t("skills.error.enable"));
+      setError(cause instanceof Error ? cause.message : t("skills.allBots.failed"));
     } finally {
       setWorking("");
     }
   };
 
   return {
-    skills, staged, loading, working, setWorking, error, setError, reviewing, setReviewing, refresh, toggle, enableReviewed,
-    libraryPool, addFromLibrary, setAddFromLibrary, assignmentBusy, putAssignments, addToBot,
+    skills, staged, loading, working, setWorking, error, setError, note, reviewing, setReviewing, refresh, toggle, enableReviewed, putOnAllBots,
+    libraryPool, addFromLibrary, setAddFromLibrary, assignmentBusy, beginBotAction, putAssignments, addToBot,
   };
 }
 
@@ -249,9 +319,14 @@ export function SkillReviewDialog({
         <div className="mt-1 break-all text-[12px] text-ink-secondary">
           {t("skills.source", { source: skill.source })}
         </div>
+        {skill.origin === "library" && (
+          <div className="mt-2 rounded-lg bg-warning/10 px-3 py-2 text-[12px] text-warning">
+            {t("skills.library.enableGlobalNotice")}
+          </div>
+        )}
         {skill.warnings.length > 0 && (
           <div className="mt-2 rounded-lg bg-warning/10 px-3 py-2 text-[12px] text-warning">
-            {skill.warnings.join(" · ")}
+            {joinSkillScanWarnings(skill.warnings)}
           </div>
         )}
         <pre
@@ -285,19 +360,77 @@ export function SkillReviewDialog({
   );
 }
 
+const SKILL_FOLDER_PROBLEM: Record<SkillFolderProblem, LocaleKey> = {
+  missing: "skills.import.folder.missing",
+  "too-large": "skills.import.folder.tooLarge",
+  "too-many": "skills.import.folder.tooMany",
+  unreadable: "skills.import.folder.unreadable",
+};
+
+export function useSkillImport(botId: string, { refresh, setError }: Pick<ReturnType<typeof useManagedSkills>, "refresh" | "setError">, failure: string) {
+  const { request: api, draft } = useBotEditor();
+  const bridge = globalThis.window?.ogb;
+  const pick = draft || bridge?.remoteClient?.active || relayLink() ? undefined : bridge?.pickSkillFolder;
+  const [source, setSource] = useState("");
+  const [importing, setImporting] = useState<"url" | "folder" | null>(null);
+  const [imported, setImported] = useState<string[] | null>(null);
+
+  const selection = useRef(botId);
+  useEffect(() => {
+    selection.current = botId;
+    setImporting(null);
+    setImported(null);
+    setSource("");
+    return () => { selection.current = ""; };
+  }, [botId]);
+  const submit = async (from: "url" | "folder") => {
+    const trimmed = source.trim();
+    if (importing || (from === "folder" ? !pick : !trimmed)) return;
+    setImporting(from);
+    try {
+      const picked = from === "folder" ? await pick?.() : null;
+      if (selection.current !== botId || (from === "folder" && !picked)) return;
+      setError("");
+      setImported(null);
+      if (picked && "error" in picked) throw new Error(t(SKILL_FOLDER_PROBLEM[picked.error] ?? "skills.import.folder.unreadable"));
+      if (picked && relayLink()) throw new Error(failure);
+      const result = await api<{ imported?: SkillImportSummary[] }>(`/api/bots/${botId}/skills${picked ? "?from=folder" : ""}`, {
+        method: "POST",
+        ...(picked ? { redirect: "error" } : {}),
+        body: JSON.stringify(picked ? { files: picked.files } : { source: trimmed }),
+      });
+      if (selection.current !== botId) return;
+      const summaries = result.imported ?? [];
+      setImported(skillImportLines(picked ? summaries.map((summary) => ({
+        ...summary,
+        skipped: [...picked.skipped, ...summary.skipped],
+        skippedCount: picked.skippedCount + summary.skippedCount,
+      })) : summaries));
+      if (!picked) setSource("");
+      await refresh(() => selection.current !== botId);
+    } catch (cause) {
+      if (selection.current === botId) setError(cause instanceof Error && cause.message ? cause.message : failure);
+    } finally {
+      if (selection.current === botId) setImporting(null);
+    }
+  };
+
+  return { source, setSource, importing, imported, submit, canPick: Boolean(pick) };
+}
+
 export function SkillsSection({ bot }: { bot: Bot }) {
   const { request: api } = useBotEditor();
-  const { state } = useStore();
+  const state = useStoreSelector((s) => ({ config: s.config }), sameFields);
   const featureEnabled = skillAuthoringEnabled(state.config);
   const libraryOn = skillsLibraryEnabled(state.config);
+  // A bot of another place: the person's other bots there are not the one open here.
+  const placed = isPlaceId(bot.id);
   const {
-    skills, staged, loading, working, setWorking, error, setError, reviewing, setReviewing, refresh, toggle, enableReviewed,
-    libraryPool, addFromLibrary, setAddFromLibrary, assignmentBusy, addToBot,
+    skills, staged, loading, working, setWorking, error, setError, note, reviewing, setReviewing, refresh, toggle, enableReviewed, putOnAllBots,
+    libraryPool, addFromLibrary, setAddFromLibrary, assignmentBusy, beginBotAction, addToBot,
   } = useManagedSkills(bot);
   const [viewing, setViewing] = useState<{ name: string; text: string } | null>(null);
-  const [source, setSource] = useState("");
-  const [importing, setImporting] = useState(false);
-  const [importMessage, setImportMessage] = useState("");
+  const { source, setSource, importing, imported, submit, canPick } = useSkillImport(bot.id, { refresh, setError }, t("skills.error.import"));
   const skillDialogRef = useRef<HTMLDivElement>(null);
   const skillDialogOpen = Boolean(viewing);
 
@@ -338,28 +471,46 @@ export function SkillsSection({ bot }: { bot: Bot }) {
   }, [bot.id]);
 
   const remove = async (skill: ManagedSkill) => {
-    if (skill.origin === "library") {
-      if (assignmentBusy.current) return;
-      if (!window.confirm(t("skills.unassignConfirm", { name: skill.name }))) return;
-      assignmentBusy.current = true;
+    if (skill.origin === "imported") {
+      const stale = skill.sourceGone === true;
+      if (!window.confirm(t(stale ? "skills.imported.removeStaleConfirm" : "skills.imported.removeConfirm", { name: skill.name }))) return;
       setWorking(skill.name);
       setError("");
       try {
-        await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}`, { method: "DELETE" });
+        await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}${stale ? "?scope=all-bots" : ""}`, { method: "DELETE" });
         await refresh();
       } catch (cause) {
-        setError(cause instanceof Error ? cause.message : t("skills.error.unassign"));
+        setError(cause instanceof Error ? cause.message : t("skills.error.remove"));
       } finally {
-        assignmentBusy.current = false;
         setWorking("");
       }
       return;
     }
-    if (!window.confirm(t("skills.removeLearnedConfirm", { name: skill.name }))) return;
+    if (skill.origin === "library") {
+      if (assignmentBusy.current) return;
+      if (!window.confirm(t("skills.unassignConfirm", { name: skill.name }))) return;
+      assignmentBusy.current = true;
+      const { targetBotId, stale } = beginBotAction();
+      setWorking(skill.name);
+      setError("");
+      try {
+        await api(`/api/bots/${targetBotId}/skills/${encodeURIComponent(skill.name)}`, { method: "DELETE" });
+        await refresh(stale, targetBotId);
+      } catch (cause) {
+        if (!stale()) setError(cause instanceof Error ? cause.message : t("skills.error.unassign"));
+      } finally {
+        if (!stale()) {
+          assignmentBusy.current = false;
+          setWorking("");
+        }
+      }
+      return;
+    }
+    if (!window.confirm(t(skill.allBots ? "skills.allBots.removeConfirm" : "skills.removeLearnedConfirm", { name: skill.name }))) return;
     setWorking(skill.name);
     setError("");
     try {
-      await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}`, { method: "DELETE" });
+      await api(`/api/bots/${bot.id}/skills/${encodeURIComponent(skill.name)}${skill.allBots ? "/all-bots" : ""}`, { method: "DELETE" });
       await refresh();
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("skills.error.remove"));
@@ -377,27 +528,6 @@ export function SkillsSection({ bot }: { bot: Bot }) {
       setViewing({ name: skill.name, text: result.text ?? "" });
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : t("skills.error.load"));
-    }
-  };
-
-  const importSkill = async () => {
-    const trimmed = source.trim();
-    if (!trimmed) return;
-    setImporting(true);
-    setError("");
-    setImportMessage("");
-    try {
-      const result = (await api(`/api/bots/${bot.id}/skills`, {
-        method: "POST",
-        body: JSON.stringify({ source: trimmed }),
-      })) as { imported?: SkillImportSummary[] };
-      setImportMessage([...skillImportLines(result.imported ?? []), t("skills.import.reviewBelow")].join(" "));
-      setSource("");
-      await refresh();
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : t("skills.error.import"));
-    } finally {
-      setImporting(false);
     }
   };
 
@@ -424,7 +554,9 @@ export function SkillsSection({ bot }: { bot: Bot }) {
                 >
                   <option value="">{t("skills.library.addPlaceholder")}</option>
                   {libraryPool.map((skill) => (
-                    <option key={skill.name} value={skill.name}>{skill.name}</option>
+                    <option key={skill.name} value={skill.name}>
+                      {skill.enabled === false ? t("skills.library.pendingOption", { name: skill.name }) : skill.name}
+                    </option>
                   ))}
                 </Select>
                 <button
@@ -442,32 +574,35 @@ export function SkillsSection({ bot }: { bot: Bot }) {
             <div className="text-[12px] text-ink-secondary">{t("skills.library.manageHint")}</div>
           </div>
         ) : (
-          <>
-            <form
-              className="mt-3 flex items-center gap-2"
-              onSubmit={(e) => {
-                e.preventDefault();
-                void importSkill();
-              }}
+          <form
+            className="mt-3 flex items-center gap-2"
+            onSubmit={(e) => {
+              e.preventDefault();
+              void submit("url");
+            }}
+          >
+            <input
+              className={inputCls}
+              placeholder={t("skills.import.placeholder")}
+              aria-label={t("skills.import.label")}
+              value={source}
+              onChange={(e) => setSource(e.target.value)}
+            />
+            <button
+              type="submit"
+              disabled={Boolean(importing) || !source.trim()}
+              className="shrink-0 rounded-lg bg-control px-3 py-2 text-[13px] text-ink hover:bg-raised-hover disabled:opacity-50"
             >
-              <input
-                className={inputCls}
-                placeholder={t("skills.import.placeholder")}
-                aria-label={t("skills.import.label")}
-                value={source}
-                onChange={(e) => setSource(e.target.value)}
-              />
-              <button
-                type="submit"
-                disabled={importing || !source.trim()}
-                className="shrink-0 rounded-lg bg-control px-3 py-2 text-[13px] text-ink hover:bg-raised-hover disabled:opacity-50"
-              >
-                {importing ? t("skills.import.importing") : t("skills.import.button")}
-              </button>
-            </form>
-            {importMessage && <div className="mt-1 text-[12px] text-ink-secondary">{importMessage}</div>}
-          </>
+              {t(importing === "url" ? "skills.import.importing" : "skills.import.button")}
+            </button>
+          </form>
         )}
+        {canPick && (
+          <button type="button" className="ui-button ui-button-md mt-2" disabled={Boolean(importing)} onClick={() => void submit("folder")}>
+            <FolderOpen size={14} aria-hidden="true" />{t(importing === "folder" ? "skills.import.importing" : "templateImport.chooseFolder")}
+          </button>
+        )}
+        {imported && <div role="status" className="mt-1 text-[12px] text-ink-secondary">{[...imported, t("skills.import.reviewBelow")].join(" ")}</div>}
 
         {loading ? (
           <div className="mt-3 text-[12px] text-ink-secondary">{t("skills.loading")}</div>
@@ -484,12 +619,12 @@ export function SkillsSection({ bot }: { bot: Bot }) {
                     className="min-w-0 flex-1 text-left"
                   >
                     <div className="truncate font-mono text-[13px] text-ink">{skill.name}</div>
-                    {(libraryOn || skill.origin === "imported" || inFolder(skill)) && (
+                    {(libraryOn || onAllBots(skill) || skill.origin === "imported" || inFolder(skill)) && (
                       <span
-                        className="ml-1.5 rounded bg-control px-1 py-px font-mono text-[10px] uppercase tracking-wide text-ink-secondary"
-                        title={skill.origin === "imported" ? t("skills.origin.importedHint") : skill.origin === "native" ? t("skills.origin.nativeHint") : skill.origin === "project" ? t("skills.origin.projectHint") : undefined}
+                        className="ml-1.5 rounded bg-control px-1 py-px font-mono text-[10px] text-ink-secondary"
+                        title={onAllBots(skill) ? t("skills.allBots.tagHint") : fromDepartment(skill) ? t("skills.origin.departmentHint", { department: bot.section ?? "" }) : skill.origin === "imported" ? t("skills.origin.importedHint") : skill.origin === "native" ? t("skills.origin.nativeHint") : skill.origin === "project" ? t("skills.origin.projectHint") : undefined}
                       >
-                        {skill.origin === "imported" ? t("skills.origin.imported") : skill.origin === "native" ? t("skills.origin.native") : skill.origin === "project" ? t("skills.origin.project") : skill.origin === "library" ? t("skills.origin.library") : t("skills.origin.private")}
+                        {onAllBots(skill) ? t("skills.allBots.tag") : fromDepartment(skill) ? t("skills.origin.department") : skill.origin === "imported" ? t("skills.origin.imported") : skill.origin === "native" ? t("skills.origin.native") : skill.origin === "project" ? t("skills.origin.project") : skill.origin === "library" ? t("skills.origin.library") : t("skills.origin.private")}
                       </span>
                     )}
                     <div className="mt-0.5 line-clamp-2 text-[12px] text-ink-secondary">{skill.description}</div>
@@ -503,7 +638,19 @@ export function SkillsSection({ bot }: { bot: Bot }) {
                       onClick={() => void toggle(skill)}
                     />
                   )}
-                  {skill.origin !== "imported" && !inFolder(skill) && (
+                  {!placed && canUseOnAllBots(skill) && (
+                    <button
+                      type="button"
+                      aria-label={t("skills.allBots.useName", { name: skill.name })}
+                      title={t("skills.allBots.use")}
+                      disabled={Boolean(working)}
+                      onClick={() => void putOnAllBots(skill)}
+                      className="flex size-8 shrink-0 items-center justify-center rounded-md text-ink-secondary hover:bg-control hover:text-ink disabled:opacity-40"
+                    >
+                      <Users size={15} />
+                    </button>
+                  )}
+                  {!inFolder(skill) && !(placed && onAllBots(skill)) && (
                     <button
                       aria-label={t("skills.removeName", { name: skill.name })}
                       title={t("skills.remove")}
@@ -516,8 +663,9 @@ export function SkillsSection({ bot }: { bot: Bot }) {
                   )}
                 </div>
                 <div className="mt-1 truncate text-[11px] text-ink-secondary" title={skill.source}>{t("skills.source", { source: skill.source })}</div>
+                {skill.sourceGone && <div className="mt-1 text-[11px] text-ink-secondary">{t("skills.imported.sourceGone")}</div>}
                 {skill.warnings.length > 0 && (
-                  <div className="mt-1 text-[11px] text-warning">{skill.warnings.join(" · ")}</div>
+                  <div className="mt-1 text-[11px] text-warning">{joinSkillScanWarnings(skill.warnings)}</div>
                 )}
               </div>
             ))}
@@ -528,6 +676,7 @@ export function SkillsSection({ bot }: { bot: Bot }) {
             {staged.length === 1 ? t("skills.stagedOne") : t("skills.stagedMany", { count: staged.length })}
           </div>
         )}
+        {note && <div className="mt-2 text-[12px] text-ink-secondary">{note}</div>}
         {error && <div role="alert" className="mt-2 text-[12px] text-danger">{error}</div>}
       </div>
 

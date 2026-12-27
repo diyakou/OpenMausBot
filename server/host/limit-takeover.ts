@@ -1,20 +1,22 @@
 import { type ServerToolText } from "../../shared/server-text.ts";
-// When the AI a bot runs on reaches its usage limit, or is signed out, the bot carries on with another AI the person has
-// set up until that limit resets or the AI is signed in again, without anyone being asked, and the person hears it once
+// When the AI a bot runs on reaches its usage limit, or is signed out, the bot carries on with a backup the person chose
+// until that limit resets or the AI is signed in again, without anyone being asked, and the person hears it once
 // for that stretch. What is held (an engine's limit on the reset clock, one model's own limit, a sign-in that expired)
 // is saved, so every new turn and thread of every bot starts on the AI that carries on, a restart included.
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { approvalModeFor, modelSwitchNeedsAsk, type ApprovalMode } from "../../shared/approval-mode.ts";
 import { writeFileAtomic } from "../atomic.ts";
-import { recoveryCapabilityError } from "../automatic-recovery.ts";
+import { recoveryCapabilityError, withOfferedReasoning } from "../automatic-recovery.ts";
 import type { InstanceConfigMap, ProviderAdapter, RuntimeEvent } from "../contracts.ts";
-import { readyToRun, selectDefaultModelSelection, type DefaultSelectionContext, type SelectableInstance } from "../default-model-selection.ts";
+import { readyToRun, signedOut as statusSignedOut, type DefaultSelectionContext, type SelectableInstance } from "../default-model-selection.ts";
 import { engineFailureKind } from "../drivers/engine-errors.ts";
 import { classifyError } from "../drivers/retry.ts";
-import { billsEachUse, failoverLine, limitBackupAllowed, signedOutLine, type LimitFailover } from "../limit-failover.ts";
+import { failoverLine, limitBackupAllowed, signedOutLine, type LimitFailover } from "../limit-failover.ts";
 import { LimitNotices, limitNoticeText, signedOutNoticeText } from "../limit-notices.ts";
 import { UNNAMED_LIMIT_MS } from "../limit-resets.ts";
+import { redactSecretsInText } from "../redact.ts";
 import type { ModelSelection } from "../../shared/wire.ts";
 
 /** What a usage limit refused (the runtime error's `limit`): the account on that engine, one model's own window, or
@@ -36,8 +38,19 @@ const EVERY_BOT = "every-bot";
 
 /** A model held by its own limit: until when, when the limit said it resets, and which limit it is. */
 export interface ModelHold { until: number; resetsAt?: number; scope: "model" | "credits" }
+/** A hold as kept, with the refusal that wrote it: one refusal holds every id of one allowance (a thread's agent default
+ * and the model it resolves to, or the models a meter covers), and a turn that works frees those ids and no others. */
+type HeldModel = ModelHold & { refusal: string }
+
+export type BackupSkip = "not-configured" | "not-ready" | "limited" | "model-held" | "signed-out" | "same-plan" | "needs-approval"
+  | "missing-capability" | "unknown-model" | "probe-timed-out" | "switch-refused" | "conversation-changed";
+export interface SkippedBackup { selection: ModelSelection; why: BackupSkip; detail?: string }
 
 export type TakeoverEngine = SelectableInstance & { displayName?: string; capabilities: ProviderAdapter["capabilities"] };
+export function quotaBot<T extends { modelSelection: ModelSelection }>(bot: T, dispatched: ModelSelection | undefined) {
+  return dispatched && dispatched !== bot.modelSelection ? { ...bot, modelSelection: dispatched } : bot;
+}
+
 type Bot = { id: string; name: string };
 /** A bot as one of its threads sees it: its approval level decides which AI it may move to by itself. */
 type ThreadBot = Bot & Parameters<typeof approvalModeFor>[0];
@@ -52,8 +65,13 @@ export interface LimitTakeoverDeps {
   context: DefaultSelectionContext;
   /** Until when this engine refuses work, or null. */
   blockedUntil(instanceId: string, model?: string): number | null;
+  /** What holds this engine for a model now: the account ("engine"), only some of its models ("model", OpenCode's Go
+   * subscription's meter), or null. Asked whenever `blockedUntil` holds one, to decide who may carry on. */
+  holdScope?(instanceId: string, model?: string): "engine" | "model" | null;
   /** When this engine's limit resets, when that is known. */
   resetAt?(instanceId: string, model?: string): number | null;
+  /** Only the usage meter holds this engine, with no refusal of its own. */
+  meterOnly?(instanceId: string, model?: string): boolean;
   /** The backups the person chose for this bot, or for every bot. */
   chosen(botId: string): ModelSelection[];
   /** The backups a signed-out AI's turns go to, as for a turn its AI never started: the bot's own list, or the
@@ -63,20 +81,28 @@ export interface LimitTakeoverDeps {
   tell(bot: Bot, text: string): void;
   /** A conversation moved off a limited or signed-out AI: it goes back once that ends. */
   record(failover: LimitFailover): void;
+  /** One model's own hold ended before the wait it named, because a turn on it worked: the conversations moved off that
+   * model go back at their next turn rather than wait that out. */
+  released?(instanceId: string, model: string, until: number): void;
   /** OMB_QUOTA_SWITCH: off, nothing carries on by itself. */
   enabled?(): boolean;
   /** Where the AIs run, for the sign-out notice: "on the Cloud", "on this computer". */
   where?: string;
+  /** A Cloud: its sign-out notice says the AI isn't signed in there yet. */
+  cloud?: boolean;
+  /** A Team Cloud's own name, which its sign-out notice says instead of My Cloud. */
+  team?: string;
   /** The AI's status, as last read, says it is signed out. */
   signedOutNow?(instanceId: string): boolean;
   /** A sign-out was first noticed: what the app shows of that AI's sign-in is read again. */
   signedOutNoticed?(instanceId: string): void;
   /** The bots that run on this AI, for the sign-out notice's list of those with nothing to carry on for them. */
   botsOn?(instanceId: string): Array<ThreadBot & { modelSelection: ModelSelection }>;
+  log?(line: string): void;
   now?(): number;
 }
 
-interface SavedHolds { models?: Record<string, ModelHold>; signedOut?: Record<string, number> }
+interface SavedHolds { models?: Record<string, HeldModel>; signedOut?: Record<string, number> }
 
 /** A turn its AI stopped for want of a sign-in. ACP engines stop an account out of credit or with no active plan as
  * "auth_required" too; signing in again fixes neither, so those words are no sign-out. */
@@ -89,32 +115,55 @@ export interface CarriedOnRow extends ServerToolText { name: string; ok: boolean
 export function createLimitTakeover(deps: LimitTakeoverDeps) {
   const now = deps.now ?? Date.now;
   const notices = new LimitNotices(deps.file, now);
-  const heldModels = new Map<string, ModelHold>();
+  const heldModels = new Map<string, HeldModel>();
   /** Each signed-out AI and when it last refused a turn for that. */
   const signedOut = new Map<string, number>();
   /** What each thread's turn said in its last setup error, until that turn ends. */
   const setupSaid = new Map<string, string>();
   const modelKey = (selection: ModelSelection) => `${selection.instanceId}\u0000${selection.model}`;
+  /** The AI and model one of those ids names. */
+  const selectionOfKey = (key: string): ModelSelection => {
+    const at = key.indexOf("\u0000");
+    return { instanceId: key.slice(0, at), model: key.slice(at + 1) };
+  };
   const signedOutKey = (instanceId: string) => `signed-out\u0000${instanceId}`;
   const incidentKey = (botId: string) => `incident\u0000${botId}`;
   /** The notice and incident key of what refused: the account on an engine, a sign-in, or one model. */
   const limitedKey = (from: ModelSelection, scope: TakeoverScope) => scope === "engine" ? from.instanceId
     : scope === "signed-out" ? signedOutKey(from.instanceId) : modelKey(from);
 
-  /** What a restart left held, without what has run out. */
+  /** What a restart left held: an id that ran out is kept while another id of its refusal is still held. */
   const load = (file: string): void => {
     let saved: SavedHolds;
     try { saved = JSON.parse(readFileSync(file, "utf8")) as SavedHolds; } catch { return; }
     for (const [key, hold] of Object.entries(saved?.models ?? {})) {
-      if (Number.isFinite(hold?.until) && hold.until > now() && (hold.scope === "model" || hold.scope === "credits")) heldModels.set(key, hold);
+      // A file written before holds named their refusal frees each id on its own, as that build did.
+      if (Number.isFinite(hold?.until) && (hold.scope === "model" || hold.scope === "credits")) {
+        heldModels.set(key, { ...hold, refusal: typeof hold.refusal === "string" ? hold.refusal : randomUUID() });
+      }
     }
     for (const [instanceId, at] of Object.entries(saved?.signedOut ?? {})) {
       if (Number.isFinite(at) && at > now() - SIGNED_OUT_STRETCH_MS) signedOut.set(instanceId, at);
     }
+    prune();
   };
-  if (deps.holdsFile) load(deps.holdsFile);
+
+  /** Drops a hold that ran out, unless another id of its refusal is still held: a turn that works on the id that ran
+   * out still knows the refusal that frees its siblings. */
+  const prune = (): boolean => {
+    const live = new Set<string>();
+    for (const hold of heldModels.values()) if (hold.until > now()) live.add(hold.refusal);
+    let dropped = false;
+    for (const [id, hold] of heldModels) {
+      if (hold.until > now() || live.has(hold.refusal)) continue;
+      heldModels.delete(id);
+      dropped = true;
+    }
+    return dropped;
+  };
 
   const save = (): void => {
+    prune();
     if (!deps.holdsFile) return;
     const holds: SavedHolds = { models: Object.fromEntries(heldModels), signedOut: Object.fromEntries(signedOut) };
     try {
@@ -123,21 +172,47 @@ export function createLimitTakeover(deps: LimitTakeoverDeps) {
       console.error(`limit takeover: could not save holds: ${error instanceof Error ? error.message : String(error)}`);
     }
   };
+  if (deps.holdsFile) load(deps.holdsFile);
 
-  const modelHeld = (selection: ModelSelection): ModelHold | null => {
+  /** The hold kept for this model; one that has run out no longer holds it. */
+  const heldEntry = (selection: ModelSelection): HeldModel | null => {
     const held = heldModels.get(modelKey(selection));
-    if (!held) return null;
-    if (held.until > now()) return held;
-    heldModels.delete(modelKey(selection));
-    save();
+    if (!held || held.until > now()) return held ?? null;
+    if (prune()) save();
     return null;
   };
 
-  const holdModel = (selection: ModelSelection, scope: "model" | "credits", resetsAt?: number): void => {
+  const modelHeld = (selection: ModelSelection): ModelHold | null => {
+    const held = heldEntry(selection);
+    return held && { until: held.until, ...(held.resetsAt !== undefined ? { resetsAt: held.resetsAt } : {}), scope: held.scope };
+  };
+
+  /** One refusal holds every id of one allowance, with one deadline and one refusal id, so a turn that works on any of
+   * them frees them together and frees no other model's hold. */
+  const holdModels = (selections: readonly ModelSelection[], scope: "model" | "credits", resetsAt?: number): void => {
     const at = now(), named = resetsAt !== undefined && resetsAt > at ? resetsAt : undefined;
-    heldModels.set(modelKey(selection), { until: Math.min(named ?? at + UNNAMED_LIMIT_MS, at + MODEL_HOLD_MS), ...(named ? { resetsAt: named } : {}), scope });
+    // A group whose ids all ran out is over: only a group a sibling still holds keeps its refusal, so this refusal is a
+    // new stretch and no id of the old one frees it.
+    prune();
+    const before = selections.map((selection) => {
+      const kept = heldModels.get(modelKey(selection));
+      return { selection, held: kept && kept.until > at ? kept : undefined, refusal: kept?.refusal };
+    });
+    // A later refusal of an id this stretch held keeps that id's refusal, so the ids it held still free together.
+    const refusal = before.find((one) => one.refusal !== undefined)?.refusal ?? randomUUID();
+    for (const { selection, held } of before) {
+      // A refusal that names no reset never shortens one an earlier refusal named: only a guessed hold replaces a guess. It
+      // does hold the model again from now, since this refusal says the model is still limited.
+      if (!named && held?.resetsAt !== undefined) {
+        heldModels.set(modelKey(selection), { until: Math.max(held.until, Math.min(held.resetsAt, at + UNNAMED_LIMIT_MS)), resetsAt: held.resetsAt, scope, refusal });
+        continue;
+      }
+      heldModels.set(modelKey(selection), { until: Math.min(named ?? at + UNNAMED_LIMIT_MS, at + MODEL_HOLD_MS), ...(named ? { resetsAt: named } : {}), scope, refusal });
+    }
     save();
   };
+
+  const holdModel = (selection: ModelSelection, scope: "model" | "credits", resetsAt?: number): void => holdModels([selection], scope, resetsAt);
 
   /** A new turn on this AI goes to another one: it refused a sign-in within the re-check interval, or its status says
    * it is still signed out. */
@@ -154,49 +229,78 @@ export function createLimitTakeover(deps: LimitTakeoverDeps) {
   };
 
   /** The AI is signed in again, or a turn on it worked: every bot's next turn may use it, and its next sign-out is told. */
-  const signedIn = (instanceId: string): void => {
-    if (!signedOut.delete(instanceId)) return;
+  const signedIn = (instanceId: string, checkedSince?: number): boolean => {
+    const heldAt = signedOut.get(instanceId);
+    if (checkedSince !== undefined && heldAt !== undefined && heldAt >= checkedSince) return false;
+    if (!signedOut.delete(instanceId)) return true;
     save();
     notices.endedEverywhere(signedOutKey(instanceId));
+    return true;
   };
 
-  const usable = (engines: TakeoverEngine[], current: TakeoverEngine, selection: ModelSelection, scope: TakeoverScope, approval?: ApprovalMode): boolean => {
+  const notReady = (engine: TakeoverEngine): string => engine.enabled === false ? "switched off"
+    : engine.snapshot.state !== "available" ? engine.snapshot.reason ?? "unavailable"
+    : deps.context.refusal?.(engine) ?? (statusSignedOut(engine) ? "signed out" : "not ready");
+
+  const skipped = (engines: TakeoverEngine[], current: TakeoverEngine, selection: ModelSelection, scope: TakeoverScope, approval?: ApprovalMode): Omit<SkippedBackup, "selection"> | null => {
     const engine = engines.find((candidate) => candidate.instanceId === selection.instanceId);
-    if (!engine || !readyToRun(engine, deps.context) || deps.blockedUntil(engine.instanceId, selection.model) !== null || modelHeld(selection) !== null) return false;
+    if (!engine) return { why: "not-configured" };
+    if (!readyToRun(engine, deps.context)) return { why: "not-ready", detail: notReady(engine) };
+    if (deps.blockedUntil(engine.instanceId, selection.model) !== null) return { why: "limited" };
+    if (modelHeld(selection) !== null) return { why: "model-held" };
     if (engine.instanceId !== current.instanceId) {
-      if (signedOutHeld(engine.instanceId)) return false;
+      if (signedOutHeld(engine.instanceId)) return { why: "signed-out" };
       // Another sign-in to the same plan never carries a limit (that rotates accounts); it may stand in for one signed out.
-      if (scope !== "signed-out" && !limitBackupAllowed(current, engine, deps.configs()[engine.instanceId])) return false;
+      if (scope !== "signed-out" && !limitBackupAllowed(current, engine, deps.configs()[engine.instanceId], deps.configs()[current.instanceId])) return { why: "same-plan" };
       // The same rule as switching by hand: a level the other AI has no such mode for needs the person first.
-      if (approval && modelSwitchNeedsAsk(approval, current.driverKind, engine.driverKind)) return false;
+      if (approval && modelSwitchNeedsAsk(approval, current.driverKind, engine.driverKind)) return { why: "needs-approval" };
     }
-    if (recoveryCapabilityError(current, engine)) return false;
-    return engine.models.default === selection.model || engine.models.options.some((model) => model.id === selection.model);
+    const missing = recoveryCapabilityError(current, engine);
+    if (missing) return { why: "missing-capability", detail: missing };
+    return engine.models.default === selection.model || engine.models.options.some((model) => model.id === selection.model) ? null : { why: "unknown-model" };
   };
 
-  /** The AIs that may carry on while `from` is limited or signed out, best first: for one model's limit the same AI's own
-   * default model, then the backups the person chose, then (for a limit) the AI MausBot would pick for a new bot among
-   * the rest that draw on a plan. One that bills each use spends the person's money, so it carries on only as a backup
-   * they chose; a signed-out AI's turns go only to a backup they chose. `approval`: the thread's level, when known. */
-  function backups(botId: string, from: ModelSelection, scope: TakeoverScope = "engine", approval?: ApprovalMode): ModelSelection[] {
+  /** The AIs that may carry on while `from` is limited or signed out, best first: the backups the person chose, in their
+   * order, then for one model's limit or its credits the same AI's own default model, so the person's explicit picks are
+   * never overridden. A bot with no backup chosen gets
+   * none, and no other AI is picked for it: with none usable the bot waits for the reset or a sign-in. `approval`: the thread's
+   * level, when known. `chosen`: the backups to weigh instead of the bot's and the installation's. `skipped`: each backup
+   * left out, and why. */
+  function weighBackups(botId: string, from: ModelSelection, scope: TakeoverScope = "engine", approval?: ApprovalMode, chosen?: readonly ModelSelection[]): { backups: ModelSelection[]; skipped: SkippedBackup[] } {
     const engines = deps.engines();
     const current = engines.find((engine) => engine.instanceId === from.instanceId);
-    if (!current) return [];
+    if (!current) return { backups: [], skipped: [] };
     const out: ModelSelection[] = [];
-    const add = (selection: ModelSelection) => {
-      if (selection.instanceId === from.instanceId && (scope === "engine" || scope === "signed-out" || selection.model === from.model)) return;
-      if (out.some((known) => known.instanceId === selection.instanceId && known.model === selection.model)) return;
-      if (usable(engines, current, selection, scope, approval)) out.push({ instanceId: selection.instanceId, model: selection.model });
+    const left: SkippedBackup[] = [];
+    const add = (chosenPick: ModelSelection) => {
+      const pick = withOfferedReasoning(chosenPick, engines.find((engine) => engine.instanceId === chosenPick.instanceId));
+      if (pick.instanceId === from.instanceId && pick.model === from.model) return;
+      if ([...out, ...left.map((one) => one.selection)].some((known) => known.instanceId === pick.instanceId && known.model === pick.model)) return;
+      if (pick.instanceId === from.instanceId && (scope === "engine" || scope === "signed-out")) {
+        left.push({ selection: pick, why: scope === "signed-out" ? "signed-out" : "limited" });
+        return;
+      }
+      const why = skipped(engines, current, pick, scope, approval);
+      if (why) left.push({ selection: pick, ...why });
+      else out.push(pick);
     };
-    if (scope === "model" || scope === "credits") add({ instanceId: current.instanceId, model: current.models.default });
-    for (const selection of scope === "signed-out" ? deps.signedOutChosen?.(botId) ?? deps.chosen(botId) : deps.chosen(botId)) add(selection);
-    if (scope === "signed-out") return out;
-    const others = engines.filter((engine) => engine.instanceId !== from.instanceId && engine.access !== "api" && !billsEachUse(deps.configs()[engine.instanceId])
-      && usable(engines, current, { instanceId: engine.instanceId, model: engine.models.default }, scope, approval));
-    const pick = selectDefaultModelSelection(others, undefined, deps.context);
-    if (pick.instanceId && pick.model) add(pick);
-    return out;
+    const picked = chosen ?? deps.chosen(botId);
+    for (const selection of chosen ?? (scope === "signed-out" ? deps.signedOutChosen?.(botId) ?? picked : picked)) add(selection);
+    // The same AI's own default model may carry on for one model's limit or its credits, but only after the backups the person chose, in their order.
+    if ((scope === "model" || scope === "credits") && picked.length) add({ instanceId: current.instanceId, model: current.models.default });
+    return { backups: out, skipped: left };
   }
+
+  function backups(botId: string, from: ModelSelection, scope: TakeoverScope = "engine", approval?: ApprovalMode, chosen?: readonly ModelSelection[]): ModelSelection[] {
+    return weighBackups(botId, from, scope, approval, chosen).backups;
+  }
+
+  const passedOver = (bot: Bot, from: ModelSelection, scope: TakeoverScope, left: readonly SkippedBackup[]): void => {
+    for (const { selection, why, detail } of left) {
+      // A status reason or a refusal may carry an engine's address with its credential in it.
+      (deps.log ?? console.warn)(redactSecretsInText(`limit takeover: ${bot.name} (${bot.id}) on ${from.instanceId}/${from.model} (${scope}) passed over backup ${selection.instanceId}/${selection.model}: ${why}${detail ? ` (${detail})` : ""}`));
+    }
+  };
 
   const label = (selection: ModelSelection, from: ModelSelection) => (selection.instanceId === from.instanceId
     ? `${deps.engineName(selection.instanceId)} ${selection.model}` : deps.engineName(selection.instanceId));
@@ -205,16 +309,19 @@ export function createLimitTakeover(deps: LimitTakeoverDeps) {
     ? `${deps.engineName(from.instanceId)} ${from.model}` : deps.engineName(from.instanceId));
 
   /** Once for this stretch of `from`'s limit or sign-out, and for a sign-out again every SIGNED_OUT_REPEAT_MS: which AI carries
-   * on for `bot` meanwhile, or that it waits. The words told, or null when there is nothing to say now. */
+   * on for `bot` meanwhile, or that it waits. The words told, or null when there is nothing to say now.
+   * Security invariant: on a team it never names the other bots that wait, which its reader may not know of; the stopped
+   * turn's own line says what a person there can do. */
   const tell = (bot: Bot, from: ModelSelection, facts: { resetsAt?: number; scope?: TakeoverScope; backup?: ModelSelection }): string | null => {
     const scope = facts.scope ?? "engine";
     const signOut = scope === "signed-out";
+    if (signOut && deps.team && !facts.backup) return null;
     const first = notices.first(bot.id, limitedKey(from, scope), signOut ? now() + SIGNED_OUT_STRETCH_MS : facts.resetsAt);
     const scheduled = signOut && notices.due(EVERY_BOT, limitedKey(from, scope), SIGNED_OUT_REPEAT_MS);
     if (!first && !scheduled) return null;
     const backup = facts.backup ? { backup: label(facts.backup, from) } : {};
     const stuck = signOut && !facts.backup ? (deps.botsOn?.(from.instanceId) ?? []).filter((one) => backups(one.id, one.modelSelection, "signed-out", approvalModeFor(one)).length === 0).map((one) => one.name) : [];
-    const text = signOut ? signedOutNoticeText({ engine: refusedName(from, scope), bot: bot.name, where: deps.where ?? "on this computer", ...backup, ...(stuck.length ? { stuck } : {}) })
+    const text = signOut ? signedOutNoticeText({ engine: refusedName(from, scope), bot: bot.name, where: deps.where ?? "on this computer", cloud: deps.cloud === true, ...(deps.team ? { team: deps.team } : {}), ...backup, ...(stuck.length ? { stuck } : {}) })
       : limitNoticeText({ engine: refusedName(from, scope), bot: bot.name, ...(facts.resetsAt ? { resetsAt: facts.resetsAt } : {}), ...(scope === "credits" ? { credits: true } : {}), ...backup });
     deps.tell(bot, text);
     return text;
@@ -222,26 +329,77 @@ export function createLimitTakeover(deps: LimitTakeoverDeps) {
 
   /** A conversation of `botId` moved from `from` to `to` because `from` was limited or signed out; it goes back once
    * that ends. */
-  const moved = (botId: string, threadId: string, from: ModelSelection, to: ModelSelection, resetsAt?: number, scope?: TakeoverScope): void => {
-    deps.record({ botId, threadId, from, to, resetsAt: resetsAt ?? null, at: now(), ...(scope === "signed-out" ? { why: "signed-out" as const } : {}) });
+  const moved = (botId: string, threadId: string, from: ModelSelection, to: ModelSelection, resetsAt?: number, scope?: TakeoverScope, restoreTo = from): void => {
+    const held = restoreTo.instanceId === from.instanceId && restoreTo.model === from.model ? undefined : from;
+    deps.record({ botId, threadId, from: restoreTo, ...(held ? { held } : {}), to, resetsAt: resetsAt ?? null, at: now(), ...(scope === "signed-out" ? { why: "signed-out" as const } : {}),
+      ...(scope === "engine" && deps.meterOnly?.(from.instanceId, from.model) ? { meter: true as const } : {}) });
   };
 
   /** A turn on `selection` worked for this bot: its engine's next limit is a new stretch, and it is plainly signed in. */
   const worked = (botId: string, selection: ModelSelection): void => {
+    const key = modelKey(selection);
+    const freed = heldModels.get(key);
+    // One refusal holds every id of one allowance, so the turn that works frees the ids that refusal wrote: another
+    // model's own hold stays, even one that names the same reset.
+    const released = new Set([key]);
+    if (freed) for (const [held, hold] of heldModels) if (hold.refusal === freed.refusal) released.add(held);
+    // The wait each freed id named, so a conversation moved off it goes back at its next turn instead of waiting it out.
+    const waits = new Set<{ id: string; wait: number }>();
+    let ended = false;
+    for (const id of released) {
+      const hold = heldModels.get(id);
+      if (!hold) continue;
+      waits.add({ id, wait: hold.resetsAt ?? hold.until });
+      heldModels.delete(id);
+      ended = true;
+    }
+    if (ended) save();
+    for (const { id, wait } of waits) {
+      const freed = selectionOfKey(id);
+      deps.released?.(freed.instanceId, freed.model, wait);
+    }
+    // The notice and incident marks of every id freed, so a refusal of one of them later is a new stretch, told again.
     for (const who of [botId, incidentKey(botId)]) {
       notices.ended(who, selection.instanceId);
-      notices.ended(who, modelKey(selection));
+      for (const id of released) notices.ended(who, id);
     }
-    if (heldModels.delete(modelKey(selection))) save();
     signedIn(selection.instanceId);
   };
 
+  function holdOn(selection: ModelSelection): { scope: TakeoverScope; resetsAt?: number } | null {
+    const engineUntil = deps.blockedUntil(selection.instanceId, selection.model);
+    const model = engineUntil === null ? modelHeld(selection) : null;
+    const scope: TakeoverScope | null = engineUntil !== null ? deps.holdScope?.(selection.instanceId, selection.model) ?? "engine"
+      : model ? model.scope : signedOutHeld(selection.instanceId) ? "signed-out" : null;
+    if (!scope) return null;
+    const resetsAt = scope === "signed-out" ? undefined
+      : scope === "engine" || !model ? deps.resetAt?.(selection.instanceId, selection.model) ?? undefined
+      : model.resetsAt;
+    return { scope, ...(resetsAt && resetsAt > now() ? { resetsAt } : {}) };
+  }
+
+  function heldAtStart(bot: ThreadBot, selection: ModelSelection, recovering = false, chosen?: readonly ModelSelection[]): { scope: TakeoverScope; resetsAt?: number } | null {
+    const held = holdOn(selection);
+    if (!held) return null;
+    const carries = (deps.enabled?.() ?? true) && backups(bot.id, selection, held.scope, approvalModeFor(bot), chosen).length > 0;
+    return carries || (recovering && held.scope !== "signed-out") ? held : null;
+  }
+
+  function carryOnRows(bot: Bot, from: ModelSelection, to: ModelSelection, facts: { scope: TakeoverScope; resetsAt?: number }): CarriedOnRow[] {
+    const told = tell(bot, from, { ...facts, backup: to });
+    const line = facts.scope === "signed-out" ? signedOutLine(refusedName(from, facts.scope), label(to, from))
+      : failoverLine(refusedName(from, facts.scope), label(to, from), facts.resetsAt);
+    return [{ name: `recovery: ${line}`, ok: true, ...(facts.scope === "signed-out" ? { nameCode: "chat.notice.failoverSignedOut", nameParams: { from: refusedName(from, facts.scope), to: label(to, from) } } : {}) }, ...(told && facts.scope === "signed-out" ? [{ name: `notice: ${told}`, ok: true, setup: true }] : [])];
+  }
+
   return {
     backups,
+    weighBackups,
+    passedOver,
     /** This model alone, held by its own limit; null when it is not. */
     modelHeld,
     /** This model's own limit refused a turn: it is held until the reset the limit named, an hour when it named none,
-     * and at most MODEL_HOLD_MS. */
+     * and at most MODEL_HOLD_MS. A later refusal that names no reset keeps that reset and holds it an hour more from then. */
     holdModel,
     /** The AI refused a turn because it is signed out. */
     noteSignedOut,
@@ -252,15 +410,14 @@ export function createLimitTakeover(deps: LimitTakeoverDeps) {
     /** Before a turn on `selection`: what holds that AI, when another AI can take the turn instead, so it starts there
      * with no refused turn first. Null when nothing holds it, or when nothing could carry on and the AI is tried as
      * usual. `recovering`: Automatic recovery has backups of its own for a limit. */
-    heldAtStart(bot: ThreadBot, selection: ModelSelection, recovering = false): { scope: TakeoverScope; resetsAt?: number } | null {
-      const engineUntil = deps.blockedUntil(selection.instanceId, selection.model);
-      const model = engineUntil === null ? modelHeld(selection) : null;
-      const scope: TakeoverScope | null = engineUntil !== null ? "engine" : model ? model.scope : signedOutHeld(selection.instanceId) ? "signed-out" : null;
-      if (!scope) return null;
-      const carries = (deps.enabled?.() ?? true) && backups(bot.id, selection, scope, approvalModeFor(bot)).length > 0;
-      if (!carries && !(recovering && scope !== "signed-out")) return null;
-      const resetsAt = scope === "engine" ? deps.resetAt?.(selection.instanceId, selection.model) ?? undefined : model?.resetsAt;
-      return { scope, ...(resetsAt && resetsAt > now() ? { resetsAt } : {}) };
+    heldAtStart,
+    routineBackup(bot: ThreadBot & { modelSelection: ModelSelection }, scope: TakeoverScope, options: { ownSubscription: boolean; startupRecovery: boolean }): boolean {
+      if (scope === "signed-out") return (deps.enabled?.() ?? true)
+        ? backups(bot.id, bot.modelSelection, scope, approvalModeFor(bot)).length > 0
+        : options.startupRecovery;
+      if (options.ownSubscription) return false;
+      const held = heldAtStart(bot, bot.modelSelection, !(deps.enabled?.() ?? true) && options.startupRecovery);
+      return held !== null && held.scope !== "signed-out";
     },
     /** Every runtime event of a bot's thread, with the model its turn ran on: a model's own limit holds that model, a
      * refused sign-in holds the AI, and a turn that works ends what held it. */
@@ -270,9 +427,11 @@ export function createLimitTakeover(deps: LimitTakeoverDeps) {
       if (said !== undefined) setupSaid.delete(event.threadId);
       if (!selection) return;
       if (event.type === "runtime.error" && (event.limit === "model" || event.limit === "credits")) {
-        for (const model of event.limitModels?.length ? event.limitModels : [selection.model]) holdModel({ ...selection, model }, event.limit, event.limitResetsAt);
+        const held = event.limitModels?.length ? event.limitModels : [selection.model];
+        holdModels(held.map((model) => ({ ...selection, model })), event.limit, event.limitResetsAt);
       }
-      else if (event.type === "turn.completed" && event.ok) worked(botId, selection);
+      // ACP answers a stopped prompt as a completed turn, so only a turn that was not stopped says the model works.
+      else if (event.type === "turn.completed" && event.ok && event.stopReason !== "cancelled") worked(botId, selection);
       else if (event.type === "turn.completed" && signedOutStop(event.stopReason, said)) noteSignedOut(selection.instanceId);
     },
     tell,
@@ -280,13 +439,22 @@ export function createLimitTakeover(deps: LimitTakeoverDeps) {
     /** A turn refused at its start (a limit, or a sign-out) runs on `to` now: the conversation goes back once that ends,
      * the person hears it once, and these are the rows its conversation shows: one line, and for a sign-out told here,
      * the notice whose Sign in fixes it. */
-    carriedOn(bot: Bot, threadId: string, from: ModelSelection, to: ModelSelection, facts: { scope: TakeoverScope; resetsAt?: number }): CarriedOnRow[] {
-      moved(bot.id, threadId, from, to, facts.resetsAt, facts.scope);
-      const told = tell(bot, from, { ...facts, backup: to });
-      const line = facts.scope === "signed-out" ? signedOutLine(refusedName(from, facts.scope), label(to, from))
-        : failoverLine(refusedName(from, facts.scope), label(to, from), facts.resetsAt);
-      return [{ name: `recovery: ${line}`, ok: true, ...(facts.scope === "signed-out" ? { nameCode: "chat.notice.failoverSignedOut", nameParams: { from: refusedName(from, facts.scope), to: label(to, from) } } : {}) }, ...(told && facts.scope === "signed-out" ? [{ name: `notice: ${told}`, ok: true, setup: true }] : [])];
+    carriedOn(bot: Bot, threadId: string, from: ModelSelection, to: ModelSelection, facts: { scope: TakeoverScope; resetsAt?: number; restoreTo?: ModelSelection }): CarriedOnRow[] {
+      moved(bot.id, threadId, from, to, facts.resetsAt, facts.scope, facts.restoreTo);
+      return carryOnRows(bot, from, to, facts);
     },
+    /** Before a turn on `selection`: when what holds that AI is already known and one of `chosen` can take the turn, that
+     * backup and what held it; the backups passed over are logged. Null when the turn goes to `selection` as usual. */
+    takeoverAtStart(bot: ThreadBot, selection: ModelSelection, chosen: readonly ModelSelection[]): { to: ModelSelection; scope: TakeoverScope; resetsAt?: number } | null {
+      const held = holdOn(selection);
+      if (!held || !(deps.enabled?.() ?? true)) return null;
+      const { backups: usable, skipped } = weighBackups(bot.id, selection, held.scope, approvalModeFor(bot), chosen);
+      passedOver(bot, selection, held.scope, skipped);
+      return usable[0] ? { to: usable[0], ...held } : null;
+    },
+    /** A turn of a room that runs on `to` while `from` is held: the person hears it once, and these are the rows the room
+     * shows. Nothing is recorded to go back, since the member's own AI is tried again on its next turn. */
+    carryOnRows,
     /** True once per bot for each stretch of this limit or sign-out: the one incident its Chief is told about, not one per
      * refused turn. */
     firstIncident(botId: string, from: ModelSelection, scope: TakeoverScope = "engine", resetsAt?: number): boolean {

@@ -54,6 +54,9 @@ export function writeFileAtomic(path: string, data: string | Uint8Array, options
   timeBlocking("saves", () => writeWhole(path, data, options));
 }
 
+/** writeWhole's temp file, `<file>.<pid>.<uuid>.tmp`, exactly; nothing else is ever taken for one. */
+export const ATOMIC_TEMP = /^(.+)\.([1-9]\d{0,9})\.[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.tmp$/;
+
 function writeWhole(path: string, data: string | Uint8Array, options: AtomicWriteOptions): void {
   const tmp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   let fd: number | null = null;
@@ -135,7 +138,14 @@ export class OwnedFile {
 
   write(text: string): boolean {
     if (text === this.last) return false;
-    writeFileAtomic(this.path, text, this.options);
+    try {
+      writeFileAtomic(this.path, text, this.options);
+    } catch (error) {
+      // A write can fail after its rename took effect (a fault just after it): the disk may hold this text or the last,
+      // and the caller puts memory back. Nothing is known now, so the next save writes whatever its text is.
+      this.last = undefined;
+      throw error;
+    }
     this.last = text;
     return true;
   }

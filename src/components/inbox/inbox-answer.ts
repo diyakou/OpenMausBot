@@ -3,6 +3,7 @@ import type { InboxRow } from "../../../shared/inbox";
 import { personWait, type PersonWaitKind } from "../../../shared/person-wait";
 import type { Message } from "@/state/store";
 import { t } from "@/lib/i18n";
+import { plainPreviewText } from "@/lib/plain-preview";
 import { cardQuestions } from "../QuestionCard";
 import { accessRequestWords } from "../bot-access/access-card";
 import { senderLabel, subjectOf, textOf } from "./inbox-view";
@@ -52,7 +53,7 @@ export function choicesLine(row: InboxRow): string | null {
   }).join(" / ");
 }
 
-const firstLine = (text: string) => text.split("\n").map((line) => line.replace(/^[#>*\-\s]+/, "").trim()).find(Boolean) ?? "";
+const firstLine = (text: string) => text.split("\n").map((line) => plainPreviewText(line.replace(/^[#>*\-\s]+/, "")).trim()).find(Boolean) ?? "";
 
 /** What a line is about, in a few words: a question's short header or its first line, what an approval asks for, the
  * password or site asked for, else the first line of what it says. */
@@ -67,14 +68,6 @@ export function headlineOf(row: InboxRow): string {
     return firstLine(row.card?.subtitle || row.card?.title || row.text) || subjectOf(row);
   }
   return firstLine(textOf(row)) || subjectOf(row);
-}
-
-/** The muted line under the headline when there is more to say and no choices to show. */
-export function snippetOf(row: InboxRow): string | null {
-  const text = textOf(row).replace(/\s+/g, " ").trim();
-  const headline = headlineOf(row);
-  if (!text || text === headline) return null;
-  return text.startsWith(headline) ? text.slice(headline.length).trim() || null : text;
 }
 
 /** The search box keeps a line whose sender, conversation, headline, words or choices hold every word typed. */

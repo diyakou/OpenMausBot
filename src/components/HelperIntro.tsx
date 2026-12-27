@@ -2,10 +2,13 @@ import { X } from "lucide-react";
 
 import { t } from "@/lib/i18n";
 import { useAdvancedMode } from "@/lib/interface-mode";
+import { useTeamShell } from "@/lib/team-shell";
 import type { LocaleKey } from "@/locales";
-import { useStore, type Message } from "@/state/store";
+import type { Message } from "@/state/store";
+import { sameFields, useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { HelperSetup } from "./HelperSetup";
 import { SimpleHelperIntro } from "./SimpleHelperIntro";
+import { TeamIntro } from "./team/TeamIntro";
 
 export const HELPER_ASK_KEYS: readonly LocaleKey[] = [
   "helperIntro.ask.overview", "helperIntro.ask.inbox", "helperIntro.ask.routine", "helperIntro.ask.howto",
@@ -23,16 +26,21 @@ interface IntroProps {
 
 /** MausBot's first message: Simple mode's few short bubbles and follow-up, or Advanced mode's one bubble with asks. */
 export function HelperIntro(props: IntroProps) {
-  return useAdvancedMode() ? <AdvancedHelperIntro {...props} /> : <SimpleHelperIntro {...props} />;
+  const shell = useTeamShell(), advanced = useAdvancedMode();
+  if (shell) return <TeamIntro botId={props.botId} messageId={props.message.id} answered={props.answered} />;
+  return advanced ? <AdvancedHelperIntro {...props} /> : <SimpleHelperIntro {...props} />;
 }
 
 /** Advanced mode's intro, in the viewer's language. Its asks go once one is tapped, it is dismissed, or the person writes
  * anything after it. */
 function AdvancedHelperIntro({ botId, threadId, message, answered }: IntroProps) {
-  const { state, dispatch } = useStore();
-  const bot = state.bots.find((candidate) => candidate.id === botId);
+  const { bot, teamName } = useStoreSelector((s) => ({
+    bot: s.bots.find((candidate) => candidate.id === botId),
+    teamName: s.config?.team?.name,
+  }), sameFields);
+  const dispatch = useStoreDispatch();
   const name = bot?.name ?? "MausBot";
-  const team = bot?.defaultBot?.person ? state.config?.team?.name : undefined;
+  const team = bot?.defaultBot?.person ? teamName : undefined;
   const ask = (key: LocaleKey) => dispatch({ type: "answerCard", botId, threadId, messageId: message.id, answer: t(key) });
   return (
     <div data-helper-intro={message.id} className="flex w-full flex-col items-start gap-2">

@@ -156,6 +156,20 @@ describe("Who responds", () => {
     expect($('[data-panel-choice="auto"]')?.textContent).toBe("Let MausBot chooseThe decision model is off, so plain messages go to Paperwork; @mentions override this");
     expect($('[data-panel-choice="auto"]')?.getAttribute("aria-checked")).toBe("true");
   });
+
+  it("sets how many turns each member takes, one by default", async () => {
+    render(room());
+    click($('[data-panel-page="responder"]'));
+    await settle();
+    const pressed = () => [...document.querySelectorAll("[data-panel-turns]")].filter((button) => button.getAttribute("aria-pressed") === "true").map((button) => button.textContent);
+    expect([...document.querySelectorAll("[data-panel-turns]")].map((button) => button.textContent)).toEqual(["1", "2", "3", "4", "5"]);
+    expect(pressed()).toEqual(["1"]);
+    click($('[data-panel-turns="1"]'));
+    click($('[data-panel-turns="3"]'));
+    expect(patches()).toEqual([{ type: "patchGroup", groupId: "desk", patch: { turnsPerMember: 3 } }]);
+    render(room({ turnsPerMember: 3 }));
+    expect(pressed()).toEqual(["3"]);
+  });
 });
 
 describe("Working folder", () => {
@@ -165,7 +179,11 @@ describe("Working folder", () => {
     await settle();
     expect(page()).toBe("folder");
     expect($("[data-room-working-folder]")).not.toBeNull();
-    expect($('[data-panel-page-view="folder"] h3')?.textContent).toBe("Working folder");
+    expect($("[data-panel-page-header] h3")?.textContent).toBe("Working folder");
+    expect($("[data-panel-page-header] [data-testid=\"room-more\"]")).not.toBeNull();
+    expect($('[data-panel-page-header] [aria-label="Close settings"]')).not.toBeNull();
+    expect($('[data-panel-page-view="folder"] h3')).toBeNull();
+    expect(document.querySelectorAll("[data-testid=\"room-more\"]")).toHaveLength(1);
   });
 });
 
@@ -207,6 +225,45 @@ describe("Instructions", () => {
     expect(field()).toBeNull();
     expect(patches()).toEqual([]);
     expect(seen.open).toBe("desk");
+  });
+
+  it("ignores IME Cmd/Ctrl+Enter and Escape and keeps composing Escape from closing the panel", async () => {
+    const documentKeydown = vi.fn();
+    document.addEventListener("keydown", documentKeydown);
+    try {
+      render(room());
+      click($('[data-panel-edit="instructions"]'));
+      type(field()!, "Composing draft");
+
+      const pressComposing = (key: string, init: KeyboardEventInit & { keyCode?: number }) => {
+        const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, ...init });
+        if (init.keyCode !== undefined) {
+          Object.defineProperty(event, "keyCode", { value: init.keyCode });
+        }
+        flushSync(() => field()!.dispatchEvent(event));
+        return event;
+      };
+
+      expect(pressComposing("Enter", { metaKey: true, isComposing: true }).defaultPrevented).toBe(false);
+      expect(pressComposing("Enter", { ctrlKey: true, keyCode: 229 }).defaultPrevented).toBe(false);
+      expect(pressComposing("Escape", { isComposing: true }).defaultPrevented).toBe(false);
+      expect(pressComposing("Escape", { keyCode: 229 }).defaultPrevented).toBe(false);
+
+      expect(field()?.value).toBe("Composing draft");
+      expect(seen.open).toBe("desk");
+      expect(patches()).toEqual([]);
+      expect(documentKeydown).toHaveBeenCalledTimes(2);
+
+      const plainEscape = press(field(), "Escape");
+      await settle();
+      expect(plainEscape.defaultPrevented).toBe(true);
+      expect(field()).toBeNull();
+      expect(seen.open).toBe("desk");
+      expect(patches()).toEqual([]);
+      expect(document.activeElement?.getAttribute("data-panel-edit")).toBe("instructions");
+    } finally {
+      document.removeEventListener("keydown", documentKeydown);
+    }
   });
 });
 

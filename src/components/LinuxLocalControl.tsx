@@ -11,7 +11,9 @@ import {
 
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
+import { pageOnRemoteServer } from "@/lib/local-computer";
 import { useDesktopCapabilities } from "./DesktopCapabilities";
+import { serverFetch } from "@/lib/relay-server";
 
 const LINUX_GUIDE_URL =
   "https://github.com/milind-soni/OpenMausBot/blob/main/docs/linux-desktop.md#enable-local-control";
@@ -25,11 +27,14 @@ export function LinuxLocalControl() {
   const [pending, setPending] = useState<"enable" | "disable" | "retry" | null>(null);
   const [error, setError] = useState<string | { key: "computer.linux.stopFailed" } | null>(null);
 
-  if (capabilities.host.platform !== "linux") return null;
+  if (capabilities.host.platform !== "linux" || pageOnRemoteServer(capabilities)) return null;
   const busy = pending !== null || local.status === "checking" || local.status === "starting";
   const ready = local.available;
   const waylandSafetyBlocked = local.reasonCode === "linux-wayland-seat-safety-blocked";
+  // Fedora's GNOME and other desktops that aren't Ubuntu may offer no Xorg session to switch to.
+  const otherWaylandDesktop = waylandSafetyBlocked && local.ubuntuDesktop === false;
   const pluginRequired = local.reasonCode === "linux-hyprland-plugin-required";
+  const pluginAbi = local.reasonCode === "linux-hyprland-plugin-abi";
   const hyprland = local.compositor === "hyprland";
   const wayland = capabilities.host.session === "wayland";
   const bundledDriver = local.driverSource === "bundled";
@@ -40,7 +45,7 @@ export function LinuxLocalControl() {
     setError(null);
     try {
       if (action === "disable" || action === "retry") {
-        const response = await fetch("/api/local-computer/interrupt", { method: "POST" });
+        const response = await serverFetch("/api/local-computer/interrupt", { method: "POST" });
         if (!response.ok) {
           setError({ key: "computer.linux.stopFailed" });
           return;
@@ -73,7 +78,7 @@ export function LinuxLocalControl() {
             "shrink-0 rounded-full px-2 py-1 text-[10px] font-medium",
             ready
               ? "bg-success/10 text-success"
-              : waylandSafetyBlocked
+              : waylandSafetyBlocked || pluginAbi
                 ? "bg-danger/10 text-danger"
                 : pluginRequired
                   ? "bg-warning/10 text-warning"
@@ -86,7 +91,9 @@ export function LinuxLocalControl() {
             ? t("computer.linux.ready")
             : waylandSafetyBlocked
               ? t("computer.linux.waylandBadge")
-              : pluginRequired
+              : pluginAbi
+                ? t("computer.linux.pluginAbiBadge")
+                : pluginRequired
                 ? t("computer.linux.pluginBadge")
                 : local.enabled
                 ? t("vm.state.attention")
@@ -98,11 +105,22 @@ export function LinuxLocalControl() {
         <div className="mt-3 rounded-lg border border-danger/20 bg-danger/5 p-3">
           <div className="flex gap-2 text-[12px] leading-relaxed text-ink-secondary">
             <AlertTriangle size={15} className="mt-0.5 shrink-0 text-danger" />
-            <span>
-              {t("computer.linux.waylandBefore")}{" "}
-              <strong className="font-medium text-ink">{t("computer.linux.waylandXorg")}</strong>
-              {" "}{t("computer.linux.waylandAfter")}
-            </span>
+            {otherWaylandDesktop ? (
+              <span>{t("computer.linux.waylandOtherDesktop")}</span>
+            ) : (
+              <span>
+                {t("computer.linux.waylandBefore")}{" "}
+                <strong className="font-medium text-ink">{t("computer.linux.waylandXorg")}</strong>
+                {" "}{t("computer.linux.waylandAfter")}
+              </span>
+            )}
+          </div>
+        </div>
+      ) : pluginAbi ? (
+        <div className="mt-3 rounded-lg border border-danger/20 bg-danger/5 p-3" data-linux-hyprland-plugin-abi>
+          <div className="flex gap-2 text-[12px] leading-relaxed text-ink-secondary">
+            <AlertTriangle size={15} className="mt-0.5 shrink-0 text-danger" />
+            <span>{t("computer.linux.hyprlandPluginAbi")}</span>
           </div>
         </div>
       ) : pluginRequired ? (
@@ -159,7 +177,7 @@ export function LinuxLocalControl() {
       {error && <div className="mt-2 text-[12px] text-danger">{typeof error === "string" ? error : t(error.key)}</div>}
 
       {!waylandSafetyBlocked && <div className="mt-3 flex gap-2">
-        {pluginRequired ? (
+        {pluginRequired || pluginAbi ? (
           <button
             type="button"
             disabled={busy}

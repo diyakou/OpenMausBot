@@ -1,58 +1,83 @@
 ---
-title: Installation
-description: Install MausBot on macOS, Windows, or Ubuntu.
-icon: Download
+title: Install MausBot
+description: Download the app, open it, and connect an AI you already have.
 ---
 
-## Download a released build
+MausBot is a free app for Mac, Windows and Linux. Your bots also need an AI to think with: a plan you already pay for, such as Claude or ChatGPT, or a free model.
 
-Choose your computer below. Each link always downloads the latest published build.
+## Download the app
 
-| Platform | Recommended package | Notes |
-|---|---|---|
-| macOS Apple silicon | [Download `.dmg`](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot.dmg) | Signed and notarized. Drag to Applications. |
-| macOS Intel | [Download `.dmg`](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot-intel.dmg) | Signed and notarized. |
-| Windows x64 | [Download installer](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot-setup.exe) | Per-user installer; Windows signing is not yet available. |
-| Ubuntu 24.04 x64 | [Download `.deb`](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot-amd64.deb) · [AppImage](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot.AppImage) | The `.deb` is recommended; the AppImage is portable. |
+<Tabs items={['Mac', 'Windows', 'Linux']}>
+<Tab value="Mac">
 
-<Callout type="warn" title="Windows SmartScreen">
-  The Windows installer is not code-signed yet. Windows may show “Unknown publisher.” Verify that you downloaded it from the official OpenMausBot releases repository before choosing **More info → Run anyway**.
-</Callout>
+1. Download MausBot for [Apple silicon](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot.dmg) or [Intel](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot-intel.dmg).
+2. Open the file and drag OpenMausBot into Applications.
+3. Open it from Applications.
 
-## Install an agent CLI
+You need macOS 12 or later. To see which Mac you have, choose “About This Mac” in the Apple menu. “Chip” means Apple silicon, and “Processor” means Intel.
 
-MausBot needs at least one supported agent engine installed and signed in. Claude and Codex are the most common starting points.
-
-1. Install the CLI from its official provider.
-2. Run it once in a terminal and complete sign-in.
-3. Restart MausBot.
-4. Open the model picker. Available engines appear normally; unavailable engines explain what is missing.
-
-See [Agent engines](../providers/index.mdx) for the complete list and explicit path overrides.
-
-## Using MausBot at work
-
-If your company uses OpenMaus Admin, you can sign in with your organization to use the AI models it provides, alongside your own. It is optional. See [Use MausBot at work](./organisation.mdx).
-
-## Build from source
-
-Requirements: Node.js 24 or newer, pnpm 10.33.0, and at least one authenticated agent CLI.
+With Homebrew instead:
 
 ```bash
-git clone https://github.com/milind-soni/OpenMausBot.git
-cd OpenMausBot
-corepack enable
-pnpm install --frozen-lockfile
+brew tap milind-soni/openmausbot https://github.com/milind-soni/OpenMausBot.git
+brew install --cask milind-soni/openmausbot/openmausbot
 ```
 
-Run the harness, web UI, and Electron shell in separate terminals:
+</Tab>
+<Tab value="Windows">
+
+1. Download [the installer](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot-setup.exe) and open it.
+2. Windows warns about an unknown publisher, because the installer isn’t signed yet. If you used the link above, choose “More info”, then “Run anyway”.
+3. MausBot opens when it’s installed. Later, find OpenMausBot in the Start menu.
+
+You need 64-bit Windows 10 or later.
+
+</Tab>
+<Tab value="Linux">
+
+On Ubuntu 24.04, download [the `.deb` file](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot-amd64.deb), and run this in the folder you saved it to:
 
 ```bash
-pnpm dev:server
-pnpm dev
-pnpm dev:desktop
+sudo apt install ./OpenMausBot-amd64.deb
 ```
 
-## Where data lives
+Then open OpenMausBot from your apps.
 
-MausBot stores its application data under `~/.openmausbot`. Electron window and browser data use the normal per-platform application data directory.
+On Fedora, install [the `.rpm` file](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot-x86_64.rpm) with `sudo dnf install ./OpenMausBot-x86_64.rpm`. Elsewhere, download [the AppImage](https://github.com/milind-soni/OpenMausBot/releases/latest/download/OpenMausBot.AppImage), run `chmod +x OpenMausBot.AppImage`, and open it. You need a 64-bit Intel or AMD processor.
+
+</Tab>
+</Tabs>
+
+## Connect an AI
+
+If Claude Code, Codex or another AI already works on this computer, MausBot finds it and opens the chat. Otherwise it asks you to connect one.
+
+<Shot name="welcome" alt="Welcome to MausBot, with a button each for Claude, ChatGPT and OpenCode" />
+
+| If you have | Choose |
+|---|---|
+| A Claude or ChatGPT plan | Its button on this screen |
+| No plan | The OpenCode button. Its free models need no account. |
+| Grok, GitHub Copilot, Google or another account | **Other ways to connect** |
+| An API key, or a model on your own computer | **Other ways to connect** |
+
+You sign in on the AI’s own website, so MausBot never sees your password. For Claude, a Terminal window opens first and takes you there. When the AI answers a short test message, the chat opens and MausBot says hello.
+
+<Shot name="connect-ai" alt="Connect an AI: Claude, ChatGPT and OpenCode first, with the other AIs listed below" />
+
+[Choose an AI](/docs/providers) compares them all. To add another one later, open **Settings** → **AI**.
+
+## Bring what you already have
+
+- From Grok Bot: [move your bots, routines and chats](/docs/getting-started/move-from-grok-bot).
+- From Claude Code, Codex, Cursor and others: open **Settings** → **Import & export** → **From your AI apps**. It copies in their skills and tools, and leaves the tools switched off until you want them.
+
+## Keep it up to date
+
+On a Mac or Windows PC, MausBot updates itself when you are away and no bot is working. To update at once, or on Linux, click the blue arrow at the bottom of the sidebar, then **Restart to update**. Your bots and chats stay as they are.
+
+## Install it another way
+
+- [On a server](/docs/self-hosting), so your bots keep working when your laptop is closed.
+- [From a terminal](/docs/developers/cli), without the app.
+- [From the source code](/docs/developers/contributing).

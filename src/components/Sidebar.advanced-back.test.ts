@@ -4,7 +4,8 @@
 import { createElement } from "react";
 import { flushSync } from "react-dom";
 import { createRoot, type Root } from "react-dom/client";
-import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { closeEdges, setEdgePin } from "@/lib/edge-pull";
 import type { AppState, Bot, InstanceInfo, Task } from "@/state/store";
 
 vi.mock("./DesktopCapabilities", async (importOriginal) => ({
@@ -44,7 +45,9 @@ async function draw() {
   flushSync(() => root.render(createElement(BotEditorStore, { value, children: createElement(Sidebar, { open: true, onClose: () => {} }) })));
   await settle();
 }
-const expand = () => document.querySelector<HTMLButtonElement>(`button[aria-label="${t("task.expandNamed", { name: "Atlas" })}"]`);
+// Simple mode's hover list carries the same name as the tree's disclosure, so the tree's is the one that is not the list's.
+const expand = () => document.querySelector<HTMLButtonElement>(`button[aria-label="${t("task.expandNamed", { name: "Atlas" })}"]:not([data-bot-threads-fold])`);
+const peek = () => document.querySelector('[data-bot-threads-fold="atlas"]');
 const folder = () => document.querySelector('[data-sidebar-folder-row="taxes"]');
 
 beforeAll(() => {
@@ -58,6 +61,10 @@ afterAll(() => {
   root.unmount();
   vi.unstubAllGlobals();
 });
+
+// Simple on a desktop pulls the sidebar in from the window's edge; these draw it kept open.
+beforeEach(() => setEdgePin("left", true));
+afterEach(() => closeEdges());
 
 describe("thread folders after Advanced mode comes back", () => {
   it("shows a browser put back on Advanced its thread folders, threads being on by default", async () => {
@@ -76,8 +83,10 @@ describe("thread folders after Advanced mode comes back", () => {
     await draw();
     expect(folder()).toBeNull();
     expect(expand()).toBeNull();
+    expect(peek(), "the chevron unfolds the threads under the row instead").not.toBeNull();
     flushSync(() => setAdvancedMode(true));
     await draw();
+    expect(peek()).toBeNull();
     expect(folder()?.textContent).toContain("Taxes");
   });
 });

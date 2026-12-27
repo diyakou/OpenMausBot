@@ -1,6 +1,6 @@
 import { KeyRound, Loader2, RefreshCw } from "lucide-react";
 import { useState } from "react";
-import { useStore } from "@/state/store";
+import { useStoreActions, useStoreSelector } from "@/state/store-select";
 import { EngineGroupLabel } from "@/components/EngineGroupLabel";
 import { EngineSetup, installCommandFor } from "@/components/EngineSetup";
 import { HoushiarSetup } from "@/components/HoushiarSetup";
@@ -11,7 +11,8 @@ import { t } from "@/lib/i18n";
 import { productName } from "../lib/brand";
 
 export function NoEngines() {
-  const { state, refreshInstances } = useStore();
+  const instances = useStoreSelector((state) => state.instances);
+  const { refreshInstances } = useStoreActions();
   const remoteClient = window.ogb?.remoteClient?.active === true;
   const [rechecking, setRechecking] = useState(false);
   const recheck = async () => {
@@ -40,7 +41,8 @@ export function NoEngines() {
     );
   }
 
-  const engines = state.instances
+  const houshiar = instances.find((instance) => instance.instanceId === "houshiar");
+  const engines = (houshiar ? [] : instances)
     .filter((i) => i.install)
     .sort((a, b) => {
       const aCmd = installCommandFor(a.install) ? 0 : 1;
@@ -77,7 +79,7 @@ export function NoEngines() {
               <>
                 {subscription.length > 0 && <EngineGroupLabel className="px-1">{t("engines.cloud")}</EngineGroupLabel>}
                 {subscription.map(card)}
-                {api.length > 0 && window.ogb?.remoteClient?.active !== true && (
+                {houshiar && (
                   <div className="rounded-xl border border-hairline/40 bg-card p-3.5">
                     <div className="flex items-center gap-2 text-[14px] font-medium text-ink">
                       <KeyRound size={16} className="shrink-0 text-ink-secondary" />
@@ -88,6 +90,7 @@ export function NoEngines() {
                     </div>
                   </div>
                 )}
+                {api.map(card)}
                 {custom.length > 0 && <EngineGroupLabel className="px-1 pt-1">{t("engines.local")}</EngineGroupLabel>}
                 {custom.map(card)}
               </>

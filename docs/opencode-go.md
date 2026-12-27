@@ -54,6 +54,14 @@ successful catalog is used, followed by a small anonymous-model fallback.
 Before every prompt, ACP receives `session/set_config_option` with
 `configId: "model"` and the exact selected provider-qualified model ID.
 
+A turn also asks for its model when the session's own list lacks it. OpenCode
+goes on with a model the session already ran on and refuses one it no longer
+has; the chat then says that OpenCode can't use that model and offers
+**Switch model**. No other model takes its place, because that would bill a
+model nobody chose, or send the work to a free one, whose maker may use it to
+improve the model. Only one of OpenCode's own free models gives way when it is
+gone, to another of them, with a notice in the chat.
+
 A model OpenCode hides through a `whitelist` (or `blacklist`) under its
 provider in `opencode.json` is missing from the picker too; add its id to
 that list to see it.
@@ -69,15 +77,26 @@ restarts, and logs how many tools each server left out.
 Zen's free models have an allowance of their own, apart from any Go
 subscription on the same login. A free model that reaches it ("Free usage
 limit reached…") holds that login's free models, never the account: new turns
-can still run on its paid models, Go's included. A limit on the account's own
-allowance (a Go limit, or a monthly one) holds the whole account until its
-window resets, as with the other engines.
+can still run on its paid models, Go's included. A limit holds the provider it
+comes from — a Go limit holds the Go subscription's models, a limit on another
+provider's key holds that provider's models — and leaves the instance's other
+providers working until its window resets. Only a refusal that names no
+provider holds the whole account, as with the other engines.
 
 The limit card and the plan panel read Go's rolling, weekly and monthly
 windows from `opencode.ai/zen/go/v1/usage` with the key saved under Settings →
 API keys, or the login `opencode auth login` keeps in `auth.json`. An OpenCode
 2 install keeps its logins in its own database instead, so saving the key in
 OpenMausBot is what makes those windows readable there.
+
+## A turn that never answers
+
+A turn whose OpenCode process sends nothing at all for 20 seconds gets one
+notice in the chat ("Maus hasn't heard back from OpenCode yet.") with **Switch
+AI** and **Connect your subscription** (`server/first-reply-rescue.ts`; every
+engine gets the same notice). Silence here usually means the CLI is signed out,
+the model is outside the account's plan, or the free allowance is spent — the
+three cases differ in the OpenCode log, not in the notice.
 
 ## Testing
 

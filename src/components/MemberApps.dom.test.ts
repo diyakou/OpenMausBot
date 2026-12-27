@@ -4,8 +4,10 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { setLocale } from "@/lib/i18n";
 
-const f = vi.hoisted(() => ({ api: vi.fn(), dispatch: vi.fn(), open: vi.fn(async () => true) }));
+const f = vi.hoisted(() => ({ api: vi.fn(), dispatch: vi.fn(), open: vi.fn(async () => true), github: false }));
 vi.mock("@/state/store", () => ({ api: f.api, useStore: () => ({ state: { config: { team: { id: "team-acme", name: "Acme" } } }, dispatch: f.dispatch }) }));
+vi.mock("./github/GithubAppCard", () => ({ GithubAppCard: () => createElement("div", { "data-github-card": true }) }));
+vi.mock("@/lib/github-sign-in", () => ({ useGithubShown: () => f.github }));
 vi.mock("@/lib/connector-oauth", () => ({ reserveConnectionPage: () => ({ open: f.open, cancel: vi.fn() }) }));
 const { MemberApps } = await import("./MemberApps");
 
@@ -19,7 +21,7 @@ const calls = () => f.api.mock.calls.map(([path, init]) => `${(init as RequestIn
 beforeEach(() => {
   setLocale("en");
   apps = [{ slug: "gmail", name: "Gmail", connected: false }, { slug: "googlecalendar", name: "Google Calendar", connected: true }];
-  f.api.mockReset(); f.dispatch.mockReset(); f.open.mockClear();
+  f.api.mockReset(); f.dispatch.mockReset(); f.open.mockClear(); f.github = false;
   f.api.mockImplementation(async (path: string, init?: RequestInit) => {
     if (path === "/api/team/my-connections") return { apps };
     if (init?.method === "POST") return { url: "https://connect.example.test/link" };
@@ -33,7 +35,7 @@ afterEach(() => { act(() => root.unmount()); host.remove(); });
 
 it("lists only the member's own apps, with no word about an installation's admin or an unavailable service", async () => {
   await show();
-  expect(calls()).toEqual(["GET /api/team/my-connections"]);
+  expect(calls().sort()).toEqual(["GET /api/team/my-connections", "GET /api/telegram"]);
   expect(host.textContent).toContain("Yours to connect");
   expect([...host.querySelectorAll("[data-app-tile]")].map((tile) => `${tile.getAttribute("data-app-tile")}: ${tile.querySelector("button")!.textContent}`))
     .toEqual(["gmail: Connect", "googlecalendar: Disconnect"]);
@@ -64,4 +66,52 @@ it("says so when nothing is theirs to connect, and says the server's own words w
   f.api.mockRejectedValueOnce(new Error("Your own apps can't be connected on Acme yet."));
   await act(async () => { window.dispatchEvent(new Event("focus")); });
   expect(host.querySelector('[role="alert"]')?.textContent).toBe("Your own apps can't be connected on Acme yet.");
+});
+
+it("puts the member's own GitHub sign-in first among their apps, even when no app is theirs", async () => {
+  f.github = true;
+  apps = [];
+  await show();
+  expect(host.querySelector("[data-github-card]")).not.toBeNull();
+  expect(host.querySelector("[data-member-apps-none]")).toBeNull();
+});
+
+it("a member links a Telegram account without access to the team token or group controls", async () => {
+  apps = [];
+  f.api.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path !== "/api/telegram") return { apps };
+    if (init?.method === "POST") {
+      expect(JSON.parse(String(init.body))).toEqual({ action: "join" });
+      return { team: true, state: "pairing", username: "TestMausBot", startUrl: "https://t.me/TestMausBot?start=fixture" };
+    }
+    return { team: true, state: "join", username: "TestMausBot" };
+  });
+  await show();
+  expect(host.querySelector("[data-member-apps-none]")).toBeNull();
+  await press("Connect");
+  expect(host.querySelector("input[type=password]")).toBeNull();
+  expect(host.querySelector("input[inputmode=numeric]")).toBeTruthy();
+  expect(host.textContent).not.toContain("Disconnect team bot");
+  await press("Open Telegram");
+  expect(f.open).toHaveBeenCalledWith("https://t.me/TestMausBot?start=fixture");
+});
+
+it("links the selected shared bot and confirms before disconnecting a team", async () => {
+  const status = { team: true, manager: true, state: "connected", username: "TestMausBot", account: "@owner",
+    groupBots: [{ id: "one", name: "One" }, { id: "two", name: "Two" }] };
+  const requests: unknown[] = [];
+  f.api.mockImplementation(async (path: string, init?: RequestInit) => {
+    if (path !== "/api/telegram") return { apps };
+    if (init?.method === "POST") requests.push(JSON.parse(String(init.body)));
+    return status;
+  });
+  await show();
+  const select = host.querySelector("select")!;
+  act(() => { select.value = "two"; select.dispatchEvent(new Event("change", { bubbles: true })); });
+  await press("Link a group");
+  expect(requests).toEqual([{ action: "group", botId: "two" }]);
+  await press("Disconnect team bot");
+  expect(requests).toHaveLength(1);
+  await press("Disconnect team bot");
+  expect(requests[1]).toEqual({ action: "removeBot" });
 });

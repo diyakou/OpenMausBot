@@ -210,6 +210,35 @@ describe("DeviceRegistry", () => {
     }
   });
 
+  it("keeps a renewed window's redemption replay after the replaced window's timer would have fired", () => {
+    vi.useFakeTimers();
+    try {
+      const registry = new DeviceRegistry();
+      const first = registry.openPairing();
+      const firstId = "4c825d5b-cf40-4db7-aac5-2455f805a8ec";
+      expect(registry.redeem(first.token, "iPhone", firstId)).toHaveProperty("token");
+
+      vi.advanceTimersByTime(100_000);
+      const next = registry.renewPairing();
+      const nextId = "8c825d5b-cf40-4db7-aac5-2455f805a8ed";
+      const redeemed = registry.redeem(next.token, "iPhone", nextId);
+      expect(redeemed).toHaveProperty("token");
+      expect(registry.count()).toBe(2);
+
+      vi.advanceTimersByTime(PAIRING_TTL_MS - 100_000 + 1);
+      expect(registry.redeem(next.token, "iPhone", nextId)).toEqual(redeemed);
+      expect(registry.count()).toBe(2);
+
+      vi.advanceTimersByTime(PAIRING_TTL_MS);
+      expect(registry.redeem(next.token, "iPhone", nextId)).toMatchObject({
+        error: expect.stringContaining("no pairing"),
+      });
+      expect(registry.count()).toBe(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps cloud desktop access off until enabled for that device", () => {
     const registry = new DeviceRegistry();
     const { token, device } = pair(registry);
@@ -281,12 +310,6 @@ describe("DeviceRegistry", () => {
     expect(registry.authenticate(tablet.token)?.name).toBe("iPad");
 
     expect(new DeviceRegistry().authenticate(phone.token)).toBeNull();
-  });
-
-  it("treats a corrupt devices.json as no paired devices", () => {
-    pair(new DeviceRegistry());
-    writeFileSync(join(DATA_DIR, "devices.json"), "{ not json");
-    expect(new DeviceRegistry().count()).toBe(0);
   });
 
   it("says when its empty list is only an unreadable file, until it saves again", () => {

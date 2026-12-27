@@ -7,6 +7,13 @@ import "./server-line-packs.ts";
 const bot = { id: "bot-1", name: "Scout", threadId: "thread-1" };
 
 describe("buildNotification", () => {
+  it("only carries a denial for an approval in the card's own thread", () => {
+    const denial = { threadId: bot.threadId, requestId: "req", messageId: "card" };
+    expect(buildNotification("approval", bot, bot.threadId, "Run a command", { denial })?.denial).toEqual(denial);
+    expect(buildNotification("approval", bot, "other", "Run a command", { denial })?.denial).toBeUndefined();
+    expect(buildNotification("question", bot, bot.threadId, "Which?", { denial })?.denial).toBeUndefined();
+  });
+
   it("words a room banner with the room's name", () => {
     expect(buildNotification("question", bot, "thread-1", "Which file?", { group: { id: "g1", name: "Launch" } })?.title)
       .toBe("Scout in Launch has a question");
@@ -84,6 +91,17 @@ describe("buildNotification", () => {
 
     expect(buildNotification("done", bot, "thread-1", "pushed")?.avatarUrl).toBeUndefined();
   });
+  it("marks a scheduled routine's finish as a report, and nothing else", () => {
+    expect(buildNotification("done", bot, "thread-1", "Daily digest ready", { routine: true })?.routine).toBe(true);
+    expect(buildNotification("done", bot, "thread-1", "Daily digest ready")).not.toHaveProperty("routine");
+    expect(buildNotification("done", bot, "thread-1", "Daily digest ready", { routine: false })).not.toHaveProperty("routine");
+    expect(buildNotification("routine-failed", bot, "thread-1", "boom", { routine: true })).not.toHaveProperty("routine");
+  });
+  it("carries a routine's push line on its finish, and nothing else", () => {
+    expect(buildNotification("done", bot, "thread-1", "Daily digest ready", { pushLine: "Morning brief is ready" })?.pushLine).toBe("Morning brief is ready");
+    expect(buildNotification("done", bot, "thread-1", "Daily digest ready", { pushLine: undefined })).not.toHaveProperty("pushLine");
+    for (const kind of ["question", "routine-failed"] as const) expect(buildNotification(kind, bot, "thread-1", "boom", { pushLine: "Morning brief is ready" })).not.toHaveProperty("pushLine");
+  });
   it("titles a finished wait and keeps its line as the body", () => {
     expect(buildNotification("wait", { id: "b", name: "Pepper" }, "t", "the build: done. ci passed.")).toEqual({
       kind: "wait", botId: "b", botName: "Pepper", threadId: "t", title: "Pepper's wait is over", body: "the build: done. ci passed.",
@@ -122,11 +140,22 @@ describe("summarize", () => {
     expect(summarize("short")).toBe("short");
   });
 
+  it.each(["🙂", "e\u0301", "👩‍💻"])("keeps %s whole when truncating a notification preview", (grapheme) => {
+    const prefix = "x".repeat(138);
+    const frame = buildNotification("done", bot, bot.threadId, `${prefix}${grapheme} done`);
+    expect(frame?.body).toBe(`${prefix}…`);
+  });
+
   it("reads a bot's Markdown as the plain line a lock screen shows", () => {
     expect(summarize("**Facture reçue** — consulter le [document](https://example.com/facture)"))
       .toBe("Facture reçue — consulter le document");
     expect(summarize("I added the **cover card** to the deck.")).toBe("I added the cover card to the deck.");
     expect(summarize("Run `pnpm test` and *ship* it.")).toBe("Run pnpm test and ship it.");
+  });
+
+  it("keeps the words after a long link following an empty tilde fence", () => {
+    const text = "~~~ts\n~~~\n[Report](https://example.com/" + "x".repeat(160) + ") is ready.";
+    expect(buildNotification("done", bot, bot.threadId, text)?.body).toBe("Report is ready.");
   });
 });
 

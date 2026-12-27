@@ -1,15 +1,20 @@
+import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 
 import { approvalModeFor, isApprovalMode, type ApprovalMode } from "../../shared/approval-mode.ts";
-import { normalizeConnectorScopes } from "../../shared/connector-scopes.ts";
+import { normalizeConnectorScopes, widensConnectorScopes } from "../../shared/connector-scopes.ts";
+import { allowsImageInput } from "../../shared/image-input.ts";
 import { isBotLiveVoice } from "../../shared/live-call.ts";
 import { normalizeOutboundPolicy } from "../../shared/outbound.ts";
+import { sameModelSelection } from "../../shared/thread-model.ts";
 import { normalizePhoneApps } from "../../shared/phone-apps.ts";
 import { parseToolScope, toolScopeWidens } from "../../shared/tool-scope.ts";
+import type { MemoryModelSelection } from "../../shared/memory-model.ts";
 import { parseToolsOff, TOOL_GROUPS } from "../../shared/tool-groups.ts";
 import { isMausColor, MAUS_COLOR_NAMES, type BotUpdateResponse, type WireBot, type WireGroup } from "../../shared/wire.ts";
 import { dropRemovedGrants, MAX_ALWAYS_ALLOW } from "../always-allow.ts";
-import { checkBrowserProfileChange, settleBrowserChange } from "../bot-browser-profile.ts";
+import { recoveryCapabilityError } from "../automatic-recovery.ts";
+import { checkBrowserProfileChange, newlyChoosesOwnChrome, OWN_CHROME_REFUSAL, settleBrowserChange } from "../bot-browser-profile.ts";
 import { validateBotCwd } from "../bot-cwd.ts";
 import { parseBotProfilePatch } from "../bot-profile.ts";
 import { accessFromVisibility } from "../../shared/bot-access.ts";
@@ -20,16 +25,21 @@ import type { CacheKeepWarm } from "../cache-keepwarm.ts";
 import { cloudBackendChangeError, vpsBotAliasChangeError, vpsLeftBehindNotice, VPS_BOT_ALIAS_CHANGE_ERROR, VPS_BOT_ALIAS_LIFECYCLE_ERROR, VPS_BOT_ALIAS_RESOURCES_ERROR } from "../cloud-backend.ts";
 import * as composio from "../composio.ts";
 import { isValidSshAlias, type AppConfig } from "../config.ts";
+import { perBotLocalVmConfigSchema } from "../local-vm-settings.ts";
 import type { ModelSelection } from "../contracts.ts";
 import type { createApprovalModeSupport } from "../harness-capabilities.ts";
 import type { ProviderRegistry } from "../harness/registry.ts";
 import type { hostedModelPolicy } from "../hosted-models.ts";
-import { MAX_MCP_SERVERS, mcpServerNameError } from "../mcp-registry.ts";
+import { heldFrom } from "../host/room-reads.ts";
+import { unreadTargetTask } from "../task-record.ts";
+import { MAX_MCP_SERVERS_TOTAL, mcpServerNameError } from "../mcp-registry.ts";
+import { mainThreadChoicePatch } from "../main-thread.ts";
 import type { MemoryUpkeep } from "../memory-upkeep.ts";
 import { phoneAppsFor } from "../phones/access.ts";
 import { profileSnapshot } from "../profile-revision.ts";
 import { recordProfileChange } from "../profile-versions.ts";
-import { memberBotPatchViolation, requestSource, type RequestAuth } from "../request-auth.ts"; import { defaultBotPatchRefusal, ownsDefaultBot } from "../default-bot.ts";
+import { memberBotPatchViolation, ownerOrAdmin, pairedDeviceBotPatchViolation, requestSource, type RequestAuth } from "../request-auth.ts";
+import { FISH_AGENT_ID } from "../live-fish.ts"; import { defaultBotPatchRefusal, ownsDefaultBot } from "../default-bot.ts";
 import type { RoutineManager } from "../routines.ts";
 import type { SessionRegistry } from "../sessions.ts";
 import { parseConnectorTools } from "../connector-tools.ts";
@@ -37,9 +47,11 @@ import { sectionKey, type BotRecord, type GroupRecord, type Store, type TaskReco
 import * as vps from "../vps-computer.ts";
 import { vpsSshAliasForBot } from "../vps-hosts.ts";
 import { refusalBody, userError } from "../user-errors.ts";
+import { localComputerAllowed } from "../local-routing.ts";
 import { pinnedClientThreadGuard } from "./pinned-client-thread.ts";
 import type { ModelSelectionCheck } from "./bots-create.ts";
 import { PASS, type RouteHandler } from "./table.ts";
+import { MAX_CONCURRENT_BOT_THREADS } from "../bot-thread-limits.ts";
 
 export interface BotPatchRouteDeps {
   store: Store;
@@ -61,11 +73,13 @@ export interface BotPatchRouteDeps {
   broadcast(payload: Record<string, unknown>): void;
   wireBot(bot: BotRecord): WireBot;
   publicGroupState(group: GroupRecord): WireGroup;
-  audienceChanged(): void;
+  /** Read right before a bot's sharing is written; what it returns ends the streams of whoever that changed. */
+  sharingChange(botId: string): () => void;
   storedAvatarExists(avatarUrl: string): boolean;
   requestedTaskBot(botId: string, rawThreadId: unknown): BotRecord;
   threadBusy(botId: string, threadId: string): boolean;
   activeGroupTurnForBot(botId: string): { group: GroupRecord; threadId: string } | null;
+  groupTurnsForBot(botId: string): { group: GroupRecord; threadId: string }[];
   checkedModelSelection(raw: unknown, current?: { selection: ModelSelection; busy: boolean }, requireAvailableModel?: boolean): ModelSelectionCheck;
   engineSwitchNeedsAsk(mode: ApprovalMode, from: ModelSelection, to: ModelSelection): boolean;
   currentBrowserSession(botId: string, profile: string | undefined): string;
@@ -90,17 +104,30 @@ export interface BotPatchRouteDeps {
   chiefChanged?(changed: readonly BotRecord[]): void;
   /** The bots of the turns now running, each with the grants its turn reads. */
   turnBots?: { values(): Iterable<BotRecord> };
+  /** A bot's model changed, from `before` to `after`, seen in `threadId` (host/no-terminal.ts says there what it takes away). */
+  modelSwitched?(botId: string, threadId: string, before: ModelSelection, after: ModelSelection, routinesFollow: boolean): void;
+  vpsServerSwitched?(bot: BotRecord): void;
+  /** A bot's own thread limit changed: messages queued for a slot may start now. */
+  threadLimitChanged?(): void;
+}
+
+function addsAppGrant(keys: string[], bot: BotRecord | null | undefined): boolean {
+  return keys.some(key => key.startsWith("app-tool:") && !bot?.alwaysAllow?.includes(key));
 }
 
 export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
   const {
     store, cfg, registry, sessions, browserRuntime, browserLive, memoryUpkeep, cacheKeepWarm, hostedModels, supportsApprovalMode, activeVpsThreads,
     hostedWorkspace: HOSTED_WORKSPACE, hostedFullAccessRefusal: HOSTED_FULL_ACCESS_REFUSAL, desktopManaged: DESKTOP_MANAGED,
-    broadcast, wireBot, publicGroupState, audienceChanged, storedAvatarExists, requestedTaskBot, threadBusy, activeGroupTurnForBot,
+    broadcast, wireBot, publicGroupState, sharingChange, storedAvatarExists, requestedTaskBot, threadBusy, activeGroupTurnForBot, groupTurnsForBot,
     checkedModelSelection, engineSwitchNeedsAsk, currentBrowserSession, interruptAllDirectThreads, cancelGroupTurnOperations,
     revokeInternalCapabilitiesForThread, runningTurnInstance, closeOpenApprovals, assertTeamComputerChangeIdle, forgetTemporaryBrowser,
   } = deps;
   const pinnedClientThread = pinnedClientThreadGuard(store);
+  const liveOverrideSchema = z.discriminatedUnion("provider", [
+    z.strictObject({ provider: z.literal("openai") }),
+    z.strictObject({ provider: z.literal("fish"), fishAgentId: z.string().trim().regex(FISH_AGENT_ID).optional() }),
+  ]).nullable();
   return async ({ req, res, path, method, auth, json, readBody }) => {
     let m: RegExpMatchArray | null = null;
     const routines = deps.routines();
@@ -115,11 +142,12 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       if ((auth.kind === "session" && !auth.scopes.includes("admin")) || pairedDevice) {
         const session = auth.kind === "session" ? auth.session : undefined;
         const level = pairedDevice ? "chat" : deps.levelOf(auth, m[1]);
-        const field = memberBotPatchViolation(body, level === "none" ? "chat" : level, ownsDefaultBot(store.bot(m[1]), session?.email), session?.membershipAuthority === "team");
+        const field = pairedDevice && ownerOrAdmin(auth) ? pairedDeviceBotPatchViolation(body)
+          : memberBotPatchViolation(body, level === "none" ? "chat" : level, ownsDefaultBot(store.bot(m[1]), session?.email), session?.membershipAuthority === "team");
         if (field) {
           return json(res, 403, {
             error: pairedDevice
-              ? `forbidden: a paired device may change how a bot looks, not "${field}"; change it on the host computer`
+              ? `Set on the computer: a bot's "${field}".`
               : level === "edit" ? `forbidden: "${field}" is an admin's to change`
                 : level === "view" ? `forbidden: you can view this bot, not change "${field}"`
                   : `forbidden: this session may change how a bot looks, not "${field}" (needs the admin scope)`,
@@ -207,8 +235,9 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       for (const key of ["unread", "cloudBackend", "color", "mascotExpression", "mascotBody", "pinned", "hidden", "sidebarHidden", "welcomed"] as const) {
         if (body[key] !== undefined) patch[key] = body[key];
       }
-      // null clears the default-bot mark, demoting the bot to a regular (deletable) one.
-      if (body.defaultBot === null && existingBot?.defaultBot) patch.defaultBot = undefined;
+      // null clears the default-bot mark, demoting the bot to a regular (deletable) one. MausBot's Show switch goes
+      // with it: a regular bot is never hidden this way, and has no switch to show it again.
+      if (body.defaultBot === null && existingBot?.defaultBot) Object.assign(patch, { defaultBot: undefined, sidebarHidden: undefined });
       const computerSpecified = Object.prototype.hasOwnProperty.call(body, "computer");
       let requestedComputer = existingBot?.computer;
       if (computerSpecified) {
@@ -227,6 +256,31 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         }
       }
       if (normalizedSelection) patch.modelSelection = normalizedSelection;
+      if (body.imageModelSelection !== undefined) {
+        if (body.imageModelSelection === null) patch.imageModelSelection = undefined;
+        else {
+          const checked = checkedModelSelection(body.imageModelSelection);
+          if (!checked.ok) return json(res, checked.status, refusalBody(checked));
+          const imageInstance = registry.get(checked.selection.instanceId);
+          if (!imageInstance) return json(res, 400, { error: `image engine "${checked.selection.instanceId}" is not available` });
+          const imageModel = imageInstance.models?.options.find((model) => model.id === checked.selection.model);
+          if (imageInstance.adapter.capabilities.images !== true || imageInstance.adapter.capabilities.nativeImageInput !== true
+            || !allowsImageInput(imageModel)) {
+            return json(res, 400, { error: "This AI cannot receive images." });
+          }
+          const primarySelection = normalizedSelection ?? existingBot?.modelSelection;
+          const primaryInstance = primarySelection ? registry.get(primarySelection.instanceId) : null;
+          const incompatible = primaryInstance && recoveryCapabilityError(
+            { driverKind: primaryInstance.driverKind, capabilities: primaryInstance.adapter.capabilities },
+            { driverKind: imageInstance.driverKind, capabilities: imageInstance.adapter.capabilities },
+          );
+          if (incompatible) return json(res, 400, { error: incompatible });
+          if (existingBot && !supportsApprovalMode(checked.selection, approvalModeFor(existingBot))) {
+            return json(res, 400, { error: "This image AI does not support this bot's approval level." });
+          }
+          patch.imageModelSelection = sameModelSelection(checked.selection, primarySelection) ? undefined : checked.selection;
+        }
+      }
       // null/"" clears; the id is not checked against the transcript.
       if (body.pinnedMessageId !== undefined) {
         if (body.pinnedMessageId === null || body.pinnedMessageId === "") patch.pinnedMessageId = undefined;
@@ -237,10 +291,9 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       // null clears the choice; otherwise an open conversation the main-thread resolver may pick, never a routine run or archived.
       // Same 400 for unknown and ineligible ids, so a private thread's existence is not revealed.
       if (body.mainThreadChoice !== undefined) {
-        const chosen = typeof body.mainThreadChoice === "string" ? deps.mainThreadTasks(m[1]).find((task) => task.threadId === body.mainThreadChoice) : null;
-        if (body.mainThreadChoice === null) patch.mainThreadChoice = undefined;
-        else if (chosen && !chosen.routineRunId && chosen.archivedAt === undefined) patch.mainThreadChoice = chosen.threadId;
-        else return json(res, 400, { error: "mainThreadChoice must be one of this bot's conversations" });
+        const choice = body.mainThreadChoice === null || typeof body.mainThreadChoice === "string" ? mainThreadChoicePatch(deps.mainThreadTasks(m[1]), body.mainThreadChoice) : null;
+        if (!choice) return json(res, 400, { error: "mainThreadChoice must be one of this bot's conversations" });
+        Object.assign(patch, choice);
       }
       if (section !== undefined) patch.section = section ?? undefined;
       if (body.chiefOfStaff === false) patch.chiefOfStaff = false;
@@ -248,16 +301,33 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         if (!Array.isArray(body.fallback) || body.fallback.length > 5) {
           return json(res, 400, { error: "fallback must be a list of up to five { instanceId, model } entries" });
         }
-        const chain: Array<{ instanceId: string; model: string }> = [];
+        const primarySelection = normalizedSelection ?? existingBot?.modelSelection;
+        const primaryInstance = primarySelection ? registry.get(primarySelection.instanceId) : null;
+        const primaryEngine = primaryInstance ? { driverKind: primaryInstance.driverKind, capabilities: primaryInstance.adapter.capabilities } : null;
+        const saved = new Set((existingBot?.fallback ?? []).map((entry) => `${entry.instanceId}\u0000${entry.model}`));
+        const chain: ModelSelection[] = [];
         for (const entry of body.fallback as unknown[]) {
-          const row = entry && typeof entry === "object" ? (entry as { instanceId?: unknown; model?: unknown }) : null;
+          const row = entry && typeof entry === "object" ? (entry as Partial<Record<keyof ModelSelection, unknown>>) : null;
           if (!row || typeof row.instanceId !== "string" || !/^[\w.-]+$/.test(row.instanceId) || typeof row.model !== "string" || !row.model.trim() || row.model.length > 500) {
             return json(res, 400, { error: "fallback must be a list of up to five { instanceId, model } entries" });
           }
-          if (!registry.get(row.instanceId)) return json(res, 400, { error: `fallback engine "${row.instanceId}" is not available` });
+          const instance = registry.get(row.instanceId);
+          if (!instance) return json(res, 400, { error: `fallback engine "${row.instanceId}" is not available` });
           const model = row.model.trim();
           if (chain.some((seen) => seen.instanceId === row.instanceId && seen.model === model)) continue;
-          chain.push({ instanceId: row.instanceId, model });
+          // A backup that cannot use the bot's workspace or tools can never take over automatically. An entry saved
+          // before this check stays editable, so a chain can still be repaired without deleting it first.
+          if (primaryEngine && !saved.has(`${row.instanceId}\u0000${model}`)) {
+            const incompatible = recoveryCapabilityError(primaryEngine, { driverKind: instance.driverKind, capabilities: instance.adapter.capabilities });
+            if (incompatible) return json(res, 400, { error: incompatible });
+          }
+          if (row.effort === undefined && row.variant === undefined) {
+            chain.push({ instanceId: row.instanceId, model });
+          } else {
+            const checked = deps.checkedModelSelection(row);
+            if (!checked.ok) return json(res, checked.status, refusalBody(checked));
+            chain.push(checked.selection);
+          }
         }
         patch.fallback = chain;
       }
@@ -266,7 +336,7 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         if (body.connectorScopes === null) patch.connectorScopes = undefined;
         else {
           const scopes = normalizeConnectorScopes(body.connectorScopes);
-          if (!scopes) return json(res, 400, { error: "connectorScopes must be { apps: { <toolkit>: read | write } } or null" });
+          if (!scopes) return json(res, 400, { error: "connectorScopes must be { apps: { <toolkit>: read | write }, accounts?: { <toolkit>: [account ids] } } or null" });
           patch.connectorScopes = scopes;
         }
       }
@@ -274,7 +344,7 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         if (body.phoneApps === null) patch.phoneApps = undefined;
         else {
           const apps = normalizePhoneApps(body.phoneApps);
-          if (!apps) return json(res, 400, { error: "phoneApps must be { <calendar|reminders|contacts|location|home|messages>: read | write } or null" });
+          if (!apps) return json(res, 400, { error: "phoneApps must be { <calendar|reminders|contacts|location|home|messages|alarms|shortcuts|notifications>: read | write } or null" });
           patch.phoneApps = apps;
         }
       }
@@ -292,6 +362,10 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         if (typeof body.voiceNotes !== "boolean") return json(res, 400, { error: "voiceNotes must be true or false" });
         patch.voiceNotes = body.voiceNotes;
       }
+      if (body.mayCallPhone !== undefined) {
+        if (typeof body.mayCallPhone !== "boolean") return json(res, 400, { error: "mayCallPhone must be true or false" });
+        patch.mayCallPhone = body.mayCallPhone;
+      }
       // null: follow the Voice setting again.
       if (body.voiceNoteEveryReply !== undefined) {
         if (body.voiceNoteEveryReply !== null && typeof body.voiceNoteEveryReply !== "boolean") return json(res, 400, { error: "voiceNoteEveryReply must be true, false or null" });
@@ -302,10 +376,21 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         if (body.liveVoice !== null && body.liveVoice !== "" && !isBotLiveVoice(body.liveVoice)) return json(res, 400, { error: "liveVoice must be a GPT-Live or Gemini Live voice, or empty" });
         patch.liveVoice = body.liveVoice || undefined;
       }
+      if (body.liveOverride !== undefined) {
+        if (!ownerOrAdmin(auth)) return json(res, 403, { error: "Only a workspace admin can change a bot's Live provider." });
+        const parsed = liveOverrideSchema.safeParse(body.liveOverride);
+        if (!parsed.success) return json(res, 400, { error: "Select OpenAI or Fish Audio Live 3, with an optional Fish agent ID." });
+        patch.liveOverride = parsed.data ?? undefined;
+      }
       // Spends the Cloud plan's monthly X research calls: an admin decision too.
       if (body.xResearch !== undefined) {
         if (typeof body.xResearch !== "boolean") return json(res, 400, { error: "xResearch must be true or false" });
         patch.xResearch = body.xResearch;
+      }
+      // Lets the bot write the Team Cloud's shared folder from every chat, members' private ones too: an admin decision.
+      if (body.teamFilesEdit !== undefined) {
+        if (typeof body.teamFilesEdit !== "boolean") return json(res, 400, { error: "teamFilesEdit must be true or false" });
+        patch.teamFilesEdit = body.teamFilesEdit || undefined;
       }
       if (body.toolsOff !== undefined) {
         const toolsOff = body.toolsOff === null ? [] : parseToolsOff(body.toolsOff);
@@ -327,8 +412,11 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         } else {
           const parsed = parseConnectorTools(body.connectorTools);
           if (!parsed.ok) return json(res, 400, { error: parsed.error });
+          // A grant the bot already holds stays, so an app disconnected since then cannot block other edits.
+          const changed = Object.fromEntries(Object.entries(parsed.grants)
+            .filter(([slug, grant]) => !isDeepStrictEqual(existingBot?.connectorTools?.[slug], grant)));
           // An unreachable backend never blocks the patch: the call-time check stays the authority.
-          const semantic = await composio.validateConnectorGrants(cfg, parsed.grants);
+          const semantic = await composio.validateConnectorGrants(cfg, changed);
           if (semantic) return json(res, 400, { error: semantic });
           patch.connectorTools = parsed.grants;
         }
@@ -336,6 +424,13 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       if (body.parkDirectMessages !== undefined) {
         if (typeof body.parkDirectMessages !== "boolean") return json(res, 400, { error: "parkDirectMessages must be true or false" });
         patch.parkDirectMessages = body.parkDirectMessages;
+      }
+      if (body.maxThreads !== undefined) {
+        const own = body.maxThreads;
+        if (own !== null && !(Number.isInteger(own) && own >= 1 && own <= MAX_CONCURRENT_BOT_THREADS)) {
+          return json(res, 400, { error: `maxThreads must be a whole number from 1 to ${MAX_CONCURRENT_BOT_THREADS}, or null` });
+        }
+        patch.maxThreads = own ?? undefined;
       }
       // Omitted keeps the selection; null restores all enabled servers; [] mounts none.
       let requestedMcpServers = existingBot?.mcpServers;
@@ -346,7 +441,7 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       }
       if (body.mcpServers !== undefined) {
         if (auth.kind === "session" && !sessions.isLive(auth.session.id)) {
-          return json(res, 401, { error: "unauthorized: this session has expired or was revoked" });
+          return json(res, 401, userError("serverError.auth.sessionRevoked"));
         }
         if (body.mcpServers === null) {
           requestedMcpServers = undefined;
@@ -354,8 +449,8 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
           return json(res, 400, { error: "mcpServers must be a list of server names, or null" });
         } else {
           requestedMcpServers = [...new Set(body.mcpServers as string[])];
-          if (requestedMcpServers.length > MAX_MCP_SERVERS) {
-            return json(res, 400, { error: `Select at most ${MAX_MCP_SERVERS} MCP servers.` });
+          if (requestedMcpServers.length > MAX_MCP_SERVERS_TOTAL) {
+            return json(res, 400, { error: `Select at most ${MAX_MCP_SERVERS_TOTAL} MCP servers.` });
           }
         }
         patch.mcpServers = requestedMcpServers;
@@ -363,6 +458,20 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       if (body.memoryUpkeep !== undefined) {
         if (typeof body.memoryUpkeep !== "boolean") return json(res, 400, { error: "memoryUpkeep must be true or false" });
         patch.memoryUpkeep = body.memoryUpkeep;
+      }
+      if (body.memoryLearnAboutMe !== undefined) {
+        if (typeof body.memoryLearnAboutMe !== "boolean") return json(res, 400, { error: "memoryLearnAboutMe must be true or false" });
+        patch.memoryLearnAboutMe = body.memoryLearnAboutMe;
+      }
+      let memoryModel: MemoryModelSelection | undefined;
+      if (body.memoryModel !== undefined) {
+        const parsed = z.object({
+          instanceId: z.string().min(1).max(200),
+          model: z.string().min(1).max(500).regex(/^[A-Za-z0-9][\x21-\x7e]*$/),
+        }).strict().nullable().safeParse(body.memoryModel);
+        if (!parsed.success) return json(res, 400, { error: "memoryModel must name a connection and model, or be null for Automatic" });
+        memoryModel = parsed.data ?? undefined;
+        patch.memoryModel = memoryModel;
       }
       // true/false overrides the workspace, null follows it.
       if (body.cacheKeepWarm !== undefined) {
@@ -372,6 +481,14 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       if (body.helperModel !== undefined) {
         if (typeof body.helperModel !== "boolean") return json(res, 400, { error: "helperModel must be true or false" });
         patch.helperModel = body.helperModel;
+      }
+      // An object turns Check before done on, naming the bot that checks or none for a thread on another model; null turns it off.
+      if (body.checkWork !== undefined) {
+        const parsed = z.object({ checker: z.string().min(1).max(128).optional() }).strict().nullable().safeParse(body.checkWork);
+        if (!parsed.success) return json(res, 400, { error: "checkWork must be null or an object with an optional checker bot id" });
+        const checker = parsed.data?.checker;
+        if (checker !== undefined && (checker === m[1] || !store.bot(checker) || deps.levelOf(auth, checker) === "none")) return json(res, 400, { error: "checkWork.checker must be another bot here that you can reach" });
+        patch.checkWork = parsed.data ?? undefined;
       }
       if (body.browser !== undefined) {
         if (typeof body.browser !== "boolean") return json(res, 400, { error: "browser must be true or false" });
@@ -385,6 +502,7 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         patch.recordBrowserSteps = body.recordBrowserSteps;
       }
       if (body.browserProfile !== undefined) {
+        if (pairedDevice && newlyChoosesOwnChrome(body.browserProfile, existingBot?.browserProfile, cfg.browserProfiles)) return json(res, 403, { error: OWN_CHROME_REFUSAL });
         const checked = checkBrowserProfileChange(existingBot, body.browserProfile, {
           profiles: () => cfg.browserProfiles ?? [], heldBy: (session) => browserRuntime.heldBy(session), currentBrowserSession,
         });
@@ -411,6 +529,17 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       }
       if (body.chiefOfStaff !== undefined && typeof body.chiefOfStaff !== "boolean") {
         return json(res, 400, { error: "chiefOfStaff must be true or false" });
+      }
+      if (body.localVm !== undefined) {
+        if (body.localVm === null) {
+          patch.localVm = undefined;
+        } else if (typeof body.localVm === "object" && body.localVm !== null) {
+          const parsed = perBotLocalVmConfigSchema.safeParse(body.localVm);
+          if (!parsed.success) return json(res, 400, { error: "localVm must be { keepDesktopRunning?: boolean }" });
+          patch.localVm = parsed.data;
+        } else {
+          return json(res, 400, { error: "localVm must be an object or null" });
+        }
       }
       if (body.cloudBackend !== undefined) {
         const backendError = cloudBackendChangeError(Boolean(existingBot?.busy), activeVpsThreads.has(m[1]));
@@ -551,6 +680,27 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
           error: "Auto mode on this computer requires confirming the warning first (acknowledgeLocalAuto)",
         });
       }
+      // Engines with localComputerMcp: "full-access" refuse This computer outside Full access.
+      const modelOrApprovalChanged = normalizedSelection !== undefined
+        || body.approvalMode !== undefined
+        || body.autoApprove !== undefined;
+      if (
+        !computerSpecified
+        && existingBot?.computer === "local"
+        && modelOrApprovalChanged
+        && targetSelection
+      ) {
+        const localCap = registry.get(targetSelection.instanceId)?.adapter.capabilities.localComputerMcp;
+        if (!localComputerAllowed(localCap, requestedApprovalMode)) {
+          patch.computer = undefined;
+        }
+      }
+      if (computerSpecified && requestedComputer === "local" && targetSelection) {
+        const localCap = registry.get(targetSelection.instanceId)?.adapter.capabilities.localComputerMcp;
+        if (!localComputerAllowed(localCap, requestedApprovalMode)) {
+          return json(res, 400, userError("serverError.computer.aiUnsupported"));
+        }
+      }
       if (body.managedSections !== undefined) {
         const parsed = z.array(z.string().trim().max(60)).max(100).safeParse(body.managedSections);
         if (!parsed.success) return json(res, 400, { error: "managedSections must be a list of up to 100 department names (60 characters each)" });
@@ -584,6 +734,9 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         if (alwaysAllow.length > MAX_ALWAYS_ALLOW) {
           return json(res, 400, userError("serverError.bot.alwaysAllowFull", { max: MAX_ALWAYS_ALLOW }));
         }
+        if (addsAppGrant(alwaysAllow, existingBot)) {
+          return json(res, 409, userError("serverError.botDefaults.invalid"));
+        }
         patch.alwaysAllow = alwaysAllow;
       }
       // Known gap: outside the packaged desktop, loopback is the owner, so these loosenings are one curl from
@@ -591,11 +744,9 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       const loosened: string[] = [];
       const trustPatch = patch as Pick<Partial<BotRecord>, "outbound" | "connectorScopes" | "fallback">;
       if (body.outbound !== undefined && trustPatch.outbound?.policy === "allow" && existingBot?.outbound?.policy !== "allow") loosened.push("outbound");
-      if (body.connectorScopes !== undefined && existingBot?.connectorScopes &&
-          (!trustPatch.connectorScopes || Object.entries(trustPatch.connectorScopes.apps).some(([slug, scope]) =>
-            !existingBot.connectorScopes!.apps[slug] || (scope === "write" && existingBot.connectorScopes!.apps[slug] === "read")))) loosened.push("connectorScopes");
+      if (body.connectorScopes !== undefined && widensConnectorScopes(existingBot?.connectorScopes, trustPatch.connectorScopes)) loosened.push("connectorScopes");
       if (body.phoneApps !== undefined && existingBot) {
-        // Compare effective grants: clearing falls back to every app.
+        // Compare effective grants: clearing falls back to the default apps.
         const before = phoneAppsFor(existingBot);
         const after = phoneAppsFor({ ...existingBot, phoneApps: (patch as Pick<Partial<BotRecord>, "phoneApps">).phoneApps });
         if (Object.entries(after).some(([cap, grant]) => !before[cap as keyof typeof before] || (grant === "write" && before[cap as keyof typeof before] === "read"))) loosened.push("phoneApps");
@@ -618,6 +769,7 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         loosened.push("mcpServers");
       }
       if (Object.hasOwn(body, "toolScope") && toolScopeWidens(existingBot?.toolScope, patch.toolScope)) loosened.push("toolScope");
+      if (patch.mayCallPhone === true && existingBot?.mayCallPhone === false) loosened.push("mayCallPhone");
       const browserOrigin = typeof req.headers.origin === "string" && req.headers.origin.trim() !== "";
       if (loosened.length && auth.kind === "loopback" && !DESKTOP_MANAGED && !browserOrigin) {
         if (store.bots.some((candidate) => candidate.busy)) {
@@ -631,13 +783,14 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         await interruptAllDirectThreads(existingBot.id);
         const routine = routines!.activeBotRunForBot(existingBot.id);
         if (routine) await routines!.cancelRun(routine.id);
-        const groupTurn = activeGroupTurnForBot(existingBot.id);
-        if (groupTurn) {
+        const groupTurns = groupTurnsForBot(existingBot.id);
+        for (const groupTurn of groupTurns) {
           cancelGroupTurnOperations(groupTurn.group.id, groupTurn.threadId);
           revokeInternalCapabilitiesForThread(groupTurn.threadId);
-          await runningTurnInstance(existingBot, groupTurn.threadId)?.adapter.interruptTurn(groupTurn.threadId).catch(() => {});
-          closeOpenApprovals(groupTurn.threadId);
         }
+        await Promise.allSettled(groupTurns.map((groupTurn) =>
+          runningTurnInstance(existingBot, groupTurn.threadId)?.adapter.interruptTurn(groupTurn.threadId)));
+        for (const groupTurn of groupTurns) closeOpenApprovals(groupTurn.threadId);
       }
       const chiefMovedSections =
         Boolean(existingBot?.chiefOfStaff) &&
@@ -646,6 +799,15 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         sectionKey(existingBot?.section) !== sectionKey(section);
       let bot: BotRecord | null;
       const freshBrowserBot = store.bot(m[1]);
+      if (memoryModel && freshBrowserBot) {
+        const { instanceId, model } = memoryModel;
+        const instance = registry.get(instanceId);
+        if (instanceId !== (normalizedSelection ?? freshBrowserBot.modelSelection).instanceId || !instance?.openRouter ||
+            !instance.enabled || !instance.models.options.some((option) => option.id === model) ||
+            hostedModels?.allows({ instanceId, model }) === false) {
+          return json(res, 400, { error: "Choose a model from this bot's current OpenRouter connection." });
+        }
+      }
       // Rechecked: the awaits above can yield after the first memory check.
       if (freshBrowserBot && body.memoryEnabled !== undefined &&
           body.memoryEnabled !== (freshBrowserBot.memoryEnabled !== false) &&
@@ -654,30 +816,25 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
       }
       if (Object.hasOwn(body, "toolScope")) {
         if (auth.kind === "session" && !sessions.isLive(auth.session.id)) {
-          return json(res, 401, { error: "unauthorized: this session has expired or was revoked" });
+          return json(res, 401, userError("serverError.auth.sessionRevoked"));
         }
         if (toolScopeWidens(freshBrowserBot?.toolScope, patch.toolScope) && auth.kind === "loopback" && !DESKTOP_MANAGED && !browserOrigin && store.bots.some((candidate) => candidate.busy)) {
           return json(res, 409, { error: "A bot is working right now, so this change has to come from the desktop app or a paired device. Try again once every bot is idle." });
         }
-        if (freshBrowserBot && JSON.stringify(freshBrowserBot.toolScope) !== JSON.stringify(patch.toolScope)
-          && (freshBrowserBot.busy || activeGroupTurnForBot(freshBrowserBot.id))) {
-          return json(res, 409, { error: "Stop this bot's turns before changing its tool selection." });
-        }
       }
-      // A running turn cannot unmount custom servers; rechecked after the awaits above.
+      if (body.connectorScopes !== undefined && widensConnectorScopes(freshBrowserBot?.connectorScopes, trustPatch.connectorScopes) &&
+          auth.kind === "loopback" && !DESKTOP_MANAGED && !browserOrigin &&
+          store.bots.some((candidate) => candidate.busy || activeGroupTurnForBot(candidate.id))) {
+        return json(res, 409, { error: "A bot is working right now, so this change has to come from the desktop app or a paired device. Try again once every bot is idle." });
+      }
       if (body.mcpServers !== undefined) {
         if (auth.kind === "session" && !sessions.isLive(auth.session.id)) {
-          return json(res, 401, { error: "unauthorized: this session has expired or was revoked" });
+          return json(res, 401, userError("serverError.auth.sessionRevoked"));
         }
         if (Array.isArray(freshBrowserBot?.mcpServers) &&
             (requestedMcpServers === undefined || requestedMcpServers.some((name) => !freshBrowserBot.mcpServers!.includes(name))) &&
             auth.kind === "loopback" && !DESKTOP_MANAGED && !browserOrigin && store.bots.some((candidate) => candidate.busy)) {
           return json(res, 409, { error: "A bot is working right now, so this change has to come from the desktop app or a paired device. Try again once every bot is idle." });
-        }
-        if (freshBrowserBot &&
-            JSON.stringify(requestedMcpServers?.toSorted()) !== JSON.stringify(freshBrowserBot.mcpServers?.toSorted()) &&
-            (freshBrowserBot.busy || activeGroupTurnForBot(freshBrowserBot.id))) {
-          return json(res, 409, { error: "Stop this bot's turns before changing its MCP servers." });
         }
       }
       if (normalizedSelection && movedTask) {
@@ -695,27 +852,50 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
           (freshBrowserBot.busy || browserRuntime.heldBy(currentBrowserSession(freshBrowserBot.id, freshBrowserBot.browserProfile)))) {
         return json(res, 409, { error: "Stop the bot and release browser control before changing its profile." });
       }
-      if (Array.isArray(patch.alwaysAllow)) dropRemovedGrants(store, deps.turnBots?.values() ?? [], m[1], patch.alwaysAllow);
+      const beforeVpsAlias = freshBrowserBot ? vpsSshAliasForBot(cfg, freshBrowserBot) : null;
+      // Fires once the alias commits, so a later profile save that throws cannot strand the old tunnel and idle timer.
+      let vpsSwitchNotified = false;
+      const notifyVpsSwitch = (next: BotRecord | null | undefined) => {
+        if (!existingBot || !next || vpsSwitchNotified || vpsSshAliasForBot(cfg, next) === beforeVpsAlias) return;
+        vpsSwitchNotified = true;
+        deps.vpsServerSwitched?.(next);
+      };
+      // A mark goes out with its hold in one frame, below.
+      delete patch.unread;
+      if (Array.isArray(patch.alwaysAllow)) {
+        if (addsAppGrant(patch.alwaysAllow, freshBrowserBot)) return json(res, 409, userError("serverError.botDefaults.invalid"));
+        dropRemovedGrants(store, deps.turnBots?.values() ?? [], m[1], patch.alwaysAllow);
+      }
+      const audienceMoved = freshBrowserBot && Object.hasOwn(patch, "visibility") ? sharingChange(freshBrowserBot.id) : null;
       if (profile.patch.soul !== undefined) {
         if (freshBrowserBot) assertTeamComputerChangeIdle(freshBrowserBot, { ...freshBrowserBot, ...patch } as BotRecord);
       // Runtime fields keep their fail-closed order; only the profile fields commit atomically.
         const runtimePatch = { ...patch };
         for (const field of Object.keys(profile.patch)) delete runtimePatch[field];
-        if (Object.keys(runtimePatch).length) store.patchBot(m[1], runtimePatch);
+        if (Object.keys(runtimePatch).length) notifyVpsSwitch(store.patchBot(m[1], runtimePatch));
         bot = store.patchBotProfile(m[1], profile.patch);
       } else {
         if (freshBrowserBot) assertTeamComputerChangeIdle(freshBrowserBot, { ...freshBrowserBot, ...patch } as BotRecord);
-        bot = store.patchBot(m[1], patch);
+        bot = Object.keys(patch).length ? store.patchBot(m[1], patch) : store.bot(m[1]) ?? null;
       }
       if (!bot) return json(res, 404, { error: "no such bot" });
+      if (typeof body.unread === "boolean") {
+        // A mark skips a routine run or an archived conversation for the open main one (task-record.ts).
+        const target = unreadTargetTask(bot, store.activeTask(bot.id), body.unread);
+        if (target) store.patchTask(bot.id, target.threadId, { unread: body.unread, heldUnread: body.unread ? heldFrom(store.activePath(target.threadId), store.messagesFor(target.threadId)) : undefined });
+        else if (!bot.tasks?.length) bot = store.patchBot(bot.id, { unread: body.unread }) ?? bot;
+      }
       if (body.applyToAllThreads === true && requestedApprovalMode !== "custom") store.setAllThreadApprovalMode(bot.id, requestedApprovalMode);
       if (body.memoryUpkeep === false || body.memoryEnabled === false) memoryUpkeep.dropBot(bot.id);
       if (body.cacheKeepWarm !== undefined) cacheKeepWarm.refresh();
+      if (body.maxThreads !== undefined) deps.threadLimitChanged?.();
       if (computerSpecified && requestedComputer !== undefined) store.clearAutoSurfacePins(m[1], requestedComputer);
       if (normalizedSelection && movedTask) store.patchTask(bot.id, movedTask.threadId, { modelSelection: undefined,
         ...hostedModels?.resetTask(movedTask.modelSelection, normalizedSelection) });
+      if (normalizedSelection && existingBot) deps.modelSwitched?.(bot.id, movedTask?.threadId ?? existingBot.threadId, movedTask?.modelSelection ?? existingBot.modelSelection, normalizedSelection, true);
       if (existingBot) {
         settleBrowserChange(bot, { browserProfile: beforeBrowserProfile, browser: beforeBrowserEnabled }, { closeForBot: (id) => browserLive.closeForBot(id), forgetTemporaryBrowser });
+        notifyVpsSwitch(bot);
       }
       const chiefChanges =
         body.chiefOfStaff === true || chiefMovedSections
@@ -727,12 +907,12 @@ export function createBotPatchRoutes(deps: BotPatchRouteDeps): RouteHandler {
         const now = store.bot(bot.id)!;
         recordProfileChange(bot.id, "user", "api", beforeProfile, profileSnapshot(now));
       }
-      if (Object.hasOwn(patch, "visibility") && JSON.stringify(beforeVisibility ?? "everyone") !== JSON.stringify(bot.visibility ?? "everyone")) {
+      if (audienceMoved && JSON.stringify(beforeVisibility ?? "everyone") !== JSON.stringify(bot.visibility ?? "everyone")) {
         for (const group of store.groups.filter((candidate) => candidate.memberIds.includes(bot!.id))) {
           broadcast({ kind: "group", group: publicGroupState(group) });
         }
         broadcast({ kind: "sections", sections: store.sections });
-        audienceChanged();
+        audienceMoved();
       }
       return json(res, 200, { bot: wireBot(store.bot(bot.id)!),
         ...(vpsLeftOn ? { notice: vpsLeftBehindNotice("Moved", vpsLeftOn, vps.vpsContainerName(bot.id)) } : {}) } satisfies BotUpdateResponse);

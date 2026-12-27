@@ -56,10 +56,11 @@ const privateChat = async (token: string, bot: Bot, title: string) => {
 };
 
 beforeAll(async () => {
-  fx = await launchCloudSendFixture({ onePasswordToken: `ops_fake-team-${randomBytes(8).toString("hex")}`, team: { id: "team-acme-3", name: "Acme", engine: ENGINE } });
+  fx = await launchCloudSendFixture({ onePasswordToken: `ops_fake-team-${randomBytes(8).toString("hex")}`, team: { id: "team-acme-3", name: "Acme", alone: true, engine: ENGINE } });
   team = fx.team!;
   olive = (await team.pair(OLIVE)).token!;
   bob = (await team.pair(BOB)).token!;
+  expect((await team.as(olive, "PUT", "/api/sidebar-sections/coordination", { reach: "open", enabled: false, mode: "all" })).status).toBe(200);
   scout = await create({ name: "Scout", title: "Assistant", section: "Support", reportsTo: BOB.email });
   quill = await create({ name: "Quill", title: "Analyst", section: "Support", reportsTo: BOB.email });
   bolt = await create({ name: "Bolt", title: "Developer", section: "Dev", reportsTo: OLIVE.email });

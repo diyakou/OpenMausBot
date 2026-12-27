@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { readStartupModelCacheEntry, startupModelCachePath, writeStartupModelCache } from "../../startup-model-catalog.ts";
 import { removeTempDir } from "../../testing/cleanup.ts";
 import { runtimeNoticeTool } from "../../chat-notices.ts";
 import { recordEvents, type EventRecorder } from "../../testing/events.ts";
@@ -24,11 +25,11 @@ import {
   openCodeProviderKeysAllowed,
   openMausOwnsWorkingFolder,
   parseOpenCodeModelsOutput,
-  preferredOpenCodeModel,
   resetOpenCodeModelCache,
   setOpenCodeProviderKeyPolicy,
   surveyOpenCodeEfforts,
 } from "./opencode-go.ts";
+import { isFreeOfGoLimit, preferredOpenCodeFallback, preferredOpenCodeModel } from "./opencode-free-models.ts";
 import { ATTACHMENTS_DIR } from "../../attachments.ts";
 import { enginesBinDir, serverInstallFor } from "../../engine-install.ts";
 import { registerFallbackPathDir, registerPathDir, resetPathCacheForTests } from "../../env-path.ts";
@@ -111,6 +112,57 @@ describe("OpenCode catalog", () => {
     expect(discover).toHaveBeenCalledOnce();
   });
 
+  it("shares pending and settled setup checks only for equivalent provider environments", async () => {
+    resetOpenCodeModelCache();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(0);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const load = vi.fn(async (env: Record<string, string | undefined>) => {
+      await pending;
+      if (env.NANO_GPT_API_KEY === "fixture-b") throw new Error("offline");
+      return catalog("provider/a");
+    });
+    const a = { HOME: tmpdir(), NANO_GPT_API_KEY: "fixture-a" };
+    const b = { ...a, NANO_GPT_API_KEY: "fixture-b" };
+    const ready = (env: typeof a, allow = ["HOME", "NANO_GPT_API_KEY"]) => canRunOpenCode(env, FAKE_CLI, load, allow);
+    try {
+      const first = ready(b);
+      clock.mockReturnValue(40_000);
+      const checks = [first, ready(a), ready({ NANO_GPT_API_KEY: a.NANO_GPT_API_KEY, HOME: a.HOME }, ["NANO_GPT_API_KEY", "HOME"]), ready(b)];
+      release();
+      expect(await Promise.all(checks)).toEqual([false, true, true, false]);
+      clock.mockReturnValue(69_999);
+      expect(await ready(a)).toBe(true);
+      expect(await ready(b)).toBe(false);
+      expect(load).toHaveBeenCalledTimes(2);
+      clock.mockReturnValue(70_000);
+      expect(await ready(b)).toBe(false);
+      expect(load).toHaveBeenCalledTimes(3);
+      resetOpenCodeModelCache();
+      expect(await ready(b)).toBe(false);
+      expect(load).toHaveBeenCalledTimes(4);
+    } finally {
+      release();
+      clock.mockRestore();
+      resetOpenCodeModelCache();
+    }
+  });
+
+  it("checks readiness again for a different config, login or boxed provider allowance", async () => {
+    resetOpenCodeModelCache();
+    const env = { HOME: tmpdir(), NANO_GPT_API_KEY: "fixture" };
+    const load = vi.fn(async () => ({ default: "", options: [] }));
+    const cli = "configured-opencode";
+    await canRunOpenCode(env, cli, load);
+    for (const change of [
+      { XDG_DATA_HOME: "data" }, { XDG_CONFIG_HOME: "config" }, { OPENCODE_CONFIG: "other.json" },
+      { OPENCODE_CONFIG_CONTENT: '{"model":"provider/other"}' }, { OPENCODE_AUTH_CONTENT: '{"provider":{"key":"fixture"}}' },
+    ]) await canRunOpenCode({ ...env, ...change }, cli, load);
+    await canRunOpenCode(env, cli, load, ["NANO_GPT_API_KEY"]);
+    expect(load).toHaveBeenCalledTimes(7);
+    resetOpenCodeModelCache();
+  });
+
   it("accepts header-only output from older CLIs and rejects malformed lines", () => {
     const models = parseOpenCodeModelsOutput([
       "Available models",
@@ -123,6 +175,27 @@ describe("OpenCode catalog", () => {
       "opencode/big-pickle",
       "openrouter/anthropic/claude-sonnet-5",
     ]);
+  });
+
+  it("skips edit discovery when opencode.json is absent", async () => {
+    const home = mkdtempSync(join(tmpdir(), "omb-no-opencode-config-"));
+    let calls = 0;
+    const driver = createOpenCodeDriver(async () => {
+      calls++;
+      return catalog("opencode/big-pickle");
+    }, { everyMs: Infinity, liveLists: [] });
+    const instance = await driver.create({
+      instanceId: "opencode-missing-config", displayName: "OpenCode",
+      environment: { XDG_CONFIG_HOME: home }, enabled: true, config: driver.defaultConfig(),
+    });
+    try {
+      const before = calls;
+      await Promise.all([instance.prepareModelList!(), instance.prepareModelList!()]);
+      expect(calls).toBe(before);
+    } finally {
+      await instance.dispose();
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it("refreshes the same instance catalog on each explicit refresh", async () => {
@@ -298,6 +371,130 @@ describe("OpenCode catalog", () => {
     }
   });
 
+  describe("work OpenCode goes on with after its turn", () => {
+    // OpenCode 2.3+ moves a shell command still running at its timeout to the background, and its finish wakes a turn
+    // that no session/prompt asked for. Only deleting the session ends its background jobs.
+    const scratches: string[] = [];
+    afterEach(async () => { for (const dir of scratches.splice(0)) await removeTempDir(dir); });
+    const start = async (id: string, extra: Record<string, string> = {}) => {
+      const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-background-"));
+      scratches.push(scratch);
+      mkdirSync(join(scratch, "opencode"), { recursive: true });
+      writeFileSync(join(scratch, "opencode", "auth.json"), JSON.stringify({ opencode: { type: "api", key: "zen-secret" } }));
+      const files = { woken: join(scratch, "woken"), rpc: join(scratch, "rpc.jsonl"), dump: join(scratch, "dump.json") };
+      const instance = await createOpenCodeDriver(async () => catalog("opencode/big-pickle")).create({
+        instanceId: id,
+        displayName: "OpenCode",
+        environment: { XDG_DATA_HOME: scratch, OPENCODE_API_KEY: "", FAKE_ACP_MODELS: "opencode/big-pickle", FAKE_ACP_MODE: "background-wake",
+          FAKE_ACP_WOKEN_FILE: files.woken, FAKE_ACP_RPC_APPEND_FILE: files.rpc, FAKE_ACP_DUMP: files.dump, FAKE_ACP_STEP_MS: "100", ...extra },
+        enabled: true,
+        config: { cli: FAKE_CLI, fullAuto: true },
+      });
+      const calls = () => existsSync(files.rpc)
+        ? readFileSync(files.rpc, "utf8").trim().split("\n").map((line) => JSON.parse(line) as { pid: number; method: string; sessionId?: string }) : [];
+      const steps = () => existsSync(files.woken) ? readFileSync(files.woken, "utf8").trim().split("\n").length : 0;
+      const ask = async (threadId: string, text: string) => {
+        const { turnId } = await instance.adapter.sendTurn({ threadId, text, model: "opencode/big-pickle" });
+        return recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+      };
+      const recorder = recordEvents(instance.adapter);
+      return { instance, recorder, files, calls, steps, ask };
+    };
+    const until = async (check: () => boolean) => {
+      for (let i = 0; i < 400 && !check(); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+      expect(check()).toBe(true);
+    };
+    const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    const promptedSession = (calls: () => Array<{ method: string; sessionId?: string }>) =>
+      calls().filter((call) => call.method === "session/prompt").at(-1)?.sessionId;
+
+    it("ends a turn its background command wakes between ours, keeps the history in a fork, and drops its output", async () => {
+      const { instance, recorder, calls, steps, ask } = await start("opencode-background-wake");
+      const threadId = "t-opencode-background-wake";
+      try {
+        expect(await ask(threadId, "build it")).toMatchObject({ ok: true });
+        expect(JSON.stringify(recorder.events)).toContain("build started");
+        const session = promptedSession(calls)!;
+        await until(() => calls().some((call) => call.method === "session/close" && call.sessionId === `${session}-fork`));
+        const methods = calls().map((call) => `${call.method} ${call.sessionId ?? ""}`.trim());
+        expect(methods.slice(methods.indexOf(`session/fork ${session}`))).toEqual(expect.arrayContaining([
+          `session/delete ${session}`, `session/close ${session}-fork`]));
+        // The woken turn stops once its session is deleted, and nothing of it reached the chat.
+        const woken = steps();
+        expect(woken).toBeGreaterThan(0);
+        await pause(400);
+        expect(steps()).toBe(woken);
+        expect(JSON.stringify(recorder.events)).not.toContain("WOKEN");
+        expect(recorder.events.filter((event) => event.type === "turn.completed")).toHaveLength(1);
+
+        const second = await ask(threadId, "and now?");
+        expect(second).toMatchObject({ ok: true });
+        expect(JSON.stringify(recorder.events.filter((event) => "turnId" in event && event.turnId === second.turnId))).toContain("second answer");
+        // The thread goes on in the fork, loaded again with the bot's own MCP servers.
+        expect(calls().filter((call) => call.method === "session/load").at(-1)?.sessionId).toBe(`${session}-fork`);
+        expect(promptedSession(calls)).toBe(`${session}-fork`);
+        expect(recorder.events).toEqual(expect.arrayContaining([expect.objectContaining({ type: "session.started", turnId: second.turnId, sessionId: `${session}-fork` })]));
+        expect(JSON.stringify(recorder.events)).not.toContain("WOKEN");
+      } finally {
+        recorder.stop();
+        await instance.dispose();
+      }
+    });
+
+    it("ends the session's background work when the person stops the turn, before it can wake a turn", async () => {
+      // The job wakes its turn 1.5 s after it starts, unless its session is deleted first.
+      const { instance, recorder, calls, steps, ask } = await start("opencode-background-stop", { FAKE_ACP_WAKE_MS: "1500" });
+      const threadId = "t-opencode-background-stop";
+      try {
+        const { turnId } = await instance.adapter.sendTurn({ threadId, text: "build it STOP_ME", model: "opencode/big-pickle" });
+        await until(() => JSON.stringify(recorder.events).includes("build started"));
+        const startedAt = Date.now();
+        await instance.adapter.interruptTurn(threadId);
+        expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId)).toMatchObject({ stopReason: "cancelled" });
+        const session = promptedSession(calls)!;
+        await until(() => calls().some((call) => call.method === "session/delete" && call.sessionId === session));
+        expect(calls().some((call) => call.method === "session/fork" && call.sessionId === session)).toBe(true);
+        await pause(Math.max(0, 1_800 - (Date.now() - startedAt)));
+        expect(steps()).toBe(0);
+        // The next message goes on in the fork.
+        expect(await ask(threadId, "go on")).toMatchObject({ ok: true });
+        expect(promptedSession(calls)).toBe(`${session}-fork`);
+        expect(JSON.stringify(recorder.events)).not.toContain("WOKEN");
+      } finally {
+        recorder.stop();
+        await instance.dispose();
+      }
+    });
+
+    it("leaves an OpenCode that cannot fork and delete sessions as it is", async () => {
+      const { instance, recorder, calls, steps, ask } = await start("opencode-background-no-fork", { FAKE_ACP_NO_FORK: "1" });
+      const threadId = "t-opencode-background-no-fork";
+      try {
+        expect(await ask(threadId, "build it")).toMatchObject({ ok: true });
+        const session = promptedSession(calls)!;
+        await until(() => steps() > 0);
+        expect(await ask(threadId, "and now?")).toMatchObject({ ok: true });
+        expect(promptedSession(calls)).toBe(session);
+        expect(calls().filter((call) => ["session/fork", "session/delete", "session/close"].includes(call.method))).toEqual([]);
+      } finally {
+        recorder.stop();
+        await instance.dispose();
+      }
+    });
+
+    it("starts OpenCode without the person's own CLAUDE.md instructions", async () => {
+      const { instance, recorder, files, ask } = await start("opencode-no-claude-md");
+      try {
+        expect(await ask("t-opencode-no-claude-md", "hello")).toMatchObject({ ok: true });
+        const env = (JSON.parse(readFileSync(files.dump, "utf8")) as { env: Record<string, string> }).env;
+        expect(env.OPENCODE_DISABLE_CLAUDE_CODE_PROMPT).toBe("1");
+      } finally {
+        recorder.stop();
+        await instance.dispose();
+      }
+    });
+  });
+
   it("classifies ACP's standard authentication error", () => {
     expect(classifyOpenCodeError({ code: -32000 })).toBe("invalid_credentials");
   });
@@ -363,6 +560,8 @@ describe("OpenCode catalog", () => {
     ['AI_APICallError: Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode.ai/go', "model"],
     ["Internal error: FreeUsageLimitError: free models are limited today", "model"],
     ['OpenCode reached a usage limit (“Free usage limit reached. Free models work in OpenCode”) and is waiting it out without replying, so this turn was stopped.', "model"],
+    // A limit that names no provider reaches the whole account; a Go refusal does too when no catalog lists its models
+    // (the Go-scoped reads are covered with a catalog below).
     ["Internal error: Monthly usage limit reached for this key", "engine"],
     ["Internal error: GoUsageLimitError: the Go allowance is used up", "engine"],
     ["GoUsageLimitError: usage limit reached", "engine"],
@@ -398,8 +597,78 @@ describe("OpenCode catalog", () => {
       expect(facts.limitModels).toEqual(expect.arrayContaining(["opencode-go/minimax-m3", "opencode-go/glm-5.3"]));
       expect(facts.limitModels).not.toContain("opencode/deepseek-v4.1-flash-free");
     }
-    expect(openCodeLimitFacts("OpenCode Go weekly usage limit reached", "opencode/big-pickle", catalog), "a limit met by another model still holds the account")
-      .toEqual({ limit: "engine" });
+    // The refusal names Go even when the session's selected model says otherwise (a session-level fallback ran a Go
+    // model): the Go subscription's models are held, and Zen's keep working.
+    const misread = openCodeLimitFacts("OpenCode Go weekly usage limit reached", "opencode/big-pickle", catalog);
+    expect(misread).toEqual({ limit: "model", limitModels: expect.arrayContaining(["opencode-go/glm-5.3", "opencode-go/minimax-m3"]) });
+    expect(misread.limitModels).not.toContain("opencode/big-pickle");
+    // A Go refusal seen with no model selected still holds just the Go models the catalog lists.
+    expect(openCodeLimitFacts("Internal error: GoUsageLimitError: the Go allowance is used up", undefined, catalog))
+      .toEqual({ limit: "model", limitModels: ["opencode-go/glm-5.3", "opencode-go/minimax-m3"] });
+  });
+
+  it("leaves the Go plan's free models out of a Go limit", () => {
+    const catalog = parseOpenCodeModelsOutput([
+      "opencode-go/beam-contributor", JSON.stringify({ cost: { input: 0, output: 0 } }),
+      "opencode-go/iceman-contributor-free", JSON.stringify({ cost: { input: 0, output: 0 } }),
+      "opencode-go/muse-spark-1.3-contributor", JSON.stringify({ cost: { input: 0.1, output: 0.2 } }),
+      "opencode-go/glm-5.3", JSON.stringify({ cost: { input: 1, output: 2 } }),
+    ].join("\n"))!;
+    const said = "OpenCode Go weekly usage limit reached";
+    const paid = ["opencode-go/glm-5.3", "opencode-go/muse-spark-1.3-contributor"];
+    expect(openCodeLimitFacts(said, "opencode-go/glm-5.3", catalog).limitModels?.toSorted()).toEqual(paid);
+    // The list a restart or OpenCode 2 gives has no prices.
+    const unpriced = { default: "", options: catalog.options };
+    expect(openCodeLimitFacts(said, "opencode-go/glm-5.3", undefined, unpriced).limitModels?.toSorted()).toEqual(paid);
+    expect(openCodeLimitFacts(said, "opencode-go/beam-contributor", catalog).limitModels, "the model that was refused is held, free or not")
+      .toContain("opencode-go/beam-contributor");
+  });
+
+  it("never widens a Go limit to the account when every listed Go model is free", () => {
+    const catalog = parseOpenCodeModelsOutput([
+      "opencode/big-pickle", JSON.stringify({ cost: { input: 0, output: 0 } }),
+      "opencode-go/beam-contributor", JSON.stringify({ cost: { input: 0, output: 0 } }),
+    ].join("\n"))!;
+    for (const model of ["opencode/big-pickle", undefined]) {
+      expect(openCodeLimitFacts("OpenCode Go weekly usage limit reached", model, catalog))
+        .toEqual({ limit: "model", limitModels: ["opencode-go/beam-contributor"] });
+    }
+  });
+
+  it("holds a Go model that was free once its listing prices it", () => {
+    const priced = parseOpenCodeModelsOutput([
+      "opencode-go/beam-contributor", JSON.stringify({ cost: { input: 1, output: 2 } }),
+      "opencode-go/glm-5.3", JSON.stringify({ cost: { input: 1, output: 2 } }),
+    ].join("\n"))!;
+    expect(isFreeOfGoLimit("opencode-go/beam-contributor", priced)).toBe(false);
+    expect(isFreeOfGoLimit("opencode-go/beam-contributor")).toBe(true);
+    expect(isFreeOfGoLimit("opencode-go/glm-5.3")).toBe(false);
+    expect(openCodeLimitFacts("GoUsageLimitError", "opencode-go/glm-5.3", priced).limitModels).toContain("opencode-go/beam-contributor");
+    expect(openCodeLimitFacts("GoUsageLimitError", "opencode-go/glm-5.3", undefined, priced).limitModels, "while the list is read again")
+      .toContain("opencode-go/beam-contributor");
+  });
+
+  // A usage limit on one provider's key holds that provider's models: Zen, OpenRouter and the other providers the
+  // instance serves share nothing with it.
+  it("holds a limit on one provider's key to that provider's models", () => {
+    const catalog = parseOpenCodeModelsOutput([
+      "opencode/big-pickle", JSON.stringify({ cost: { input: 1, output: 2 } }),
+      "openrouter/anthropic/claude-sonnet-5", JSON.stringify({ cost: { input: 1, output: 2 } }),
+      "openrouter/openai/gpt-6", JSON.stringify({ cost: { input: 1, output: 2 } }),
+      "opencode-go/minimax-m3", JSON.stringify({ cost: { input: 1, output: 2 } }),
+      "ollama_cloud/qwen3-coder", JSON.stringify({}),
+    ].join("\n"))!;
+    const facts = openCodeLimitFacts("Internal error: Monthly usage limit reached for this key", "openrouter/openai/gpt-6", catalog);
+    expect(facts.limit).toBe("model");
+    expect(facts.limitModels).toEqual(expect.arrayContaining(["openrouter/openai/gpt-6", "openrouter/anthropic/claude-sonnet-5"]));
+    expect(facts.limitModels).not.toContain("opencode/big-pickle");
+    expect(facts.limitModels).not.toContain("opencode-go/minimax-m3");
+    // A lowercase "go" in another provider's refusal is not the Go subscription's limit.
+    expect(openCodeLimitFacts("Internal error: go to your dashboard, monthly usage limit reached", "openrouter/openai/gpt-6", catalog).limitModels)
+      .toEqual(expect.arrayContaining(["openrouter/openai/gpt-6", "openrouter/anthropic/claude-sonnet-5"]));
+    // A limit met on a model of an unknown provider still holds just that model, never the account.
+    expect(openCodeLimitFacts("Internal error: Monthly usage limit reached for this key", "unlisted/one-off", catalog))
+      .toEqual({ limit: "model", limitModels: ["unlisted/one-off"] });
   });
 
   it("classifies OpenCode 2's authentication refusal and leaves real internal errors alone", () => {
@@ -618,6 +887,60 @@ describe("OpenCode catalog discovery from the ACP session", () => {
     expect(preferredOpenCodeModel([], null)).toBe("");
   });
 
+  it("never puts another model in the place of a paid, local or other provider's one", () => {
+    const offered = ["opencode/claude-sonnet-5-5", "opencode/deepseek-v4.1-flash-free"];
+    for (const wanted of ["opencode-go/deepseek-v4.1-flash", "opencode/claude-haiku-4", "openrouter/meta-llama/llama-3.3-70b-free", "ollama/qwen3"]) {
+      expect(preferredOpenCodeFallback(offered, "opencode/claude-sonnet-5-5", "opencode/deepseek-v4.1-flash-free", wanted), wanted).toBeNull();
+    }
+    expect(preferredOpenCodeFallback(offered, "opencode/claude-sonnet-5-5", "opencode/deepseek-v4.1-flash-free"))
+      .toBe("opencode/deepseek-v4.1-flash-free");
+  });
+
+  it("puts only a free model of OpenCode's in the place of a free one", () => {
+    const offered = ["opencode/claude-sonnet-5-5", "ollama/qwen3", "opencode/big-pickle", "opencode/deepseek-v4.1-flash-free"];
+    for (const wanted of ["opencode/north-nano-code-free", "opencode-go/beam-contributor"]) {
+      expect(preferredOpenCodeFallback(offered, "opencode/claude-sonnet-5-5", "opencode/claude-sonnet-5-5", wanted), wanted).toBe("opencode/deepseek-v4.1-flash-free");
+    }
+    expect(preferredOpenCodeFallback(offered.slice(0, 3), "ollama/qwen3", "ollama/qwen3", "opencode/north-nano-code-free")).toBe("opencode/big-pickle");
+    expect(preferredOpenCodeFallback(offered.slice(0, 2), "ollama/qwen3", "ollama/qwen3", "opencode/north-nano-code-free")).toBeNull();
+    const priced = parseOpenCodeModelsOutput(["opencode/big-pickle", JSON.stringify({ cost: { input: 1, output: 2 } })].join("\n"))!;
+    expect(preferredOpenCodeFallback(offered, "opencode/claude-sonnet-5-5", "", "opencode/big-pickle")).toBe("opencode/deepseek-v4.1-flash-free");
+    expect(preferredOpenCodeFallback(offered, "opencode/claude-sonnet-5-5", "", "opencode/big-pickle", priced)).toBeNull();
+  });
+
+  it("keeps a free model the session is on while OpenCode still has it, though the session's list leaves it out", () => {
+    const beam = "opencode-go/beam-contributor", offered = ["opencode/deepseek-v4.1-flash-free"];
+    expect(preferredOpenCodeFallback(offered, beam, "", beam, catalog(beam, ...offered))).toBeNull();
+    expect(preferredOpenCodeFallback(offered, beam, "", beam, catalog(...offered))).toBe(offered[0]);
+  });
+
+  it("keeps price metadata on the list that stands in when both probes fail", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-standin-prices-"));
+    const modelsFile = join(scratch, "models");
+    const costs = JSON.stringify({
+      "opencode/big-pickle": { input: 0, output: 0 },
+      "anthropic/claude-sonnet-5": { input: 3, output: 15 },
+    });
+    try {
+      const env = {
+        ...process.env, HOME: scratch, FAKE_ACP_MODELS_FILE: modelsFile, FAKE_ACP_MODEL_COSTS: costs,
+      };
+      writeFileSync(modelsFile, "anthropic/claude-sonnet-5,opencode/big-pickle");
+      const priced = await discoverOpenCodeModels(env, FAKE_CLI);
+      expect(priced.default).toBe("opencode/big-pickle");
+      writeFileSync(modelsFile, "");
+      const stoodIn = await discoverOpenCodeModels(env, FAKE_CLI);
+      expect(stoodIn).not.toBe(priced);
+      expect(preferredOpenCodeModel(
+        ["anthropic/claude-sonnet-5", "opencode/big-pickle"],
+        "anthropic/claude-sonnet-5",
+        stoodIn,
+      )).toBe("opencode/big-pickle");
+    } finally {
+      await removeTempDir(scratch);
+    }
+  });
+
   it("builds the catalog from ACP and adds OpenCode 1's metadata", async () => {
     const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-discover-"));
     try {
@@ -660,6 +983,68 @@ describe("OpenCode catalog discovery from the ACP session", () => {
   });
 
   const efforts = (ids: string[]) => ({ currentValue: "default", options: ids.map((value) => ({ value, name: value === "xhigh" ? "Xhigh" : value })) });
+
+  it("keeps the Go models a partial listing dropped while the Go login is still on file", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-go-hold-"));
+    try {
+      const goEnv = {
+        ...process.env, HOME: scratch, XDG_DATA_HOME: scratch, FAKE_ACP_MODELS_FILE: join(scratch, "models"),
+        OPENCODE_AUTH_CONTENT: JSON.stringify({ "opencode-go": { access: "tok", type: "oauth" } }),
+        FAKE_ACP_MODEL_COSTS: JSON.stringify({
+          "opencode/big-pickle": { input: 0, output: 0 },
+          "anthropic/claude-sonnet-5": { input: 3, output: 15 },
+        }),
+      };
+      writeFileSync(goEnv.FAKE_ACP_MODELS_FILE, "opencode/big-pickle,opencode-go/minimax-m3");
+      const full = await discoverOpenCodeModels(goEnv, FAKE_CLI);
+      expect(full.options.some((option) => option.id === "opencode-go/minimax-m3")).toBe(true);
+      // OpenCode 2's shared service can answer before its catalog refetch has reached Go: the partial read keeps the
+      // earlier Go models instead of hiding the provider.
+      writeFileSync(goEnv.FAKE_ACP_MODELS_FILE, "opencode/big-pickle");
+      const partial = await discoverOpenCodeModels({ ...goEnv }, FAKE_CLI);
+      expect(partial.options.map((option) => option.id)).toEqual(["opencode/big-pickle", "opencode-go/minimax-m3"]);
+      expect(preferredOpenCodeModel(
+        ["anthropic/claude-sonnet-5", "opencode/big-pickle"],
+        "anthropic/claude-sonnet-5",
+        partial,
+      )).toBe("opencode/big-pickle");
+      // Saved for the next start as unconfirmed, so that start reads the catalog again.
+      const cacheId = `opencode-go-hold-${process.pid}`;
+      try {
+        writeStartupModelCache(cacheId, partial);
+        expect(readStartupModelCacheEntry(cacheId)?.checkedAt).toBe(0);
+      } finally {
+        rmSync(startupModelCachePath(cacheId)!, { force: true });
+      }
+      const other = await discoverOpenCodeModels({ ...goEnv, OPENCODE_AUTH_CONTENT: JSON.stringify({ "opencode-go": { key: "other" } }) }, FAKE_CLI);
+      expect(other.options.map((option) => option.id)).toEqual(["opencode/big-pickle"]);
+      const loggedOut = await discoverOpenCodeModels({ ...goEnv, OPENCODE_AUTH_CONTENT: "" }, FAKE_CLI);
+      expect(loggedOut.options.map((option) => option.id)).toEqual(["opencode/big-pickle"]);
+    } finally {
+      await removeTempDir(scratch);
+    }
+  });
+
+  it("retains partial Go models only until the key in the same auth file rotates", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-go-rotation-"));
+    try {
+      const env = { ...process.env, HOME: scratch, XDG_DATA_HOME: scratch, OPENCODE_AUTH_CONTENT: "", FAKE_ACP_MODELS_FILE: join(scratch, "models") };
+      const auth = join(scratch, "opencode", "auth.json");
+      mkdirSync(dirname(auth));
+      const login = (key: string) => {
+        writeFileSync(auth, JSON.stringify({ "opencode-go": { type: "api", key } }));
+        utimesSync(auth, 1000, 1000);
+      };
+      const read = async () => (await discoverOpenCodeModels(env, FAKE_CLI)).options.map((option) => option.id);
+      login("fixture-a");
+      writeFileSync(env.FAKE_ACP_MODELS_FILE, "opencode/big-pickle,opencode-go/minimax-m3");
+      expect(await read()).toEqual(["opencode/big-pickle", "opencode-go/minimax-m3"]);
+      writeFileSync(env.FAKE_ACP_MODELS_FILE, "opencode/big-pickle");
+      expect(await read()).toEqual(["opencode/big-pickle", "opencode-go/minimax-m3"]);
+      login("fixture-b");
+      expect(await read()).toEqual(["opencode/big-pickle"]);
+    } finally { await removeTempDir(scratch); }
+  });
 
   it("offers each model's efforts on OpenCode 2, where only its ACP session names them", async () => {
     const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-discover-v2-efforts-"));
@@ -905,7 +1290,8 @@ describe("OpenCode turns without a sign-in gate", () => {
     try {
       const { done, events } = await f.run("t-go-limit", "opencode/big-pickle");
       expect(done).toMatchObject({ ok: false, stopReason: "quota" });
-      expect(events.find((event) => event.type === "runtime.error")).toMatchObject({ limit: "engine", message: expect.stringMatching(/usage limit/i) });
+      // The failed call's log row names opencode-go/kimi-k3, so the hold is that provider's, not the account's.
+      expect(events.find((event) => event.type === "runtime.error")).toMatchObject({ limit: "model", message: expect.stringMatching(/usage limit/i) });
     } finally {
       vi.unstubAllEnvs();
       vi.restoreAllMocks();
@@ -934,14 +1320,14 @@ describe("OpenCode turns without a sign-in gate", () => {
     }
   });
 
-  it("marks OpenCode's own usage-limit refusal as the account's limit, so another AI can carry on", async () => {
+  it("marks OpenCode's own usage-limit refusal as its provider's models, so another AI can carry on", async () => {
     const f = await open("opencode-gave-up", (scratch) => ({ FAKE_ACP_MODELS: "opencode/big-pickle", FAKE_ACP_RPC_FAILURE_FILE: join(scratch, "failure.json") }));
     writeFileSync(join(f.scratch, "failure.json"), JSON.stringify({
       code: -32603, message: "Internal error: Monthly usage limit reached for this key", data: { service: "session", errorName: "APIError" },
     }));
     const { done, events } = await f.run("t-gave-up", "opencode/big-pickle");
     expect(done).toMatchObject({ ok: false });
-    expect(events.find((event) => event.type === "runtime.error")).toMatchObject({ limit: "engine" });
+    expect(events.find((event) => event.type === "runtime.error")).toMatchObject({ limit: "model", limitModels: ["opencode/big-pickle"] });
   });
 
   it("stops an engine with no open request, no CPU use and nothing logged after a few minutes, not the full silence guard", async () => {
@@ -973,9 +1359,9 @@ describe("OpenCode after a login added since its process started", () => {
     }
     resetOpenCodeModelCache();
   });
-  const open = async () => {
+  const open = async ({ held = false } = {}) => {
     const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-login-"));
-    const modelsFile = join(scratch, "models");
+    const modelsFile = join(scratch, "models"), gate = join(scratch, "gate");
     writeFileSync(modelsFile, "opencode/big-pickle");
     const driver = createOpenCodeDriver(async () => catalog("opencode/big-pickle", added));
     const instance = await driver.create({
@@ -985,12 +1371,16 @@ describe("OpenCode after a login added since its process started", () => {
         HOME: scratch, USERPROFILE: scratch, XDG_CONFIG_HOME: scratch, XDG_DATA_HOME: join(scratch, "data"),
         FAKE_ACP_MODELS_FILE: modelsFile, FAKE_ACP_LAUNCH_COUNT_FILE: join(scratch, "launches"),
         FAKE_ACP_RPC_APPEND_FILE: join(scratch, "rpc.jsonl"),
+        ...(held ? { FAKE_ACP_MODE: "echo-gated", FAKE_ACP_GATE_FILE: gate } : {}),
       },
     });
     const recorder = recordEvents(instance.adapter);
     fixtures.push({ scratch, instance, recorder });
-    const run = async (model: string) => {
-      const { turnId } = await instance.adapter.sendTurn({ threadId: "t-login", text: "hello", model });
+    // Each conversation has a folder of its own: only then does another one join a process that already runs.
+    const run = async (model: string, threadId = "t-login") => {
+      const cwd = join(scratch, "conversations", threadId);
+      mkdirSync(cwd, { recursive: true });
+      const { turnId } = await instance.adapter.sendTurn({ threadId, text: "hello", model, cwd });
       const done = await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
       return { done, events: recorder.events.filter((event) => event.turnId === turnId) };
     };
@@ -1002,7 +1392,7 @@ describe("OpenCode after a login added since its process started", () => {
       mkdirSync(join(scratch, "data", "opencode"), { recursive: true });
       writeFileSync(join(scratch, "data", "opencode", "auth.json"), JSON.stringify({ openrouter: { type: "api", key: "sk-or-fixture" } }));
     };
-    return { run, launches, prompts, login, modelsFile };
+    return { run, launches, prompts, login, modelsFile, release: () => writeFileSync(gate, "") };
   };
 
   it("starts a fresh process once OpenCode's logins change, and runs the new model", async () => {
@@ -1016,18 +1406,112 @@ describe("OpenCode after a login added since its process started", () => {
     expect(f.launches()).toBe(2);
   });
 
-  it("never swaps a model the catalog lists for another one, and retries on a fresh process", async () => {
+  it.each([
+    ["in the same conversation", "t-login"],
+    ["in a new conversation, which joins the process that already runs", "t-new"],
+  ])("runs a model the catalog lists on a fresh process when the running one lacks it, %s", async (_where, threadId) => {
     const f = await open();
     expect((await f.run("opencode/big-pickle")).done).toMatchObject({ ok: true });
     writeFileSync(f.modelsFile, `opencode/big-pickle,${added}`);
-    const stale = await f.run(added);
-    expect(stale.done).toMatchObject({ ok: false });
-    expect(stale.events.some((event) => event.type === "runtime.notice")).toBe(false);
-    expect(stale.events.find((event) => event.type === "runtime.error")).toMatchObject({ message: expect.stringContaining(added) });
-    expect(f.prompts()).toBe(1);
-    const retry = await f.run(added);
-    expect(retry.done).toMatchObject({ ok: true });
+    const { done, events } = await f.run(added, threadId);
+    expect(done).toMatchObject({ ok: true });
+    expect(events.filter((event) => event.type === "runtime.notice" || event.type === "runtime.error")).toEqual([]);
+    expect(events.filter((event) => event.type === "session.started").at(-1)).toMatchObject({ model: added });
+    expect(f.prompts()).toBe(2);
     expect(f.launches()).toBe(2);
+  });
+
+  it("leaves the old process to the conversations that run in it", async () => {
+    const f = await open({ held: true });
+    const first = f.run("opencode/big-pickle");
+    await expect.poll(f.prompts, { timeout: 15_000 }).toBe(1);
+    writeFileSync(f.modelsFile, `opencode/big-pickle,${added}`);
+    const second = f.run(added, "t-new");
+    await expect.poll(f.prompts, { timeout: 15_000 }).toBe(2);
+    f.release();
+    for (const { done } of await Promise.all([first, second])) expect(done).toMatchObject({ ok: true });
+    expect((await f.run("opencode/big-pickle")).done).toMatchObject({ ok: true });
+    expect(f.launches()).toBe(2);
+  });
+
+  it("starts one fresh process, then says so, when that one lacks the model too", async () => {
+    const f = await open();
+    expect((await f.run("opencode/big-pickle")).done).toMatchObject({ ok: true });
+    const { done, events } = await f.run(added);
+    expect(done).toMatchObject({ ok: false });
+    expect(events.filter((event) => event.type === "runtime.error")).toEqual([expect.objectContaining({
+      message: `OpenCode can't use the model ${added} here, so choose another model for this bot.`, unsent: true,
+    })]);
+    expect(f.prompts()).toBe(1);
+    expect(f.launches()).toBe(2);
+  });
+});
+
+// Recorded from opencode 2.4.5: session/load names the model the session ran on though its list, read with another login,
+// lacks it; a set of a model it lacks answers -32602; a prompt on one it can't run answers -32603 provider.no-route.
+describe("OpenCode when a session's list lacks the bot's model", () => {
+  const PAID = "opencode/claude-sonnet-5-5", FREE = "opencode/deepseek-v4.1-flash-free", GO = "opencode-go/deepseek-v4.1-flash", GONE = "opencode/north-nano-code-free";
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0)) await cleanup();
+    resetOpenCodeModelCache();
+  });
+
+  /** One turn of a bot set to `wanted`; `on`: the model its session is on, a loaded one with `loaded`. */
+  const turn = async ({ wanted, app, session, on, loaded = false, refused }: { wanted: string; app: string[]; session: string[]; on: string; loaded?: boolean; refused?: unknown }) => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-opencode-unlisted-")), refusal = join(scratch, "refusal.json"), rpc = join(scratch, "rpc.jsonl"), dump = join(scratch, "dump");
+    if (refused) writeFileSync(refusal, JSON.stringify(refused));
+    const instance = await createOpenCodeDriver(async () => ({ ...catalog(...app), default: app.find((id) => id.endsWith("-free")) ?? app[0]! })).create({
+      instanceId: "opencode-unlisted", displayName: "OpenCode", enabled: true, config: { cli: FAKE_CLI, fullAuto: false, workspace: scratch },
+      environment: {
+        HOME: scratch, USERPROFILE: scratch, XDG_CONFIG_HOME: scratch, XDG_DATA_HOME: scratch, OPENCODE_API_KEY: "fixture-key",
+        FAKE_ACP_MODELS: session.join(","), [loaded ? "FAKE_ACP_LOADED_MODEL" : "AGY_ACP_DEFAULT_MODEL"]: on,
+        FAKE_ACP_RPC_APPEND_FILE: rpc, FAKE_ACP_DUMP: dump, ...(refused ? { FAKE_ACP_RPC_FAILURE_FILE: refusal } : {}),
+      },
+    });
+    const recorder = recordEvents(instance.adapter);
+    cleanups.push(async () => { recorder.stop(); await instance.dispose(); await removeTempDir(scratch); });
+    await instance.startupModelRefresh;
+    const { turnId } = await instance.adapter.sendTurn({ threadId: "t-unlisted", text: "hello", model: wanted, ...(loaded ? { resumeCursor: "fake-acp-session" } : {}) });
+    const done = await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    const said = recorder.events.flatMap((event) => event.type === "runtime.notice" || event.type === "runtime.error" ? [{ type: event.type, message: event.message, text: event.text }] : []);
+    const prompted = readFileSync(rpc, "utf8").trim().split("\n").some((line) => (JSON.parse(line) as { method: string }).method === "session/prompt");
+    const set = existsSync(`${dump}.config.json`) ? (JSON.parse(readFileSync(`${dump}.config.json`, "utf8")) as Array<{ params: { value: string } }>).map(({ params }) => params.value) : [];
+    return { ok: (done as { ok: boolean }).ok, ran: recorder.events.find((event) => event.type === "session.started")?.model, said, prompted, set };
+  };
+  const cannotUse = (model: string) => [{
+    type: "runtime.error", message: `OpenCode can't use the model ${model} here, so choose another model for this bot.`,
+    text: { key: "chat.notice.modelNoRoute", params: { provider: "OpenCode", model } },
+  }];
+
+  it("goes on with the model a loaded session is on", async () => {
+    expect(await turn({ wanted: GO, app: [GO, PAID, FREE], session: [PAID, FREE], on: GO, loaded: true }))
+      .toEqual({ ok: true, ran: GO, said: [], prompted: true, set: [] });
+  });
+
+  it("says that OpenCode can't use that model when the prompt is refused", async () => {
+    const refused = { code: -32603, message: `Internal error: Model unavailable: ${GO}`, data: { service: "session", errorName: "provider.no-route" } };
+    expect(await turn({ wanted: GO, app: [PAID, FREE], session: [PAID, FREE], on: GO, loaded: true, refused }))
+      .toEqual({ ok: false, ran: GO, said: cannotUse(GO), prompted: true, set: [] });
+  });
+
+  it.each([
+    ["the app's list still has it", [GO, PAID, FREE], [PAID, FREE]],
+    ["only another paid model is left", [PAID], [PAID]],
+    ["only free models are left", [FREE], [FREE]],
+  ])("sends nothing to another model in the place of a paid one, and says which to change: %s", async (_when, app, session) => {
+    expect(await turn({ wanted: GO, app, session, on: session[0]! }))
+      .toEqual({ ok: false, ran: session[0], said: cannotUse(GO), prompted: false, set: [] });
+  });
+
+  it.each([
+    ["new", { on: PAID }],
+    ["loaded", { on: GONE, loaded: true }],
+  ])("moves a bot from a free model that is gone to another free one, with a notice, in a %s session", async (_which, at) => {
+    expect(await turn({ wanted: GONE, app: [PAID, FREE], session: [PAID, FREE], ...at })).toEqual({
+      ok: true, ran: FREE, prompted: true, set: [FREE],
+      said: [{ type: "runtime.notice", message: expect.stringContaining(`no longer offers ${GONE}, so this conversation uses ${FREE}`), text: expect.objectContaining({ key: "chat.notice.acpModelFallback" }) }],
+    });
   });
 });
 
@@ -1390,6 +1874,11 @@ describe("OpenCode session variants", () => {
       expect((await f.run({ variant })).done).toMatchObject({ ok: true });
       expect(JSON.parse(readFileSync(`${f.dump}.selection.json`, "utf8"))).toMatchObject({ sessionId: "fake-acp-session", variant });
     }
+    const unchanged = await f.run({ variant: "default" });
+    expect(unchanged.done).toMatchObject({ ok: true });
+    expect(unchanged.events.filter((event) => event.type === "session.model-variants")).toMatchObject([
+      { model, variants: { currentValue: "default" } },
+    ]);
     expect(f.calls().map((entry) => entry.params)).toEqual(["high", "low", "default"].map((value) => (
       { sessionId: "fake-acp-session", configId: "effort", value }
     )));
@@ -1397,7 +1886,9 @@ describe("OpenCode session variants", () => {
 
   it.each(["FAKE_ACP_VARIANT_STICKS", "FAKE_ACP_EMPTY_VARIANT_ACK"])("requires confirmation when %s", async (flag) => {
     const f = await fixture({ [model]: variantConfig(["low", "high"]) }, { [flag]: "1" });
-    expect((await f.run({ variant: "high" })).done).toMatchObject({ ok: false });
+    const { done, events } = await f.run({ variant: "high" });
+    expect(done).toMatchObject({ ok: false });
+    expect(events.some((event) => event.type === "session.model-variants" && event.variants.currentValue === "high")).toBe(false);
     expect(f.prompted()).toBe(false);
   });
 
@@ -1444,18 +1935,19 @@ describe("OpenCode session variants", () => {
   });
 
   it.each(["opencode/x-preview-f-free", "opencode-go/ox-alpha-free"])(
-    "runs a retired saved model %s on the catalog default and says so once",
+    "runs a retired saved free model %s on another free one and says so once",
     async (retired) => {
-      const f = await fixture({ [model]: variantConfig(["low", "high"]) });
+      const free = "opencode/deepseek-v4.1-flash-free";
+      const f = await fixture({ [free]: variantConfig(["low", "high"]) }, { FAKE_ACP_MODELS: [model, free].join(",") });
       const first = await f.run({ model: retired, variant: "high" });
       expect(first.done).toMatchObject({ ok: true });
       const notices = first.events.filter((event) => event.type === "runtime.notice");
       expect(notices).toHaveLength(1);
       expect(notices[0]).toMatchObject({ message: expect.stringContaining(retired) });
-      expect(notices[0]).toMatchObject({ message: expect.stringContaining(model) });
-      expect(first.events.find((event) => event.type === "session.started")).toMatchObject({ model });
-      expect(first.events.filter((event) => event.type === "session.model-variants").at(-1)).toMatchObject({ model });
-      expect(f.calls()).toEqual([]);
+      expect(notices[0]).toMatchObject({ message: expect.stringContaining(free) });
+      expect(first.events.find((event) => event.type === "session.started")).toMatchObject({ model: free });
+      expect(first.events.filter((event) => event.type === "session.model-variants").at(-1)).toMatchObject({ model: free });
+      expect(f.calls().map(({ params }) => params.value)).toEqual([free]);
 
       const second = await f.run({ model: retired });
       expect(second.done).toMatchObject({ ok: true });
@@ -1710,7 +2202,7 @@ describe.skipIf(process.platform === "win32")("which OpenCode runs", () => {
     scratch = mkdtempSync(join(tmpdir(), "omb-opencode-which-"));
     const log = join(scratch, "runs.log");
     const env = await runTurn(scratch, log, true);
-    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["own"]);
+    expect([...new Set(readFileSync(log, "utf8").trim().split("\n"))]).toEqual(["own"]);
     expect(env.OPENCODE_DISABLE_AUTOUPDATE).toBeUndefined();
     expect(env.PATH.split(delimiter).at(-1)).toBe(enginesBinDir());
   });
@@ -1719,7 +2211,7 @@ describe.skipIf(process.platform === "win32")("which OpenCode runs", () => {
     scratch = mkdtempSync(join(tmpdir(), "omb-opencode-which-"));
     const log = join(scratch, "runs.log");
     const env = await runTurn(scratch, log, false);
-    expect(readFileSync(log, "utf8").trim().split("\n")).toEqual(["standalone"]);
+    expect([...new Set(readFileSync(log, "utf8").trim().split("\n"))]).toEqual(["standalone"]);
     expect(env.OPENCODE_DISABLE_AUTOUPDATE).toBe("1");
   });
 });

@@ -1,8 +1,12 @@
-import type { CloudAccountState, CloudPlanSnapshot } from "../../electron/cloud-account.mjs";
+import type { CloudAccountState, CloudCheckoutOutcome, CloudPlanSnapshot } from "../../electron/cloud-account.mjs";
+import type { CloudSignInBlocked } from "../../electron/cloud-signin.mjs";
 import type { CloudCredit, CloudOffer, CloudOfferPlan, CloudPlanAllowances, CloudSetupStep, CloudTrial, CloudTrialState } from "../../electron/cloud-home.mjs";
-import { planTeam, teamPlan } from "../../electron/cloud-team-plan.mjs";
+import { CLOUD_TEAM_TIERS, planTeam, teamPlan } from "../../electron/cloud-team-plan.mjs";
 import { activeLocale, t } from "@/lib/i18n";
 import type { LocaleKey } from "@/locales";
+
+/** The Cloud account as main reports it and what a checkout request came to, for modules that only need the types. */
+export type { CloudAccountState, CloudCheckoutOutcome };
 
 const PLAN_LABEL: Record<string, string> = { starter: "Starter", personal: "Personal", pro: "Pro", max: "Max" };
 const CHEAPEST_FIRST: readonly string[] = ["starter", "personal", "pro", "max"];
@@ -141,7 +145,7 @@ export function cloudNoticeKind(view: CloudPlanView, account: CloudAccountState 
 }
 
 
-export const CLOUD_SOURCES = ["app_card", "app_howto", "app_menu", "app_settings", "app_routines", "app_pages", "app_whats_new_pro", "app_whats_new_team", "app_onboarding"] as const;
+export const CLOUD_SOURCES = ["app_card", "app_howto", "app_menu", "app_settings", "app_routines", "app_pages", "app_whats_new_pro", "app_whats_new_team", "app_onboarding", "update_popup", "cloud_popup", "app_missed_runs", "app_team_menu"] as const;
 export type CloudSource = (typeof CLOUD_SOURCES)[number];
 
 export function offerPlanLabel(plan: CloudOfferPlan): string {
@@ -152,9 +156,18 @@ export function offerPlan(offer: CloudOffer, chosen?: string | null): CloudOffer
   return offer.plans.find(plan => plan.tier === chosen) ?? offer.plans.find(plan => plan.tier === offer.recommended) ?? offer.plans[0]!;
 }
 
+export const isTeamTier = (tier: string): boolean => CLOUD_TEAM_TIERS.includes(tier);
+
+/** The plans sold to one person: a Team plan's trial is the team's, said on its own card and nowhere else. */
+function personalPlans(offer: CloudOffer): CloudOfferPlan[] {
+  return offer.plans.filter(plan => !isTeamTier(plan.tier));
+}
+
 export function offerTrialDays(offer: CloudOffer | null | undefined): number | null {
   if (!offer) return null;
-  return offerPlan(offer).trialDays ?? offer.plans.find(plan => plan.trialDays)?.trialDays ?? null;
+  const plans = personalPlans(offer);
+  if (!plans.length) return null;
+  return offerPlan({ ...offer, plans }).trialDays ?? plans.find(plan => plan.trialDays)?.trialDays ?? null;
 }
 
 export function moneyBackLine(offer: CloudOffer | null | undefined): string | null {
@@ -204,7 +217,7 @@ function planCard(plan: CloudOfferPlan, recommended: string, current: string | n
   return { tier: plan.tier, name, price, popular: plan.tier === recommended, current: mine,
     promise: Object.hasOwn(PROMISE, plan.tier) ? t(PROMISE[plan.tier]!) : plan.allowances?.seats ? t("cloudBuy.promise.teamPlan") : null,
     action: mine ? null : plan.trialDays ? t("cloudIntro.start") : t("cloudBuy.card.get", { plan: name }),
-    terms: mine ? null : plan.trialDays ? trialTerms(plan.trialDays, price) : t("cloudBuy.card.paid", { price }),
+    terms: mine || plan.trialUnknown ? null : plan.trialDays ? trialTerms(plan.trialDays, price) : t("cloudBuy.card.paid", { price }),
     rows: plan.allowances ? planCardRows(plan.allowances) : [] };
 }
 /** The plans on sale as cards, in the Admin's order. `current` is the person's own tier; `own` is that plan when it is not
@@ -259,7 +272,7 @@ export function dueToday(cents: number): string {
 export function cloudIntroView(offer: CloudOffer | null | undefined): { badge: string; points: string[]; price: string; moneyBack: string | null } | null {
   const days = offerTrialDays(offer);
   if (!offer || !days) return null;
-  const cheapest = Math.min(...offer.plans.filter(plan => plan.trialDays).map(plan => plan.amount));
+  const cheapest = Math.min(...personalPlans(offer).filter(plan => plan.trialDays).map(plan => plan.amount));
   return {
     badge: days === 1 ? t("cloudIntro.badge.one") : t("cloudIntro.badge.many", { days }),
     points: [t("cloudIntro.routines"), t("cloudIntro.phone"), offer.creditUsd ? t("cloudIntro.credit", { credit: usd(offer.creditUsd) }) : t("cloudIntro.included")],
@@ -272,7 +285,13 @@ export function cloudIntroView(offer: CloudOffer | null | undefined): { badge: s
 export const CHECKOUT_WAIT_MS = 30 * 60_000;
 
 /** The in-app sign-in's step, kept by the sheet: where it is and what the Admin last said, never a code or token. */
-export type CloudSignInProblem = "invalid-email" | "rate-limited" | "failed" | "wrong-code" | "expired" | "signup-closed" | "device-limit" | "sso" | "two-factor" | "browser";
+export type CloudSignInProblem = "invalid-email" | "rate-limited" | "failed" | "wrong-code" | "expired" | "signup-closed" | "device-limit" | "sso" | "two-factor" | "browser"
+  | "saved" | "saved-wait" | "connecting" | "busy" | "signed-in";
+/** A sign-in that couldn't start, as the sheet says it: a saved sign-in this computer can't read (`saved` once clearing it is
+ * offered, `saved-wait` while the app still tries to read it), one in the browser (`connecting`), or a moment's wait. */
+export function blockedProblem(result: CloudSignInBlocked): CloudSignInProblem {
+  return result.reason === "saved" ? (result.reset ? "saved" : "saved-wait") : result.reason;
+}
 export type CloudSignInPhase =
   | { step: "email"; intent: boolean; problem: CloudSignInProblem | null }
   | { step: "code"; intent: boolean; email: string; resendAt: number; problem: CloudSignInProblem | null; triesLeft: number | null; signupOpen?: boolean }

@@ -1,12 +1,35 @@
 // A loopback Boat stands in for the provider, for the Cloud's relay and for the sandbox that serves transfer links; every
 // folder is a fresh temporary one.
 import { randomBytes } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+
+const openedFiles = vi.hoisted(() => [] as { path: string; handle: import("node:fs/promises").FileHandle }[]);
+const downloadWrites = vi.hoisted(() => ({ maxBytes: Infinity, stopAfter: Infinity }));
+vi.mock("node:fs/promises", async (original) => {
+  const real = await original<typeof import("node:fs/promises")>();
+  return {
+    ...real,
+    open: async (...args: Parameters<typeof real.open>) => {
+      const handle = await real.open(...args);
+      openedFiles.push({ path: String(args[0]), handle });
+      if (String(args[0]).endsWith(".part")) {
+        const write = handle.write.bind(handle);
+        let calls = 0;
+        handle.write = (async (buffer: Uint8Array, offset = 0, length = buffer.byteLength, position: number | null = null) => {
+          if (calls++ >= downloadWrites.stopAfter) return { bytesWritten: 0, buffer };
+          return write(buffer, offset, Math.min(length, downloadWrites.maxBytes), position);
+        }) as typeof handle.write;
+      }
+      return handle;
+    },
+  };
+});
 import type { AppConfig } from "./config.ts";
+import { hostTimeout } from "./testing/host-timeout.ts";
 
 const BOX = "bx_23456789";
 const OWN = "synthetic-own-key";
@@ -31,6 +54,8 @@ let duringDownload: (() => void) | undefined;
 let midDownload: (() => Promise<void>) | undefined;
 /** Runs when the sandbox gets an upload's first bytes. */
 let onFirstUploadChunk: (() => void) | undefined;
+/** The sandbox refuses an upload before reading any of it. */
+let rejectUpload = false;
 /** Holds the sandbox's answer to a transfer until released. */
 let stall: Promise<void> | undefined;
 /** What the sandbox received for each upload, by path. */
@@ -63,12 +88,26 @@ async function sandbox(req: IncomingMessage, res: ServerResponse, url: URL) {
     for (let at = 0; at < file.bytes.length; at += MiB) {
       if (at === Math.floor(file.bytes.length / 2 / MiB) * MiB && at > 0) await midDownload?.();
       if (res.destroyed) return;
-      if (!res.write(file.bytes.subarray(at, at + MiB))) await new Promise(resolve => { res.once("drain", resolve); res.once("close", resolve); });
+      if (!res.write(file.bytes.subarray(at, at + MiB))) await new Promise<void>(resolve => {
+        const done = () => {
+          res.off("drain", done);
+          res.off("close", done);
+          resolve();
+        };
+        res.once("drain", done);
+        res.once("close", done);
+      });
     }
     res.end();
     return;
   }
   if (verb === "put" && req.method === "PUT") {
+    if (rejectUpload) {
+      res.writeHead(500);
+      res.end();
+      req.destroy();
+      return;
+    }
     let bytes = 0, chunks = 0, head = Buffer.alloc(0), tail = Buffer.alloc(0);
     for await (const part of req) {
       const chunk = part as Buffer;
@@ -129,6 +168,9 @@ beforeEach(() => {
   disk.clear();
   uploads.clear();
   expireLinks = false;
+  rejectUpload = false;
+  openedFiles.length = 0;
+  Object.assign(downloadWrites, { maxBytes: Infinity, stopAfter: Infinity });
   mintAnswer = duringDownload = midDownload = onFirstUploadChunk = stall = undefined;
   root = mkdtempSync(join(tmpdir(), "omb-computer-files-"));
   folder = join(root, "folder");
@@ -136,7 +178,10 @@ beforeEach(() => {
   mkdirSync(folder);
   mkdirSync(outside);
 });
-afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+afterEach(async () => {
+  await Promise.all(openedFiles.splice(0).map((entry) => (entry.handle.fd === -1 ? undefined : entry.handle.close().catch(() => undefined))));
+  rmSync(root, { recursive: true, force: true });
+});
 afterAll(async () => {
   vi.unstubAllEnvs();
   server.closeAllConnections();
@@ -153,6 +198,33 @@ const sandboxCalls = () => calls.filter(call => call.path.startsWith("/sandbox/"
 const boatCalls = () => calls.filter(call => !call.path.startsWith("/sandbox/"));
 
 describe("copy_from_computer", () => {
+  it.each([1, 7, 101])("finishes short writes of at most %s bytes before replacing the destination", async (maxBytes) => {
+    downloadWrites.maxBytes = maxBytes;
+    const bytes = Buffer.from("copied 🐭 rows\n".repeat(40));
+    disk.set("/tmp/report.csv", { bytes });
+    writeFileSync(join(folder, "report.csv"), "the previous report");
+    expect(await from("/tmp/report.csv")).toEqual({ path: "report.csv", bytes: bytes.length });
+    expect(readFileSync(join(folder, "report.csv"))).toEqual(bytes);
+    expect(leftovers()).toEqual([]);
+    expect(openedFiles.every(({ handle }) => handle.fd === -1)).toBe(true);
+  });
+
+  it.each([0, 1])("keeps the destination intact when a download write stalls after %s calls", async (stopAfter) => {
+    Object.assign(downloadWrites, { maxBytes: 7, stopAfter });
+    const bytes = Buffer.from("complete replacement contents");
+    disk.set("/tmp/report.csv", { bytes });
+    const target = join(folder, "report.csv");
+    writeFileSync(target, "the previous report");
+    expect(await from("/tmp/report.csv")).toEqual({ error: expect.stringContaining("nothing was saved") });
+    expect(readFileSync(target, "utf8")).toBe("the previous report");
+    expect(leftovers()).toEqual([]);
+    expect(openedFiles.every(({ handle }) => handle.fd === -1)).toBe(true);
+
+    downloadWrites.stopAfter = Infinity;
+    expect(await from("/tmp/report.csv")).toEqual({ path: "report.csv", bytes: bytes.length });
+    expect(readFileSync(target)).toEqual(bytes);
+  });
+
   it("mints a short-lived link on the own key, then fetches it without that key", async () => {
     disk.set("/home/user/out/result.json", { bytes: Buffer.from('{"rows":3}') });
     await expect(from("/home/user/out/result.json")).resolves.toEqual({ path: "result.json", bytes: 10 });
@@ -255,7 +327,7 @@ describe("copy_from_computer", () => {
       expect(results.at(-1)).toEqual({ error: "/tmp/missing.txt is not on the cloud computer." });
       disk.set("/tmp/x", { bytes: Buffer.from("x") });
       const answer = (url: string, method = "GET") => ({ status: 200, body: { ok: true, url, method, path: "/tmp/x", expiresAt: "2026-01-01T00:00:00Z" } });
-      for (const unusable of [answer("http://203.0.113.9/files/get?sig=offsite"), answer(`${base}/sandbox/get/x`, "PUT"), answer("not a link"), { status: 200, body: { ok: true } }]) {
+      for (const unusable of [answer("http://203.0.113.9/files/get?sig=offsite"), answer(`${base}/sandbox/get/x`, "PUT"), answer("not a link"), { status: 200, body: { ok: true } }, answer("https://127.0.0.1:9/files/get?sig=loop"), answer("https://169.254.169.254/latest/meta-data"), answer("https://192.168.1.1/files/get?sig=lan"), answer("https://[::ffff:127.0.0.1]/files/get?sig=mapped-loop"), answer("https://[::ffff:169.254.169.254]/files/get?sig=mapped-meta")]) {
         mintAnswer = () => unusable;
         results.push(await from("/tmp/x"));
         expect(results.at(-1)).toEqual({ error: "The cloud computer answered with a transfer link that can't be used. Try the copy again in a minute." });
@@ -320,7 +392,7 @@ describe("copy_to_computer", () => {
     expect(got.bytes).toBe(size);
     expect(got.chunks).toBeGreaterThan(1);
     expect(got.tail.subarray(-30).toString()).toBe("written-after-the-upload-began");
-  });
+  }, hostTimeout(60_000));
 
   it("refuses a file over 2 GiB before the Boat, saying the limit", async () => {
     const file = join(folder, "huge.bin");
@@ -328,6 +400,30 @@ describe("copy_to_computer", () => {
     truncateSync(file, 2 * 1024 * MiB + 1);
     expect(await to("huge.bin", "/tmp/huge.bin")).toEqual({ error: expect.stringMatching(/^huge\.bin is 2\.0 GiB; a copy moves at most 2 GiB\./) });
     expect(calls).toEqual([]);
+  });
+
+  it("closes the source when the upload is refused before its body is read", async () => {
+    const source = join(folder, "notes.txt");
+    writeFileSync(source, "hello cloud\n");
+    rejectUpload = true;
+    openedFiles.length = 0;
+    const result = await to("notes.txt", "work/notes.txt");
+    expect(result).toEqual({ error: "The cloud computer answered 500 to the copy. Try again in a minute." });
+    const handle = openedFiles.find((entry) => entry.path === realpathSync(source))?.handle;
+    expect(handle).toBeDefined();
+    expect(handle!.fd).toBe(-1);
+  });
+
+  it("closes the source when the upload is aborted after reading begins", async () => {
+    const source = join(folder, "stream.bin");
+    writeFileSync(source, Buffer.alloc(256 * 1024, 0x62));
+    const controller = new AbortController();
+    onFirstUploadChunk = () => controller.abort();
+    openedFiles.length = 0;
+    await expect(files.copyToComputer(own, BOX, folder, { from: "stream.bin", path: "work/stream.bin" }, controller.signal)).rejects.toMatchObject({ name: "AbortError" });
+    const handle = openedFiles.find((entry) => entry.path === realpathSync(source))?.handle;
+    expect(handle).toBeDefined();
+    expect(handle!.fd).toBe(-1);
   });
 
   it("reads nothing outside the folder, under its secret folder, or that is not a file", async () => {

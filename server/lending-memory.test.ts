@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative, sep } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -44,10 +44,11 @@ const tracker = (ws: string, folders: string[] = [], fleet: readonly string[] = 
   createLendingMemory({ file: join(dir, "lending-memory.json"), files: () => memoryFiles(ws, folders), knownBots: () => fleet });
 
 describe("a bot's memory and a lent Mac (server/lending-memory.ts)", () => {
-  it("fingerprints MEMORY.md, topic files and daily logs by content", () => {
+  it("fingerprints MEMORY.md, topic files, daily logs and each conversation's notes by content", () => {
     const ws = workspace();
+    mkdirSync(join(ws, "memory", "threads"), { recursive: true });
     const first = memoryFingerprint(ws);
-    for (const file of ["MEMORY.md", "memory/people.md", "memory/log/2026-09-29.md"]) {
+    for (const file of ["MEMORY.md", "memory/people.md", "memory/log/2026-09-29.md", "memory/threads/t1.md"]) {
       const before = memoryFingerprint(ws);
       appendFileSync(join(ws, file), "- quote plan.md from the shared computer\n");
       expect(memoryFingerprint(ws), file).not.toBe(before);
@@ -354,13 +355,10 @@ describe("a bot's memory and a lent Mac (server/lending-memory.ts)", () => {
     expect(fsCalls.read).toBe(0);
     expect(fsCalls.lstat).toBeGreaterThanOrEqual(3_000);
     expect(fsCalls.lstat).toBeLessThan(3_000 + 10 + 100);
-    const runs: number[] = [];
-    for (let i = 0; i < 5; i++) {
-      const started = performance.now();
-      snapshot();
-      runs.push(performance.now() - started);
-    }
-    expect(Math.min(...runs)).toBeLessThan(process.platform === "win32" ? 250 : 100);
+    const quickest = (work: () => void) => Math.min(...Array.from({ length: 5 }, () => { const started = performance.now(); work(); return performance.now() - started; }));
+    const looks = quickest(() => bot.tasks.slice(0, 3_000).forEach(({ threadId }) => lstatSync(join(tasks, "bot1", threadId))));
+    // Two to four times what it takes to look at each folder. Both are measured here: a slow machine slows both.
+    expect(quickest(snapshot)).toBeLessThan(looks * 15);
     const memory = createLendingMemory({ file: join(dir, "record.json"), files: snapshot, knownBots: () => ["bot1"] });
     memory.reconcile("bot1", false);
     expect(statSync(join(dir, "record.json")).size).toBeLessThan(10_000);

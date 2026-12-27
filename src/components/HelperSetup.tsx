@@ -1,14 +1,19 @@
+import { cloudEntry } from "@/lib/cloud-entry";
 import { useState } from "react";
-import { AppWindow, Bot as BotIcon, Cloud, Download, Mail, Smartphone, Sparkles, type LucideIcon } from "lucide-react";
+import { AppWindow, Bell, Bot as BotIcon, Cloud, Download, Mail, Smartphone, Sparkles, type LucideIcon } from "lucide-react";
 
 import { track } from "@/lib/analytics";
+import { promotionsEnabled } from "@/lib/feature-flags";
 import { INTRO_CHIPS, setupSteps, type IntroChip, type SetupStep } from "@/lib/default-bot";
 import { t } from "@/lib/i18n";
 import { phonePairingSettingsAction } from "@/lib/phone-pairing";
 import type { LocaleKey } from "@/locales";
-import { useStore, type Action } from "@/state/store";
+import type { Action } from "@/state/store";
+import { sameFields, useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { engineReady } from "./EngineLibrary";
 import { ConnectAiDialog } from "./onboarding/ConnectAi";
+import { ConnectAiPlaceContext } from "@/lib/connect-ai-events";
+import { isHoushiar } from "@/lib/openai-compat-endpoints";
 import { useWelcomeAi } from "./onboarding/welcome-ai";
 
 const STEPS: Record<SetupStep, { label: LocaleKey; icon: LucideIcon }> = {
@@ -32,12 +37,20 @@ export function setupAction(step: SetupStep): Action {
 
 /** What is left to set up, under MausBot's intro on a new install (Advanced mode). */
 export function HelperSetup() {
-  const { state, dispatch } = useStore();
+  const { aiReady, ownBots, onCloud, team, promotions } = useStoreSelector((s) => ({
+    aiReady: s.instances.some((instance) => isHoushiar(instance) && engineReady(instance)),
+    ownBots: s.bots.filter((bot) => !bot.hidden && !bot.defaultBot).length,
+    onCloud: s.config?.cloudHome === true,
+    team: Boolean(s.config?.team),
+    promotions: promotionsEnabled(s.config),
+  }), sameFields);
+  const dispatch = useStoreDispatch();
   const steps = setupSteps({
-    aiReady: state.instances.some(engineReady),
-    ownBots: state.bots.filter((bot) => !bot.hidden && !bot.defaultBot).length,
-    onCloud: state.config?.cloudHome === true,
-    team: Boolean(state.config?.team),
+    aiReady,
+    ownBots,
+    onCloud,
+    team,
+    promotions,
     remote: typeof window !== "undefined" && window.ogb?.remoteClient?.active === true,
   });
   if (!steps.length) return null;
@@ -48,8 +61,8 @@ export function HelperSetup() {
         {steps.map((step) => {
           const { label, icon: Icon } = STEPS[step];
           return (
-            <button key={step} type="button" data-helper-step={step} onClick={() => {
-              if (step === "cloud") track("onboarding_cloud", { action: "start_trial" });
+            <button key={step} type="button" ref={step === "cloud" ? cloudEntry.onboarding : undefined} data-helper-step={step} onClick={() => {
+              if (step === "cloud") track("onboarding_cloud", { action: "open" });
               dispatch(setupAction(step));
             }}
               className="inline-flex items-center gap-1.5 rounded-full bg-accent/10 px-3 py-1.5 text-[13px] font-medium text-ink hover:bg-accent/20">
@@ -67,6 +80,7 @@ const CHIPS: Record<IntroChip, { label: LocaleKey; icon: LucideIcon }> = {
   apps: { label: "helperIntro.chip.mail", icon: Mail },
   import: { label: "helperIntro.chip.skills", icon: Download },
   phone: { label: "helperIntro.chip.phone", icon: Smartphone },
+  notify: { label: "helperIntro.chip.notify", icon: Bell },
   cloud: { label: "helperIntro.chip.cloud", icon: Cloud },
 };
 
@@ -76,26 +90,30 @@ export function chipAction(chip: Exclude<IntroChip, "ai">): Action {
     case "apps": return { type: "togglePlugins", open: true, surface: "apps" };
     case "import": return { type: "toggleAppSettings", open: true, section: "import" };
     case "phone": return phonePairingSettingsAction();
+    case "notify": return { type: "toggleAppSettings", open: true, section: "notifications" };
     case "cloud": return { type: "openCloudAdd", source: "app_onboarding" };
   }
 }
 
 function IntroConnectAi({ onClose }: { onClose: () => void }) {
-  const { state } = useStore();
-  return <ConnectAiDialog tested={useWelcomeAi(state.instances, true)} onClose={onClose} />;
+  const instances = useStoreSelector((s) => s.instances);
+  const [chosen, setChosen] = useState<string | null>(null);
+  return <ConnectAiPlaceContext.Provider value="chat">
+    <ConnectAiDialog tested={useWelcomeAi(instances.filter(isHoushiar), true, chosen, "chat")} onChoose={setChosen} onClose={onClose} />
+  </ConnectAiPlaceContext.Provider>;
 }
 
 /** What is still missing, as chips under MausBot's follow-up (Simple mode): at most INTRO_CHIPS, and one that was tapped
  * leaves for the next. */
 export function IntroChips({ chips }: { chips: readonly IntroChip[] }) {
-  const { dispatch } = useStore();
+  const dispatch = useStoreDispatch();
   const [tapped, setTapped] = useState<ReadonlySet<IntroChip>>(new Set());
   const [connecting, setConnecting] = useState(false);
   const shown = chips.filter((chip) => !tapped.has(chip)).slice(0, INTRO_CHIPS);
   const tap = (chip: IntroChip) => {
     setTapped((now) => new Set([...now, chip]));
     if (chip === "ai") return setConnecting(true);
-    if (chip === "cloud") track("onboarding_cloud", { action: "start_trial" });
+    if (chip === "cloud") track("onboarding_cloud", { action: "open" });
     dispatch(chipAction(chip));
   };
   return (
@@ -105,7 +123,7 @@ export function IntroChips({ chips }: { chips: readonly IntroChip[] }) {
           {shown.map((chip) => {
             const { label, icon: Icon } = CHIPS[chip];
             return (
-              <button key={chip} type="button" data-helper-step={chip} onClick={() => tap(chip)}
+              <button key={chip} type="button" ref={chip === "cloud" ? cloudEntry.onboarding : undefined} data-helper-step={chip} onClick={() => tap(chip)}
                 className="inline-flex h-8 items-center gap-2 rounded-full border-[0.5px] border-ink/[0.08] bg-card px-3 text-[14px] leading-5 text-ink transition-colors hover:bg-raised-hover">
                 <Icon size={16} aria-hidden="true" className="text-ink-secondary" />{t(label)}
               </button>

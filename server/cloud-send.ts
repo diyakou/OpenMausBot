@@ -3,8 +3,7 @@
 // and which bots its vaults are kept to.
 import { createHash } from "node:crypto";
 
-import { BOT_PARTS, EMPTY, PICTURE_PART, itemKey } from "../electron/cloud-send-parts.mjs";
-import type { SendKind } from "../electron/cloud-send-parts.mjs";
+import { BOT_PARTS, EMPTY, PICTURE_PART, itemKey, type SendKind } from "../electron/cloud-send-parts.mjs";
 import type { LoginBots } from "../shared/logins.ts";
 import { canonicalJson } from "../shared/package-format.ts";
 import type { BotRecord } from "./store.ts";
@@ -18,6 +17,9 @@ export interface CloudSendItem {
   id?: string;
   bot?: string;
   parts: Record<string, string>;
+  /** Of a bot coming back here (server/bot-moves.ts "returning"), or one of its own: a move sends what the other side
+   * has of it, which is newer than what this line kept. */
+  returning?: true;
 }
 
 export interface CloudSendSummary { v: 1; appVersion: string; items: CloudSendItem[] }
@@ -31,6 +33,8 @@ export interface CloudSendSources {
   inRoom?(botId: string): boolean;
   /** The bot has routines here the person set up or changed, which a move takes to My Cloud only with their bot. */
   automated?(botId: string): boolean;
+  /** The bots a copy brought here from another computer: never left out as unused, whatever has arrived of them yet. */
+  brought?(): ReadonlySet<string>;
   skills(bot: BotRecord): ReadonlyArray<{ name: string; description?: string; sha256: string; enabled: boolean }>;
   /** The stored picture's bytes, or null when it is gone. */
   picture(avatarUrl: string): Uint8Array | null;
@@ -88,7 +92,9 @@ export function botParts(bot: BotRecord, picture: (avatarUrl: string) => Uint8Ar
 }
 
 /** A bot nobody has touched since it was made (a fresh install's starter): left out, so it never lands beside My Cloud's
- * own starter. A bot sent from another computer arrives without a greeting, so it never reads as unused. */
+ * own starter. A bot a copy brought from another computer is never left out (`brought`): its greeting arrives with its
+ * chats, and its automations a pass later, so until then it would read as unused and its computer would take it for
+ * removed here. */
 export function unused(bot: BotRecord, skills: number, greetingOnly: (threadId: string, name: string) => boolean, inRoom: (botId: string) => boolean = () => false,
   automated: (botId: string) => boolean = () => false): boolean {
   return !bot.soul?.trim() && !bot.title && !bot.description && !bot.avatarUrl && !bot.sidebarHidden && !bot.welcomed && skills === 0 && (bot.tasks?.length ?? 1) <= 1 && greetingOnly(bot.threadId, bot.name)
@@ -98,26 +104,32 @@ export function unused(bot: BotRecord, skills: number, greetingOnly: (threadId: 
 /** `move`: a move's comparison, with what only a move carries. `bot`: a move of that one bot into a team: the bot, its
  * skills, its routines and the library skills it uses, never anything of the person's own. `bots`: a move of only these of
  * this computer's bots, which a calendar call stays out of: it runs where it was set up. `leaving`: this server is the one
- * bots move away from, so one that lives elsewhere now is not carried again. */
-export function cloudSendSummary(sources: CloudSendSources, { move = false, bot: only, bots: chosen, leaving = false }: { move?: boolean; bot?: string; bots?: ReadonlySet<string>; leaving?: boolean } = {}): CloudSendSummary {
+ * bots move away from, so one that lives elsewhere now is not carried again. A bot coming back here is listed, marked
+ * `returning`, with its skills and automations. `keep`: a bot asked about by its id, listed even when nobody used it (a
+ * send reads back a bot it just made). */
+export function cloudSendSummary(sources: CloudSendSources, { move = false, bot: only, bots: chosen, leaving = false, keep }: { move?: boolean; bot?: string; bots?: ReadonlySet<string>; leaving?: boolean; keep?: string } = {}): CloudSendSummary {
   const items: CloudSendItem[] = [];
-  const carried = new Set<string>();
+  const carried = new Set<string>(), returning = new Set<string>();
+  const brought = sources.brought?.() ?? new Set<string>();
+  const marked = (list: CloudSendItem[]) => list.map((item) => (item.bot && returning.has(item.bot) ? { ...item, returning: true as const } : item));
   for (const bot of sources.bots()) {
     if ((only !== undefined && bot.id !== only) || (chosen && !chosen.has(bot.id)) || (leaving && bot.movedTo?.state === "moved")) continue;
+    const back = (bot.movedTo as { back?: true } | undefined)?.back === true;
     const skills = sources.skills(bot);
-    if (only === undefined && unused(bot, skills.length, sources.greetingOnly, sources.inRoom, move ? sources.automated : undefined)) continue;
+    if (only === undefined && !back && !brought.has(bot.id) && bot.id !== keep && unused(bot, skills.length, sources.greetingOnly, sources.inRoom, move ? sources.automated : undefined)) continue;
     carried.add(bot.id);
+    if (back) returning.add(bot.id);
     const parts: Record<string, string> = { ...botParts(bot, sources.picture), ...(move && sources.move ? sources.move.botParts(bot) : {}) };
     if (only !== undefined) for (const part of TEAM_HELD_PARTS) delete parts[part];
-    items.push({ key: itemKey.bot(bot.id), kind: "bot", label: bot.name, id: bot.id, parts });
+    items.push({ key: itemKey.bot(bot.id), kind: "bot", label: bot.name, id: bot.id, parts, ...(back ? { returning: true as const } : {}) });
     for (const skill of skills) {
       items.push({ key: itemKey.skill(bot.id, skill.name), kind: "skill", label: skill.name, id: skill.name, bot: bot.id,
-        parts: { text: skill.sha256.slice(0, 24) || EMPTY, on: skill.enabled ? "on" : "off" } });
+        parts: { text: skill.sha256.slice(0, 24) || EMPTY, on: skill.enabled ? "on" : "off" }, ...(back ? { returning: true as const } : {}) });
     }
   }
   if (only !== undefined) {
     const bot = sources.bots().find((candidate) => candidate.id === only);
-    if (move && sources.move && bot) items.push(...sources.move.items(carried, bot));
+    if (move && sources.move && bot) items.push(...marked(sources.move.items(carried, bot)));
     return { v: 1, appVersion: sources.appVersion, items };
   }
   for (const login of sources.logins()) {
@@ -138,6 +150,6 @@ export function cloudSendSummary(sources: CloudSendSources, { move = false, bot:
   items.push({ key: itemKey.setting("profile"), kind: "setting", label: "profile",
     parts: { name: partHash(profile.name), email: partHash(profile.email), about: partHash(profile.aboutMe) } });
   items.push({ key: itemKey.setting("language"), kind: "setting", label: "language", parts: { value: partHash(language) } });
-  if (move && sources.move) items.push(...sources.move.items(carried).filter((item) => !chosen || item.kind !== "call"));
+  if (move && sources.move) items.push(...marked(sources.move.items(carried).filter((item) => !chosen || item.kind !== "call")));
   return { v: 1, appVersion: sources.appVersion, items };
 }

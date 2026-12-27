@@ -5,6 +5,11 @@ import { formatServerText, isReferenceParam, type ServerTextParams } from "../..
 
 type NoticeTool = Pick<NonNullable<Message["tool"]>, "nameCode" | "nameParams">;
 
+/** The quiet line under a reply that saved to its conversation's own notes: it never stands in for the reply. */
+export function isSavedToThreadLine(message: { tool?: { nameCode?: string } | null }): boolean {
+  return message.tool?.nameCode === "chat.notice.savedToThread";
+}
+
 export function isNoticeCode(code: string | undefined): code is string {
   return code?.startsWith("chat.notice.") === true;
 }
@@ -39,7 +44,8 @@ export function noticeText(code: string | undefined, english: string, params?: S
 export function noticeWords(code: string, params?: ServerTextParams): string {
   if (!isNoticeCode(code) || !Object.hasOwn(en, code)) throw new Error(`unknown notice ${code}`);
   const worded = wordedParams(params) ?? {};
-  if ([...t(code as LocaleKey).matchAll(/\{(\w+)\}/g)].some(([, name]) => !Object.hasOwn(worded, name!))) throw new Error(`notice ${code} lacks a param`);
+  // `{app}` is the product's name, which t() words itself when a row from before it was sent has none.
+  if ([...t(code as LocaleKey).matchAll(/\{(\w+)\}/g)].some(([, name]) => name !== "app" && !Object.hasOwn(worded, name!))) throw new Error(`notice ${code} lacks a param`);
   return t(code as LocaleKey, worded);
 }
 

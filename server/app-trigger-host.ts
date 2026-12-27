@@ -3,10 +3,12 @@
 import type { ServerResponse } from "node:http";
 
 import { botMayWatchApp, type AppEventCatalog } from "../shared/app-triggers.ts";
+import { accountLimit, type ConnectorScopes } from "../shared/connector-scopes.ts";
 import type { ConnectorToolGrant } from "../shared/wire.ts";
 import { appEventCatalog, appLabel } from "./app-event-catalog.ts";
 import { brokerClient, type AppTriggerBroker, type BrokerAccess } from "./app-trigger-broker.ts";
 import { AppTriggerRequestService, type AppTriggerRequestStore } from "./app-trigger-requests.ts";
+import { eventRouter } from "./routine-events.ts";
 import { AppTriggerError, AppTriggerManager, type AppTriggerPatch } from "./app-triggers.ts";
 import { managedComposioBrokerOff } from "./composio-broker-access.ts";
 import type { RosterMember } from "./peer-roster.ts";
@@ -19,7 +21,7 @@ import type { WebhookManager } from "./webhooks.ts";
 
 type Bot = RosterMember & {
   color: string; composio?: boolean;
-  connectorTools?: Record<string, ConnectorToolGrant>; connectorScopes?: { apps: Record<string, "read" | "write"> };
+  connectorTools?: Record<string, ConnectorToolGrant>; connectorScopes?: ConnectorScopes;
 };
 type Connected = Record<string, { connected: boolean; accounts: Array<{ id: string; alias?: string; status: string }> }>;
 
@@ -34,6 +36,7 @@ export interface AppTriggerHostDeps {
   webhooks: WebhookManager;
   /** Where webhook addresses start: this computer's receiver, or the workspace's public address. */
   webhookBase: () => string;
+  canChooseEventThread?: (botId: string, threadId: string) => boolean;
   botState: (botId: string) => "ready" | "busy" | "missing";
   timeZone: () => string;
   visibleBot: (auth: RequestAuth, botId: string) => boolean;
@@ -70,14 +73,16 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
     return mode === "managed" && deps.access() ? { available: true as const } : { available: false as const, reason: "unavailable" as const };
   };
   const manager = new AppTriggerManager({
+    router: eventRouter(deps.routines),
     file: deps.file,
     broker,
     service,
     connectedApps: deps.connectedApps,
-    botState: deps.botState,
+    botState: deps.botState, canChooseEventThread: deps.canChooseEventThread,
+    accountLimit: (botId, app) => accountLimit(deps.store.bot(botId)?.connectorScopes, app),
     runs: {
       enqueue: (input) => deps.routines().enqueueWebhook(input),
-      merge: (triggerId, eventId, sameConversation, merge) => deps.routines().mergeIntoQueuedRun(triggerId, eventId, sameConversation, merge),
+      merge: (triggerId, eventId, sameConversation, merge, resultsThreadId) => deps.routines().mergeIntoQueuedRun(triggerId, eventId, sameConversation, merge, resultsThreadId),
       receipt: (triggerId, eventId) => deps.routines().webhookRunReceipt(triggerId, eventId),
       pending: (triggerId) => deps.routines().activeWebhookRunCount(triggerId),
       cancelQueued: (triggerId, message) => deps.routines().cancelQueuedWebhook(triggerId, message),
@@ -96,38 +101,45 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
     const connected = await deps.connectedApps();
     const result = await appEventCatalog({ broker, connected, bot, app, search });
     const wanted = app?.trim().toLowerCase();
-    if (wanted && !result.apps.length && connected[wanted]?.connected && !botMayWatchApp(bot, wanted)) {
-      return { ...result, unavailable: `${bot.name} has not been given access to ${appLabel(wanted)}. Ask the person to allow it under the bot's Access settings.` };
+    if (wanted && !result.apps.length && connected[wanted]?.connected) {
+      if (!botMayWatchApp(bot, wanted)) return { ...result, unavailable: `${bot.name} has not been given access to ${appLabel(wanted)}. Ask the person to allow it under the bot's Access settings.` };
+      if (accountLimit(bot.connectorScopes, wanted)) return { ...result, unavailable: `None of the ${appLabel(wanted)} accounts ${bot.name} may use is connected and working. Ask the person to reconnect one, or to allow another under the bot's Access settings.` };
     }
     return result;
   }
+
+  /** The automations of the bots this viewer may see, with their attempts. */
+  const shownTo = (auth: RequestAuth) => {
+    const snapshot = manager.snapshot();
+    const triggers = snapshot.triggers.filter((trigger) => deps.visibleBot(auth, trigger.botId));
+    const ids = new Set(triggers.map((trigger) => trigger.id));
+    return { ...snapshot, triggers, attempts: snapshot.attempts.filter((attempt) => ids.has(attempt.triggerId)) };
+  };
 
   /** The person's side: /api/app-triggers. Reads follow what this viewer may see; changes need the owner. */
   const routes: RouteHandler = async ({ req, res, url, path, method, auth, json, readBody }: RouteContext) => {
     if (!path.startsWith("/api/app-triggers")) return PASS;
     try {
       if (path === "/api/app-triggers" && method === "GET") {
-        const snapshot = manager.snapshot();
-        const shown = snapshot.triggers.filter((trigger) => deps.visibleBot(auth, trigger.botId));
-        const ids = new Set(shown.map((trigger) => trigger.id));
-        return json(res, 200, { ...snapshot, triggers: shown, attempts: snapshot.attempts.filter((attempt) => ids.has(attempt.triggerId)) });
+        return json(res, 200, shownTo(auth));
       }
       if (path === "/api/app-triggers/events" && method === "GET") {
         const bot = deps.store.bot(url.searchParams.get("botId") ?? "");
-        if (!bot) return json(res, 404, { error: "no such bot" });
+        if (!bot || !deps.visibleBot(auth, bot.id)) return json(res, 404, { error: "no such bot" });
         return json(res, 200, await catalog(bot));
       }
       if (path === "/api/app-triggers/sync" && method === "POST") {
         await manager.reconcile();
-        return json(res, 200, manager.snapshot());
+        return json(res, 200, shownTo(auth));
       }
       if (path === "/api/app-triggers" && method === "POST") {
         const body = (await readBody(req)) as Record<string, unknown>;
         const bot = deps.store.bot(typeof body.botId === "string" ? body.botId : "");
-        if (!bot) return json(res, 404, { error: "no such bot" });
+        if (!bot || !deps.visibleBot(auth, bot.id)) return json(res, 404, { error: "no such bot" });
         const app = typeof body.app === "string" ? body.app.trim().toLowerCase() : "";
         if (!botMayWatchApp(bot, app)) return json(res, 403, { error: `${bot.name} has not been given access to ${appLabel(app)}. Allow it in the bot's Access settings first.` });
         const trigger = await manager.create({
+          ...(body.automationId !== undefined ? { automationId: String(body.automationId) } : {}),
           botId: bot.id, name: String(body.name ?? ""), prompt: String(body.prompt ?? ""), app, event: String(body.event ?? ""),
           ...(typeof body.account === "string" ? { account: body.account } : {}),
           ...(body.filter && typeof body.filter === "object" ? { filter: body.filter as never } : {}),
@@ -140,6 +152,9 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
       const match = path.match(/^\/api\/app-triggers\/([\w-]+)(?:\/(test))?$/);
       if (!match) return PASS;
       const id = match[1]!;
+      // An automation of a bot this viewer cannot see answers as one that does not exist.
+      const owned = manager.get(id);
+      if (owned && !deps.visibleBot(auth, owned.botId)) return json(res, 404, { error: "no such automation" });
       if (match[2] === "test" && method === "POST") {
         const result = await manager.runNow(id);
         return result ? json(res, 202, result) : json(res, 404, { error: "no such automation" });
@@ -147,6 +162,7 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
       if (!match[2] && method === "PATCH") {
         const body = (await readBody(req)) as Record<string, unknown>;
         const patch: AppTriggerPatch = {
+          ...(typeof body.preferredThreadId === "string" || body.preferredThreadId === null ? { preferredThreadId: body.preferredThreadId } : {}),
           ...(typeof body.name === "string" ? { name: body.name } : {}),
           ...(typeof body.prompt === "string" ? { prompt: body.prompt } : {}),
           ...(body.runOn === "maus" || body.runOn === "cloud" ? { runOn: body.runOn } : {}),
@@ -218,13 +234,22 @@ export function createAppTriggerHost(deps: AppTriggerHostDeps) {
     }
   }
 
+  const runRefusal = (run: { webhookId?: string; eventSource?: string }) => (run.eventSource === "app" && run.webhookId ? manager.runRefusal(run.webhookId) : null);
   return {
     manager,
+    catalog,
     routes,
     internalRoutes,
     submit,
     undo: (args: { botId: string; threadId: string; requestId: string }) => requests.undo(args),
     isApp: (id: string) => manager.get(id) !== null,
+    /** For the run scheduler, right before a queued run starts: why this app-event run may not. */
+    runRefusal,
+    /** The same check right before the run's turn is sent, since its setup awaits and the bot can lose the account meanwhile. */
+    turnRefusal: (threadId: string, runId: string | undefined) => {
+      const run = runId ? deps.routines().runForThread(threadId) : null;
+      return run && run.id === runId ? runRefusal(run) : null;
+    },
     start: () => manager.start(),
     stop: () => manager.stop(),
     /** Access to the service changed (the desktop handed its token over, or a Cloud registered). */

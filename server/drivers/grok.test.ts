@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 import { ensureDirs, NATIVE_DIR } from "../config.ts";
+import { flushNativeLog } from "./native.ts";
 import type { ProviderInstance } from "../contracts.ts";
 import { recordEvents, type EventRecorder } from "../testing/events.ts";
 import { GrokDriver } from "./grok.ts";
@@ -88,6 +89,7 @@ describe("GrokDriver turns (fake fetch)", () => {
     await instance.adapter.sendTurn({ threadId, text: "hi" });
     await recorder.until((event) => event.type === "turn.completed");
 
+    await flushNativeLog(threadId);
     const entries = readFileSync(join(NATIVE_DIR, `${threadId}.ndjson`), "utf8")
       .trim()
       .split("\n")
@@ -213,4 +215,23 @@ it("grok preserves an explicit tools-off connection and rejects ambiguous flags"
   expect(GrokDriver.decodeConfig({ tools: false })).toMatchObject({ tools: false });
   expect(GrokDriver.decodeConfig({ tools: true })).toMatchObject({ tools: true });
   expect(() => GrokDriver.decodeConfig({ tools: "false" })).toThrow("tools must be a boolean");
+});
+
+it.each([undefined, true, false])("grok advertises computer, browser and file tools according to tools=%s", async (tools) => {
+  const instance = await GrokDriver.create({
+    instanceId: "grok-tools-test",
+    displayName: "Grok Tools Test",
+    environment: { XAI_API_KEY: "xai-fake" },
+    enabled: true,
+    config: { url: "https://fake.xai.invalid/v1", apiKeyEnv: "XAI_API_KEY", ...(tools === undefined ? {} : { tools }) },
+  });
+  try {
+    expect(instance.adapter.capabilities).toMatchObject({
+      computerMcp: tools !== false,
+      localComputerMcp: tools !== false,
+      browserMcp: tools !== false,
+    });
+  } finally {
+    await instance.dispose();
+  }
 });

@@ -2,6 +2,7 @@ import { createElement, type KeyboardEvent } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { inStore } from "@/testing/in-store";
 import { askPrimary, AskCard, AskChoices, AskDetail, AskHeader, AskReply, AskSettledLine, ASK_SECONDARY_BUTTON, ASK_QUIET_ANSWER, moveChoiceFocus, settledAnswer } from "./AskCard";
 
 afterEach(() => vi.unstubAllGlobals());
@@ -32,6 +33,15 @@ describe("AskCard", () => {
     const base = { ariaLabel: "Key", title: "API key" };
     expect(renderToStaticMarkup(createElement(AskCard, { ...base, onDismiss: () => {} }))).not.toContain("<button");
     expect(renderToStaticMarkup(createElement(AskCard, { ...base, onDismiss: () => {}, dismissLabel: "Not now" }))).toContain('aria-label="Not now"');
+  });
+
+  it("stays in view below the header, however tall the header grows, and above a later sticky table header", () => {
+    const html = renderToStaticMarkup(createElement(AskCard, { ariaLabel: "Key", title: "API key", stays: true }));
+    const card = classesOf(html, /^<div[^>]*class="([^"]*)"/);
+    // z-20 is above RichTable's sticky thead (z-10) and below ChatView's GlassBar (z-[25]).
+    expect(card).toEqual(expect.arrayContaining(["sticky", "z-20", "top-[calc(var(--glass-top,60px)+var(--top-rest,0px))]"]));
+    expect(card).not.toContain("z-10");
+    expect(card).not.toContain("top-[60px]");
   });
 });
 
@@ -91,7 +101,7 @@ describe("the card's buttons", () => {
 
 describe("AskReply", () => {
   it("is a field with a send button in the asking bot's colour, which waits for words", () => {
-    const html = renderToStaticMarkup(createElement(AskReply, { label: "Answer", placeholder: "Write your answer", color: "teal", value: "", onChange: () => {}, onSend: () => {} }));
+    const html = renderToStaticMarkup(inStore(createElement(AskReply, { label: "Answer", placeholder: "Write your answer", color: "teal", value: "", onChange: () => {}, onSend: () => {} })));
     expect(html).toContain('placeholder="Write your answer"');
     expect(html).toMatch(/<button type="submit" disabled=""[^>]*class="[^"]*bot-button/);
   });

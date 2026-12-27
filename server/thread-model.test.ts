@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { DATA_DIR } from "./config.ts";
 import type { ModelSelection, ProviderSnapshot } from "./contracts.ts";
 import { Store, toWireTask, type BotRecord, type TaskRecord } from "./store.ts";
+import { approvalModeFor } from "../shared/approval-mode.ts";
 import { threadModelFallback, type ThreadEngine } from "./thread-model.ts";
 import type { TeamSetupRequest } from "../shared/team-setup.ts";
 import { readRegistry, writeRegistry } from "./testing/registry.ts";
@@ -65,6 +66,23 @@ describe("threads follow their bot's model", () => {
     expect(runsOn(store, bot.id, picked.threadId)).toEqual(codex);
     expect(runsOn(store, bot.id, follower.threadId)).toEqual(opus);
     expect(ownModel(open(), bot.id, picked.threadId)).toEqual(codex);
+  });
+
+  it("a reasoning level saved as the bot's default from a thread reaches its followers and new threads, not a thread with its own level", () => {
+    const store = open();
+    const bot = store.createBot();
+    const picked = bot.threadId;
+    const follower = store.createTask(bot.id, "Follower")!;
+    const own = store.createTask(bot.id, "Own level")!;
+    store.switchTaskModel(bot.id, own.threadId, { ...sonnet, effort: "low" }, false, false);
+
+    store.switchTaskModel(bot.id, picked, { ...sonnet, effort: "high" }, true, false);
+    expect(store.bot(bot.id)!.modelSelection).toEqual({ ...sonnet, effort: "high" });
+    expect(ownModel(store, bot.id, picked)).toBeUndefined();
+    expect(runsOn(store, bot.id, follower.threadId)).toEqual({ ...sonnet, effort: "high" });
+    expect(runsOn(store, bot.id, own.threadId)).toEqual({ ...sonnet, effort: "low" });
+    expect(runsOn(store, bot.id, store.createTask(bot.id, "Fresh")!.threadId)).toEqual({ ...sonnet, effort: "high" });
+    expect(open().bot(bot.id)!.modelSelection).toEqual({ ...sonnet, effort: "high" });
   });
 
   it("picking the bot's own model in a thread is following the bot", () => {
@@ -176,6 +194,36 @@ describe("threads follow their bot's model", () => {
     expect(store.taskByThread(bot.id, other.threadId)?.approvalMode).toBe("full");
   });
 
+  it("a thread whose own level the bot's engine would have to confirm takes the bot's own level there, not Ask", () => {
+    const store = open();
+    const bot = store.createBot();
+    store.patchBot(bot.id, { modelSelection: sonnet, approvalMode: "full", autoApprove: false, alwaysAllow: ["data_load"] });
+    // a Codex Custom grant never crosses engines, so this thread used to land on Ask
+    const away = store.createTask(bot.id, "On Codex")!;
+    store.switchTaskModel(bot.id, away.threadId, codex, false, false, { approvalMode: "custom", autoApprove: false, alwaysAllow: ["Bash"] });
+    expect(store.followBotModel(bot.id, [away.threadId])).toEqual([away.threadId]);
+    expect(store.taskByThread(bot.id, away.threadId)).toMatchObject({ approvalMode: "full", autoApprove: false, alwaysAllow: ["data_load"] });
+    expect(open().taskByThread(bot.id, away.threadId)?.approvalMode).toBe("full");
+  });
+
+  it("never a bot level still pending or one the bot's engine does not implement", () => {
+    const store = open();
+    const bot = store.createBot();
+    store.patchBot(bot.id, { modelSelection: sonnet, approvalMode: "full", autoApprove: false });
+    const away = store.createTask(bot.id, "On Codex")!;
+    store.switchTaskModel(bot.id, away.threadId, codex, false, false, { approvalMode: "custom", autoApprove: false, alwaysAllow: ["Bash"] });
+    store.patchBot(bot.id, { approvalGrant: { requestId: "r", mode: "full", phase: "prepared" } });
+    store.followBotModel(bot.id, [away.threadId]);
+    expect(approvalModeFor(store.projectBotForTask(bot.id, away.threadId)!)).toBe("ask");
+
+    const other = store.createBot();
+    store.patchBot(other.id, { modelSelection: codex, approvalMode: "edits", autoApprove: false });
+    const thread = store.createTask(other.id, "On Claude")!;
+    store.switchTaskModel(other.id, thread.threadId, sonnet, false, false, { approvalMode: "custom", autoApprove: false, alwaysAllow: ["Bash"] });
+    store.followBotModel(other.id, [thread.threadId]);
+    expect(store.taskByThread(other.id, thread.threadId)?.approvalMode).toBe("ask");
+  });
+
   it("the wire carries the model a thread runs on and whether it follows the bot", () => {
     const store = open();
     const bot = store.createBot();
@@ -210,6 +258,26 @@ describe("threadModelFallback", () => {
     expect(threadModelFallback(spare, sonnet, engines({ spare: engine("spare", { snapshot: { state: "unavailable", reason: "missing" } }) }))).toBe("unavailable");
     expect(threadModelFallback(spare, sonnet, engines({}), { refusal: (instance) => instance.instanceId === "spare" ? "not allowed" : undefined })).toBe("unavailable");
     expect(threadModelFallback(spare, sonnet, engines({}), { allows: (selection) => selection.instanceId !== "spare" })).toBe("unavailable");
+  });
+
+  it("keeps the picked model when the bot's model cannot run", () => {
+    const unavailable = engine("spare", { snapshot: snapshot({ state: "unavailable", reason: "missing" }) });
+    expect(threadModelFallback(opus, sonnet, engines({ claude: undefined }))).toBeNull();
+    for (const target of [
+      undefined,
+      engine("claude", { enabled: false }),
+      engine("claude", { snapshot: snapshot({ state: "unavailable", reason: "missing" }) }),
+      engine("claude", { snapshot: snapshot({ unverified: true }) }),
+      engine("claude", { snapshot: snapshot({ authenticated: false }) }),
+    ]) {
+      expect(threadModelFallback(spare, sonnet, engines({ spare: unavailable, claude: target }))).toBeNull();
+    }
+    expect(threadModelFallback(spare, sonnet, engines({ spare: unavailable }), {
+      refusal: (instance) => instance.instanceId === "claude" ? "not allowed" : undefined,
+    })).toBeNull();
+    expect(threadModelFallback(spare, sonnet, engines({ spare: unavailable }), {
+      allows: (selection) => selection.instanceId !== "claude",
+    })).toBeNull();
   });
 
   it("runs a model its engine's catalog does not list as picked: IDs are free-form", () => {

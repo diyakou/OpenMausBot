@@ -195,13 +195,6 @@ describe("postWebhookToRoom", () => {
     expect(h.calls.appended[0]!.content.attachments?.map((attachment) => attachment.kind)).toEqual(["image", "image", "image", "image"]);
   });
 
-  it("reports the room's thread, never the room id, for a plain post", async () => {
-    const h = deps();
-    const result = await postWebhookToRoom(h.deps, trigger, { text: "hi" });
-    expect(result).toEqual({ posted: true, attachments: 0, threadId: "room-1-thread" });
-    expect(result.threadId).not.toBe(room.id);
-  });
-
   it("rejects a non-member before staging anything", async () => {
     const h = deps({ checkBotRoom: () => ({ ok: false as const, status: 403, error: "that bot is not a member of that room" }) });
     await expect(postWebhookToRoom(h.deps, trigger, { text: "hi", voiceNote: "hi", images: [{ data: png, mime: "image/png" }] }))
@@ -286,6 +279,26 @@ describe("createWebhookRoomPost", () => {
       expect(h.appended).toEqual([]);
       expect(stored()).toEqual([]);
     } finally {
+      restore();
+    }
+  });
+
+  it("receipts the actual thread when the room changes conversations during synthesis", async () => {
+    let release!: () => void;
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    try {
+      const h = host(chatterbox, (async () => {
+        await gate;
+        return mp3("http://fixture.invalid");
+      }) as typeof fetch);
+      const delivery = h.roomPost({ ...trigger, groupId: "room-1" } as WebhookTrigger, { text: "Deploy done", voiceNote: "deploy done" });
+      h.group.threadId = "room-1-new-thread";
+      release();
+      expect(await delivery).toEqual({ posted: true, attachments: 1, threadId: "room-1-new-thread" });
+      expect(h.appended).toHaveLength(1);
+      expect(h.appended[0]?.threadId).toBe("room-1-new-thread");
+    } finally {
+      release();
       restore();
     }
   });

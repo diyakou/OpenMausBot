@@ -1,9 +1,14 @@
 import { notificationTrayPinned } from "@/lib/notification-preferences";
-import type { Action, AppState } from "./store";
+import { newestWaitingHandoff } from "@/lib/handoff";
+import { openPersonWait, overtakenQuestions, restingOnPerson } from "../../shared/person-wait";
+import { visibleMessages } from "./snapshot-navigation";
+import { leavesRunsOut } from "./held-runs";
+import type { Action, AppState, Bot } from "./store";
 import { openOwnTeamChat, teamChats } from "./team-chats";
 import { teamThreadToOpen } from "./team-side";
+import { openFeedThread, roomFeedShows, type FeedRoom } from "@/lib/room-feed";
 
-interface NotificationThreadOwner {
+interface NotificationThreadOwner extends Partial<FeedRoom> {
   id: string;
   threadId: string;
   mainThreadId?: string;
@@ -18,16 +23,15 @@ interface NotificationRoutingState {
 }
 
 export function visibleNotificationThread(
-  state: NotificationRoutingState & Pick<AppState, "activeView" | "selectedId" | "forkPanel">,
+  state: NotificationRoutingState & Pick<AppState, "activeView" | "selectedId" | "forkPanel"> & Partial<Pick<AppState, "config" | "skillsFinder">>,
   threadId?: string,
 ): string | null {
+  if (state.skillsFinder) return null;
+  if (threadId && state.forkPanel?.threadId === threadId) return threadId;
   if (state.activeView !== "chat") return null;
-  if (threadId && state.forkPanel?.threadId === threadId && state.forkPanel.ownerId === state.selectedId) return threadId;
-  return (
-    state.bots.find((candidate) => candidate.id === state.selectedId)?.threadId ??
-    state.groups.find((candidate) => candidate.id === state.selectedId)?.threadId ??
-    null
-  );
+  const room = state.groups.find((candidate) => candidate.id === state.selectedId);
+  if (room && roomFeedShows(state.config, room)) return null;
+  return state.bots.find((candidate) => candidate.id === state.selectedId)?.threadId ?? room?.threadId ?? null;
 }
 
 export function botOpensTo(bot: Pick<NotificationThreadOwner, "threadId" | "mainThreadId" | "tasks">, threadsShown: boolean): string {
@@ -43,15 +47,29 @@ export function awayFromMainThread(bot: Pick<NotificationThreadOwner, "threadId"
  * shared chat under "Team". */
 export function openBot(
   dispatch: (action: Action) => void,
-  bot: Pick<NotificationThreadOwner, "id" | "threadId" | "mainThreadId" | "tasks"> & { yourAccess?: string },
+  bot: BotDestination,
   threadsShown: boolean,
 ) {
+  openBotDestination(dispatch, bot, threadsShown, (threadId, switchTask) => {
+    if (switchTask) openBotThread(dispatch, bot, threadId, threadsShown);
+    else dispatch({ type: "select", id: bot.id });
+  });
+}
+
+type BotDestination = Pick<NotificationThreadOwner, "id" | "threadId" | "mainThreadId" | "tasks"> & { yourAccess?: string };
+type BotRow = BotDestination & Partial<Pick<Bot, "activity" | "busy" | "messages" | "activeLeafId" | "hasMore" | "switchingTo">>;
+
+function openBotDestination(
+  dispatch: (action: Action) => void,
+  bot: BotDestination,
+  threadsShown: boolean,
+  open: (threadId: string, switchTask: boolean) => void,
+) {
   const shared = teamThreadToOpen(bot, teamChats());
-  if (shared) return openBotThread(dispatch, bot, shared, threadsShown);
-  if (openOwnTeamChat(dispatch, bot, (threadId) => openBotThread(dispatch, bot, threadId, threadsShown))) return;
+  if (shared) return open(shared, true);
+  if (openOwnTeamChat(dispatch, bot, (threadId) => open(threadId, true))) return;
   const opened = botOpensTo(bot, threadsShown);
-  if (opened === bot.threadId) dispatch({ type: "select", id: bot.id });
-  else openBotThread(dispatch, bot, opened, threadsShown);
+  open(opened, opened !== bot.threadId);
 }
 
 const markRank = (task: RowThread): number | null => {
@@ -76,13 +94,56 @@ export function markedThread(bot: Pick<NotificationThreadOwner, "threadId" | "ma
  * the bot as ever. Every other way into a bot is `openBot`. On a team a bot's row is the person's own chat. */
 export function openBotRow(
   dispatch: (action: Action) => void,
-  bot: Pick<NotificationThreadOwner, "id" | "threadId" | "mainThreadId" | "tasks"> & { yourAccess?: string },
+  bot: BotRow,
   threadsShown: boolean,
   onScreen: boolean,
 ) {
+  const open = (threadId: string, switchTask: boolean) => openBotThreadFocused(dispatch, bot, threadId, threadsShown, switchTask);
   const marked = teamChats() ? null : markedThread(bot, threadsShown);
-  if (!marked || marked === botOpensTo(bot, threadsShown) || (onScreen && marked === bot.threadId)) openBot(dispatch, bot, threadsShown);
-  else openBotThread(dispatch, bot, marked, threadsShown);
+  if (!marked || marked === botOpensTo(bot, threadsShown) || (onScreen && marked === bot.threadId)) openBotDestination(dispatch, bot, threadsShown, open);
+  else open(marked, true);
+}
+
+export function openTaskRow(dispatch: (action: Action) => void, bot: BotRow, threadId: string) {
+  openBotThreadFocused(dispatch, bot, threadId, false, threadId !== bot.threadId);
+}
+
+function openBotThreadFocused(dispatch: (action: Action) => void, bot: BotRow, threadId: string, threadsShown: boolean, switchTask: boolean) {
+  const waiting = waitingThread(bot, threadId);
+  const loaded = threadId === bot.threadId && bot.switchingTo === undefined;
+  const messageId = waiting && loaded ? waitingMessageId(bot) : undefined;
+  const focusWait = waiting && (switchTask || !loaded || (!messageId && bot.hasMore === true));
+  if (switchTask || focusWait) return openBotThread(dispatch, bot, threadId, threadsShown, focusWait);
+  dispatch({ type: "select", id: bot.id });
+  if (messageId) dispatch({ type: "focusMessage", threadId, messageId });
+}
+
+function waitingThread(bot: BotRow, threadId: string): boolean {
+  const task = bot.tasks?.find((candidate) => candidate.threadId === threadId);
+  return (task ? task.activity : threadId === bot.threadId ? bot.activity : undefined) === "waiting-on-you";
+}
+
+/** The wait to focus on the loaded page, or none when older messages remain and the page lacks the selected branch's leaf:
+ * such a page would be read as one flat branch, so the caller fetches the whole thread first. */
+function waitingMessageId(bot: BotRow): string | undefined {
+  if (!bot.messages) return undefined;
+  if (bot.hasMore === true && !!bot.activeLeafId && !bot.messages.some((message) => message.id === bot.activeLeafId)) return undefined;
+  const path = visibleMessages({ messages: bot.messages, activeLeafId: bot.activeLeafId });
+  const task = bot.tasks?.find((candidate) => candidate.threadId === bot.threadId);
+  const openWait = task ? task.busy : bot.busy;
+  // A running turn's approval still counts; a question the person has written past does not, busy or not.
+  return newestWaitingHandoff(path) ?? (openWait ? openPersonWait(path, overtakenQuestions(path, false)) : restingOnPerson(path))?.messageId;
+}
+
+/** After a switch to a waiting thread: focuses its wait, or, when the page that came back does not reach it (or lacks the
+ * selected branch's leaf) and older messages remain, sends `loadWhole` a switch that fetches the whole thread once and looks again. */
+export function focusSwitchedWait(dispatch: (action: Action) => void, state: AppState, botId: string, threadId: string, loadWhole?: (action: Action) => void): void {
+  if (state.selectedId !== botId || state.activeView !== "chat" || state.forkPanel) return;
+  const bot = state.bots.find((candidate) => candidate.id === botId && candidate.threadId === threadId);
+  if (!bot || !waitingThread(bot, threadId)) return;
+  const messageId = waitingMessageId(bot);
+  if (messageId) dispatch({ type: "focusMessage", threadId, messageId });
+  else if (bot.hasMore === true) loadWhole?.({ type: "switchTask", botId, threadId, whole: true, focusWait: true });
 }
 
 /** With threads hidden the switch alone selects the bot, so the thread left behind keeps its unread mark. */
@@ -91,9 +152,11 @@ export function openBotThread(
   bot: Pick<NotificationThreadOwner, "id" | "threadId">,
   threadId: string,
   threadsShown: boolean,
+  focusWait = false,
+  sidebar: "reveal" | "preserve" = "reveal",
 ) {
   if (threadsShown || threadId === bot.threadId) dispatch({ type: "select", id: bot.id });
-  dispatch({ type: "switchTask", botId: bot.id, threadId });
+  dispatch({ type: "switchTask", botId: bot.id, threadId, ...(focusWait ? { focusWait: true } : {}), ...(sidebar === "preserve" ? { preserveSidebar: true } : {}) });
 }
 
 /** A hand-off's chip for work in a room: the thread it names while the room still has it, else the room. */
@@ -103,34 +166,58 @@ export function openRoomThread(dispatch: (action: Action) => void, comm: { group
   if (comm.threadId && room?.tasks?.some((task) => task.threadId === comm.threadId)) dispatch({ type: "switchGroupTask", groupId: comm.groupId, threadId: comm.threadId });
 }
 
+export function prepareThreadSwitch(state: AppState, action: Extract<Action, { type: "switchTask" }>): AppState {
+  const { botId, threadId, preserveSidebar } = action;
+  const next = dropPendingSwitch(closeTrayUnlessShown(state, botId, threadId), botId);
+  const { [threadId]: _old, ...backgroundThreadEvents } = next.backgroundThreadEvents;
+  return {
+    ...next,
+    backgroundThreadEvents,
+    selectedId: botId,
+    forkPanel: null,
+    activeView: "chat",
+    ...threadReveal(next, threadId, preserveSidebar),
+  };
+}
+
+export function threadReveal(state: AppState, threadId: string | null, preserveSidebar = false) {
+  if (threadId === null) return { revealThread: null };
+  if (preserveSidebar) return { revealThread: null, preserveFolderFor: threadId };
+  const nonce = state.revealNonce + 1;
+  return { preserveFolderFor: undefined, revealNonce: nonce, revealThread: { threadId, nonce } };
+}
+
 export interface ThreadTarget {
   botId: string;
   threadId: string;
 }
 
-interface ThreadOpeningState extends NotificationRoutingState {
-  bots: Array<NotificationThreadOwner & { name: string }>;
+interface ThreadOpeningState extends NotificationRoutingState, Partial<Pick<AppState, "config">> {
+  bots: Array<NotificationThreadOwner & { name: string; threadCounts?: Bot["threadCounts"] }>;
 }
 
 /** The one way a click on a bot's message reaches its thread, wherever the thread is and whoever started it: a room's, or
- * any bot's own. A thread that is gone says so on its bot, never silently on some other chat. */
+ * any bot's own. A thread that is gone says so on its bot, never silently on some other chat. One the bot's list may only
+ * have left out is asked for by opening it: the server answers with it, or says it is gone and the switch says so. */
 export function openThread(
   dispatch: (action: Action) => void,
   target: ThreadTarget,
   state: ThreadOpeningState,
   threadsShown: boolean,
+  sidebar: "reveal" | "preserve" = "reveal",
 ): boolean {
   const owns = (owner: NotificationThreadOwner) =>
     owner.threadId === target.threadId || (owner.tasks ?? []).some((task) => task.threadId === target.threadId);
   // A room notification carries the asker bot with the room's thread id; switching the bot to it would 404.
-  const group = state.groups.find(owns), owner = group ? undefined : state.bots.find(owns);
   const named = state.bots.find((candidate) => candidate.id === target.botId);
+  const group = state.groups.find(owns), owner = group ? undefined : state.bots.find(owns) ?? (leavesRunsOut(named) ? named : undefined);
   if (group) {
     dispatch({ type: "select", id: group.id });
-    if (group.threadId !== target.threadId) dispatch({ type: "switchGroupTask", groupId: group.id, threadId: target.threadId });
-  } else if (owner) openBotThread(dispatch, owner, target.threadId, threadsShown);
+    if (roomFeedShows(state.config, group)) dispatch(openFeedThread(group.id, target.threadId));
+    else if (group.threadId !== target.threadId) dispatch({ type: "switchGroupTask", groupId: group.id, threadId: target.threadId });
+  } else if (owner) openBotThread(dispatch, owner, target.threadId, threadsShown, false, sidebar);
   else if (named) openBot(dispatch, named, threadsShown);
-  dispatch({ type: "revealThread", threadId: target.threadId });
+  dispatch({ type: "revealThread", threadId: sidebar === "preserve" ? null : target.threadId });
   if (group || owner) return true;
   dispatch({ type: "notice", notice: { kind: "thread-gone", botName: named?.name ?? null } });
   return false;
@@ -140,6 +227,13 @@ type NotificationTray = Pick<AppState, "notificationsOpen" | "notificationsPinne
 
 export function closeUnpinnedTray<T extends NotificationTray>(state: T): T {
   return state.notificationsOpen && !state.notificationsPinned ? { ...state, notificationsOpen: false } : state;
+}
+
+export function dropPendingSwitch(state: AppState, botId: string, failedThread?: string): AppState {
+  const pending = state.bots.find((bot) => bot.id === botId)?.switchingTo;
+  if (!pending || (failedThread && failedThread !== pending)) return state;
+  const { [pending]: _discarded, ...backgroundThreadEvents } = state.backgroundThreadEvents;
+  return { ...state, backgroundThreadEvents, bots: state.bots.map((bot) => (bot.id === botId ? { ...bot, switchingTo: undefined } : bot)) };
 }
 
 /** Opening the chat already on screen is not leaving it. */

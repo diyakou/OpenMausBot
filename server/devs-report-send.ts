@@ -6,6 +6,7 @@ import { createHash, createHmac, randomBytes } from "node:crypto";
 import { z } from "zod";
 
 import { DEVS_REPORT_LIMITS, withoutContact, type DevsReportPayload } from "./devs-report.ts";
+import { cloudSignedTimestamp } from "./cloud-clock.ts";
 
 export const BUG_REPORT_PATH = "/api/bug-reports";
 export const PRODUCTION_CLOUD_ORIGIN = "https://cloud.openmausbot.com";
@@ -109,11 +110,18 @@ const statusAnswerSchema = z.object({
 /** A Cloud home's credential for its question: its machine and the bootstrap secret it shares with the Admin. */
 export interface ReportStatusHome { machineId: string; bootstrapSecret: string }
 
+/** A Cloud home's signature over one Admin request, under a label of the route's own, so no signed request can be replayed on
+ * another route: HMAC-SHA256 with the bootstrap secret over "<label>\n<machine>\n<timestamp>\n<nonce>\n<base64url SHA-256 of
+ * the body>". The @devs report status and the Google sign-in relay (google-sign-in-relay.ts) sign this way. */
+export function labelledCloudSignature(label: string, secret: string, machineId: string, timestamp: string, nonce: string, body: string | Buffer): string {
+  const bodyHash = createHash("sha256").update(body).digest("base64url");
+  return createHmac("sha256", secret).update(`${label}\n${machineId}\n${timestamp}\n${nonce}\n${bodyHash}`).digest("base64url");
+}
+
 /** Must match openmaus-cloud server/bug-reports.ts `bugReportsHomeSignature`: its own signing string, so no other signed
  * request can be replayed here or the other way. */
 export function bugReportsHomeSignature(secret: string, machineId: string, timestamp: string, nonce: string, body: string): string {
-  const bodyHash = createHash("sha256").update(body).digest("base64url");
-  return createHmac("sha256", secret).update(`omb-bug-reports-v1\n${machineId}\n${timestamp}\n${nonce}\n${bodyHash}`).digest("base64url");
+  return labelledCloudSignature("omb-bug-reports-v1", secret, machineId, timestamp, nonce, body);
 }
 
 /** The question's address: the report endpoint's origin, at BUG_REPORT_STATUS_PATH. */
@@ -123,7 +131,7 @@ export const bugReportStatusEndpoint = (reportEndpoint: string): string => new U
 export async function askReportStatus(endpoint: string, question: ReportStatusQuestion, home: ReportStatusHome | null, fetcher: typeof fetch = fetch,
   now = Date.now): Promise<ReportStatusAnswer | null> {
   const body = JSON.stringify({ installId: question.installId, ids: question.ids.slice(0, BUG_REPORT_STATUS_MAX_IDS) });
-  const timestamp = String(Math.floor(now() / 1000)), nonce = randomBytes(18).toString("base64url");
+  const timestamp = cloudSignedTimestamp(now()), nonce = randomBytes(18).toString("base64url");
   const signed: Record<string, string> = home ? { "x-omb-cloud-machine": home.machineId, "x-omb-cloud-timestamp": timestamp, "x-omb-cloud-nonce": nonce,
     "x-omb-cloud-signature": `v1=${bugReportsHomeSignature(home.bootstrapSecret, home.machineId, timestamp, nonce, body)}` } : {};
   try {

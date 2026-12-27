@@ -94,7 +94,7 @@ const patchRow = (id: string, patch: Partial<InboxRow>) => {
 };
 
 /** Tells the server; if it can't be told, the row goes back to how it was (`undo`) and the list is read again. */
-async function mark(id: string, what: "read" | "done", undo: Partial<InboxRow>): Promise<void> {
+async function mark(id: string, what: "read" | "unread" | "done", undo: Partial<InboxRow>): Promise<void> {
   const seq = ++sent;
   const view = await api<InboxView>(`/api/inbox/${id}/${what}`, { method: "POST", background: true }).catch(() => null);
   if (view && Array.isArray(view.rows)) return show(seq, view);
@@ -107,6 +107,12 @@ export function readInboxRow(row: Pick<InboxRow, "id" | "unread">): void {
   if (!row.unread) return;
   patchRow(row.id, { unread: false });
   void mark(row.id, "read", { unread: true });
+}
+
+/** The person wants a line they read to stay new: it is bold again, and counted again where it counts. */
+export function unreadInboxRow(row: Pick<InboxRow, "id">): void {
+  patchRow(row.id, { unread: true });
+  void mark(row.id, "unread", { unread: false });
 }
 
 const marking = store(false);
@@ -137,24 +143,48 @@ export function doneInboxRow(row: Pick<InboxRow, "id">): void {
 }
 
 /** A reply to a line of news that waits on one: it goes back where the line came from, as a Reply in the chat does. */
-export async function replyToInboxRow(view: Pick<InboxView, "botId" | "threadId">, row: Pick<InboxRow, "id" | "origin">, text: string): Promise<void> {
+export async function replyToInboxRow(view: Pick<InboxView, "botId" | "threadId">, row: Pick<InboxRow, "id" | "origin" | "unread">, text: string): Promise<void> {
   const origin = view.threadId ? null : row.origin;
   const path = origin?.groupId ? `/api/groups/${origin.groupId}/messages` : `/api/bots/${origin?.botId ?? view.botId}/messages`;
   await api(path, { method: "POST", body: JSON.stringify({ text, threadId: origin?.threadId ?? view.threadId, replyToId: row.id, sendId: randomUuid() }) });
+  readInboxRow(row);
   void refreshInbox();
 }
 
-export interface InboxPanelState { open: boolean; reading: string | null; wide?: boolean }
+export interface TeamWorkView { text?: string; groupId?: string; threadId?: string; fromMyWork?: boolean }
+export interface InboxPanelState { open: boolean; reading: string | null; wide?: boolean; teamWork?: TeamWorkView & { id: number } }
 const panel = store<InboxPanelState>({ open: false, reading: null });
 export const useInboxPanel = (): InboxPanelState => useSyncExternalStore(panel.subscribe, panel.get, panel.get);
 export const currentInboxPanel = panel.get;
 
-/** Opens the inbox in the right panel: its list, or straight on one line. */
+let home: (() => void) | null = null;
+/** In the team layout the inbox is MausBot's chat: whoever can open that chat says how, and opening the inbox goes there. */
+export function setInboxHome(open: () => void): () => void {
+  home = open;
+  return () => { if (home === open) home = null; };
+}
+
+export const inboxIsChat = (): boolean => home !== null;
+
+/** Opens the inbox: the chat it lives in, or in the right panel its list, or straight on one line. */
 export function openInbox(at: { reading?: string } = {}): void {
-  panel.set({ ...panel.get(), open: true, reading: at.reading ?? null });
+  if (home) { void refreshInbox(); return home(); }
+  panel.set({ ...panel.get(), open: true, reading: at.reading ?? null, teamWork: undefined });
   void refreshInbox();
 }
-export const closeInbox = (): void => panel.set({ ...panel.get(), open: false, reading: null });
-export const readInboxLine = (id: string | null): void => panel.set({ ...panel.get(), reading: id });
+let workViewId = 0;
+export function openInboxWork(view: TeamWorkView = {}) {
+  panel.set({ ...panel.get(), open: true, reading: null, teamWork: { ...view, id: ++workViewId } });
+  if (!list.get()) void refreshInbox();
+}
+export function selectInboxWork(view: TeamWorkView, threadId?: string) {
+  const state = panel.get();
+  if (!state.teamWork || state.teamWork !== view) return;
+  panel.set({ ...state, teamWork: { id: state.teamWork.id, fromMyWork: view.fromMyWork, threadId } });
+}
+/** The inbox's key: opens it, or closes the panel it is open in. */
+export const toggleInbox = (): void => (panel.get().open && !home ? closeInbox() : openInbox());
+export const closeInbox = (): void => panel.set({ ...panel.get(), open: false, reading: null, teamWork: undefined });
+export const readInboxLine = (id: string | null): void => panel.set({ ...panel.get(), reading: id, teamWork: undefined });
 /** The panel at its usual width or wider, for a long message. */
 export const widenInbox = (wide: boolean): void => panel.set({ ...panel.get(), wide });

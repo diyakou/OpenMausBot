@@ -26,8 +26,9 @@ import {
   printableVersion,
   installationKindSchema,
   type InstallationKind,
+  checkInStatements,
   recordInstallationKind,
-  recordReportedAppVersion,
+  requireAuthenticatedInstallation,
   requireInstallation,
   storedInstallationKind,
   requireInstallationAndRead,
@@ -305,8 +306,7 @@ async function enforceEndpointRateLimit(
        attempts = CASE
          WHEN window_started_at <= ? THEN 1
          ELSE attempts + 1
-       END,
-       updated_at = excluded.updated_at
+       END
      WHERE window_started_at <= ? OR attempts < ?`,
   ).bind(installationId, action, now, now, cutoff, cutoff, cutoff, limit).run();
   if (result.meta.changes === 0) throw new HTTPError(429, "rate_limited");
@@ -1223,12 +1223,23 @@ export async function provisionManagedEndpoint(
   fetcher: CloudflareFetch,
   requestId: string,
 ): Promise<Response> {
-  const installation = await requireInstallation(request, env);
+  const installation = await requireAuthenticatedInstallation(request, env);
+  const now = Date.now();
+  // Parse before the check-in so a reported release shares the last_seen_at
+  // write, and a failed update leaves both. A rejected body still checks in,
+  // as on the relay-token route, but stores no release.
+  const { appVersion: reportedVersion, kind: reportedKind, legacyDevices } = await provisionRequest(request)
+    .catch(async (error: unknown) => {
+      await env.DB.batch(checkInStatements(env, installation, now));
+      throw error;
+    });
+  const reportedRelease = reportedVersion !== null && reportedVersion !== installation.app_version
+    ? reportedVersion
+    : undefined;
+  await env.DB.batch(checkInStatements(env, installation, now, reportedRelease));
+  installation.last_seen_at = now;
+  if (reportedRelease !== undefined) installation.app_version = reportedRelease;
   await enforceEndpointRateLimit(env, installation.installation_id, "reconcile_endpoint");
-  const { appVersion: reportedVersion, kind: reportedKind, legacyDevices } = await provisionRequest(request);
-  if (reportedVersion !== null && reportedVersion !== installation.app_version) {
-    await recordReportedAppVersion(env, installation.installation_id, reportedVersion);
-  }
   if (reportedKind !== null) await recordInstallationKind(env, installation.installation_id, reportedKind);
   const allocation = allocationFor(env, config, reportedVersion ?? installation.app_version);
   const existing = await endpointRow(env, installation.installation_id);

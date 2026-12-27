@@ -1,13 +1,16 @@
 import { describe, expect, it } from "vitest";
 
-import { BOT_BODY_IDS, FESTIVAL_IDS, FESTIVALS, botBodyId, botBodySchema, isCarvedBody, isFestival } from "./bot-body.ts";
+import { BOT_BODY_IDS, FESTIVAL_IDS, FESTIVALS, botBodyId, botBodySchema, festivalOf, isCarvedBody, isFestival, isObjectBody } from "./bot-body.ts";
 import { CARVED_BODY_IDS } from "./carved-bodies.ts";
 import { MASCOT_BODY_IDS } from "./mascot-bodies.ts";
+import { OBJECT_BODY_IDS } from "./object-bodies.ts";
+import { WINKFOLD_BODY_IDS } from "./winkfold-bodies.ts";
 import { MAUS_COLOR_NAMES } from "./wire.ts";
 
 describe("bot bodies", () => {
-  it("accepts every gradient body and every festival body", () => {
-    expect(BOT_BODY_IDS).toEqual([...MASCOT_BODY_IDS, ...CARVED_BODY_IDS]);
+  it("accepts every gradient body, every festival body, every object body and every Winkfold body", () => {
+    expect(BOT_BODY_IDS).toEqual([...MASCOT_BODY_IDS, ...CARVED_BODY_IDS, ...OBJECT_BODY_IDS, ...WINKFOLD_BODY_IDS]);
+    expect(new Set(BOT_BODY_IDS).size).toBe(BOT_BODY_IDS.length);
     for (const id of BOT_BODY_IDS) expect(botBodySchema.safeParse(id).success).toBe(true);
   });
 
@@ -24,12 +27,21 @@ describe("bot bodies", () => {
     expect(isCarvedBody("jalebi")).toBe(true);
     expect(isCarvedBody("cursor")).toBe(false);
     expect(isCarvedBody(null)).toBe(false);
+    expect(isCarvedBody("obj-ghost")).toBe(false);
+    expect(isObjectBody("obj-ghost")).toBe(true);
+    expect(isObjectBody("ghost")).toBe(false);
   });
 
   it("splits the festival bodies between the festivals, one pack each", () => {
-    expect(FESTIVAL_IDS).toEqual(["halloween", "diwali"]);
+    expect(FESTIVAL_IDS).toEqual(["halloween", "diwali", "christmas"]);
     expect(FESTIVAL_IDS.flatMap((festival) => FESTIVALS[festival].bodies)).toEqual([...CARVED_BODY_IDS]);
     expect(isFestival("diwali")).toBe(true);
+    expect(isFestival("christmas")).toBe(true);
+    expect(isFestival("christmas-day")).toBe(false);
+    expect(festivalOf("christmas-day")).toBe("christmas");
+    expect(festivalOf("diwali")).toBe("diwali");
+    expect(festivalOf("midnight")).toBeNull();
+    expect(festivalOf("toString")).toBeNull();
     expect(isFestival("midnight")).toBe(false);
     expect(isFestival("toString")).toBe(false);
   });

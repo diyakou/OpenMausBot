@@ -137,6 +137,27 @@ describe("a routine whose runs fail", () => {
     h.done("thread-3");
     expect(h.manager.health(100)).toEqual([{ routineId: routine.id, status: "completed", at: START + 3 * HOUR, consecutiveFailures: 0 }]);
   });
+
+  it("refused the lent computer it tried to use, a run fails reading as not finished, says so every time, and is never spaced out for it", async () => {
+    const SAID = "\"Fix new bugs\" can't use your PC because it isn't confirmed as yours: it was last changed or made outside your own chats. Open it and save it to make it yours again.";
+    const h = harness();
+    const refusals = new Set<string>();
+    h.options.refusedHandoff = (threadId) => (refusals.has(threadId) ? { text: SAID, partial: false, lendingRefused: true } : null);
+    h.restart();
+    h.manager.create(every(24 * 60));
+    for (const day of [1, 2, 3, 4]) {
+      await h.tickAt(START + day * 24 * HOUR);
+      refusals.add(`thread-${day}`);
+      h.event(`thread-${day}`, "item.completed", { itemType: "assistant_text", text: "No execution environment was mounted." });
+      h.done(`thread-${day}`);
+      expect(h.routine(), "its schedule is never held back for it").toMatchObject({ enabled: true, nextRunAt: START + (day + 1) * 24 * HOUR });
+    }
+    expect(h.runs().map((run) => [run.status, run.error, run.partial, run.lendingRefused])).toEqual(Array(4).fill(["failed", SAID, undefined, true]));
+    expect(h.failed.map((failure) => failure.alert), "said on every run, never silenced as a repeat").toEqual([undefined, undefined, undefined, undefined]);
+    await h.tickAt(START + 5 * 24 * HOUR);
+    expect(h.started, "its fifth occurrence runs on time").toHaveLength(5);
+    expect(h.runs().some((run) => run.status === "missed")).toBe(false);
+  });
 });
 
 describe("routines an earlier version turned off after three cloud-computer start failures", () => {
@@ -601,7 +622,7 @@ describe("the default run limit", () => {
     h.options.interruptGoal = async (_groupId, threadId, outcome) => { goals.push({ threadId, outcome }); };
     h.manager.create({ ...every(60), name: "Team goal", target: "room-goal", botId: "chief-1", groupId: "room-1", schedule: { type: "once", at: START + HOUR } });
     await h.tickAt(START + HOUR);
-    await h.passTo(START + 13 * HOUR - MINUTE);
+    await h.passTo(START + 13 * HOUR - MINUTE, 2 * MINUTE);
     expect(h.runs()).toMatchObject([{ status: "running", target: "room-goal", workedMs: 12 * HOUR - MINUTE }]);
     await h.passTo(START + 13 * HOUR);
     expect(h.runs()).toMatchObject([{ status: "failed", goalStatus: "limit-reached", error: "Stopped: this run ran longer than the 12-hour limit", errorParams: { hours: 12 } }]);

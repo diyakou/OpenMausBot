@@ -22,26 +22,30 @@ const answerSignIn = vi.fn();
 const here = { value: true };
 vi.mock("@/lib/sign-in", () => ({ answerSignIn: (...args: unknown[]) => answerSignIn(...args), signInHostIsHere: () => here.value }));
 const saveLoginFromCard = vi.fn();
-const cardSaveTarget = vi.fn();
 vi.mock("@/lib/logins", () => ({
   saveLoginFromCard: (...args: unknown[]) => saveLoginFromCard(...args),
-  cardSaveTarget: (...args: unknown[]) => cardSaveTarget(...args),
 }));
 
-import { LoginForm } from "./LoginForm";
-import { SignInBanner, SignInRequestCard } from "./SignInRequestCard";
+import { CardLoginSave } from "./CardLoginSave";
+import { isPinnedSignIn, PinnedSignInSlot } from "./PinnedSignInSlot";
+import { SignInBanner, SignInRequestCard, SiteSignInCard } from "./SignInRequestCard";
 import { VaultChoices } from "./VaultChoices";
 
-const card = (signIn: Record<string, unknown> = {}): Message => ({
-  id: "card-1",
+const card = (signIn: Record<string, unknown> = {}, id = "card-1"): Message => ({
+  id,
   role: "bot",
   kind: "signin",
   at: 1,
   text: "Pepper needs you to sign in to example.com.",
   signIn: { url: "https://example.com/login", site: "example.com", place: "browser", reason: "The report is behind a login.", ...signIn } as Message["signIn"],
 });
-const props = (signIn?: Record<string, unknown>) => ({ botId: "pepper", botName: "Pepper", threadId: "thread-1", message: card(signIn) });
-const view = (signIn?: Record<string, unknown>) => renderToStaticMarkup(createElement(SignInRequestCard, props(signIn)));
+const props = (signIn?: Record<string, unknown>, extra?: Record<string, unknown>) => ({ ...extra, botId: "pepper", botName: "Pepper", threadId: "thread-1", message: card(signIn) });
+const view = (signIn?: Record<string, unknown>, extra?: Record<string, unknown>) => renderToStaticMarkup(createElement(SignInRequestCard, props(signIn, extra)));
+const pendingCardClasses = (html: string): string[] => {
+  const match = /data-ask-card="pending"[^>]*class="([^"]*)"/u.exec(html);
+  expect(match).not.toBeNull();
+  return match![1]!.split(/\s+/u);
+};
 
 type Node = ReactElement<{ children?: ReactNode; onClick?: () => void }>;
 const elements = (node: ReactNode): Node[] => {
@@ -51,7 +55,7 @@ const elements = (node: ReactNode): Node[] => {
 };
 const tree = (signIn?: Record<string, unknown>) => {
   let root!: ReactNode;
-  function Capture() { root = SignInRequestCard(props(signIn)); return root; }
+  function Capture() { root = SiteSignInCard(props(signIn)); return root; }
   renderToStaticMarkup(createElement(Capture));
   const top = elements(root);
   return [...top, ...top.flatMap((node) => elements((node.props as { footer?: ReactNode }).footer))];
@@ -63,7 +67,6 @@ beforeEach(() => {
   vi.stubGlobal("window", {});
   dispatch.mockReset(); answerSignIn.mockReset().mockResolvedValue(undefined);
   saveLoginFromCard.mockReset().mockResolvedValue(undefined);
-  cardSaveTarget.mockReset().mockResolvedValue({ site: "example.com" });
   fixture.setters = []; fixture.states = {}; here.value = true;
 });
 
@@ -78,6 +81,22 @@ describe("SignInRequestCard while it waits", () => {
     for (const label of ["Open", "Done", "Cancel"]) expect(html).toContain(label);
     expect(html).toContain("MausBot never sees it.");
     expect(html).not.toContain("<input");
+  });
+
+  it("stays pinned in view while it waits, like the password and connect cards", () => {
+    const classes = pendingCardClasses(view());
+    expect(classes).toContain("sticky");
+    expect(classes).toContain("z-20");
+    expect(classes).toContain("bg-composer");
+  });
+
+  it("renders in the chat flow, without painting over anything, when its host pins it in a reserved slot", () => {
+    const html = view(undefined, { stays: false });
+    const classes = pendingCardClasses(html);
+    expect(classes).not.toContain("sticky");
+    expect(classes).not.toContain("z-20");
+    expect(classes).toContain("bg-composer");
+    for (const label of ["Open", "Done", "Cancel"]) expect(html).toContain(label);
   });
 
   it.each([
@@ -136,28 +155,13 @@ describe("SignInRequestCard while it waits", () => {
     }
   });
 
-  it("names a sign-in page on another site, open in the browser, as a choice left unticked, and saves it only when ticked", async () => {
-    const elsewhere = { site: "example.com", signInHost: "login.microsoftonline.com" };
-    cardSaveTarget.mockResolvedValue(elsewhere);
-    button(tree(), "Save a login").props.onClick!();
-    await settle();
-    expect(cardSaveTarget).toHaveBeenCalledExactlyOnceWith({ botId: "pepper", threadId: "thread-1", messageId: "card-1", place: "browser" });
-    // target and the tick are the fourth and fifth useState
-    expect(fixture.setters[3]).toHaveBeenCalledWith(elsewhere);
-    fixture.setters = []; fixture.states = { 2: true, 3: elsewhere };
-    const html = view();
-    expect(html).toContain("Also fill it on login.microsoftonline.com, the sign-in page open in the browser now");
-    const tick = /<input type="checkbox"[^>]*name="signInHost"[^>]*>/u.exec(html)?.[0];
-    expect(tick).toBeDefined();
-    expect(tick).not.toContain("checked");
-    const fields = { username: "alice", password: "fake-card-pass", totp: "" };
-    const form = (nodes: Node[]) => nodes.find((node) => node.type === LoginForm)!.props as unknown as { onSubmit: (value: typeof fields) => Promise<void> };
-    fixture.setters = [];
-    await form(tree()).onSubmit(fields);
-    expect(saveLoginFromCard).toHaveBeenLastCalledWith({ botId: "pepper", threadId: "thread-1", messageId: "card-1" }, fields, undefined);
-    fixture.setters = []; fixture.states = { 2: true, 3: elsewhere, 4: true };
-    await form(tree()).onSubmit(fields);
-    expect(saveLoginFromCard).toHaveBeenLastCalledWith({ botId: "pepper", threadId: "thread-1", messageId: "card-1" }, fields, "login.microsoftonline.com");
+  it("opens the shared login form for its own page, which closes back to the buttons", () => {
+    fixture.states = { 2: true };
+    const form = tree().find((node) => node.type === CardLoginSave)!.props as unknown as Record<string, unknown> & { onClose: () => void };
+    expect(form).toMatchObject({ botId: "pepper", threadId: "thread-1", messageId: "card-1", url: "https://example.com/login", site: "example.com" });
+    form.onClose();
+    expect(fixture.setters[2]).toHaveBeenCalledWith(false);
+    expect(saveLoginFromCard).not.toHaveBeenCalled();
   });
 
   it.each(["vm", "cloud", "local"])("does not offer to save a login on %s, where fill_login cannot reach yet", (place) => {
@@ -244,5 +248,43 @@ describe("SignInRequestCard saved logins", () => {
     expect(offered({ place: "vm" })).toBe(false);
     fixture.setters = []; fixture.states = { 2: true };
     expect(offered()).toBe(false);
+  });
+});
+
+describe("PinnedSignInSlot", () => {
+  const slotHtml = (messages: Message[]) => renderToStaticMarkup(createElement(PinnedSignInSlot, {
+    cards: messages.filter(isPinnedSignIn).map((message) => ({ message, botId: "pepper", botName: "Pepper", threadId: "thread-1" })),
+  }));
+
+  it("takes only the sign-in cards that still wait", () => {
+    expect(isPinnedSignIn(card())).toBe(true);
+    for (const state of [{ done: true }, { cancelled: true }, { superseded: true }, { answeredInChat: true }, { stopped: true }]) {
+      expect(isPinnedSignIn(card(state))).toBe(false);
+    }
+    expect(isPinnedSignIn({ ...card(), kind: "text", signIn: undefined })).toBe(false);
+    expect(isPinnedSignIn({ ...card(), signIn: undefined })).toBe(false);
+    expect(isPinnedSignIn(card({ instruction: "Approve the payment" }))).toBe(false);
+  });
+
+  it("renders a waiting card in the reserved slot, in-flow and still answering", () => {
+    const html = slotHtml([card()]);
+    expect(html).toContain("data-pinned-sign-in-slot");
+    expect(html).toContain("Sign in needed");
+    expect(html).toContain("example.com");
+    const classes = pendingCardClasses(html);
+    expect(classes).not.toContain("sticky");
+    expect(classes).not.toContain("z-20");
+    expect(classes).toContain("bg-composer");
+    for (const label of ["Open", "Done", "Cancel"]) expect(html).toContain(label);
+  });
+
+  it("renders nothing when no sign-in card waits", () => {
+    expect(slotHtml([card({ done: true })])).toBe("");
+    expect(slotHtml([])).toBe("");
+  });
+
+  it("stacks two waiting cards", () => {
+    const html = slotHtml([card({}, "card-1"), card({}, "card-2")]);
+    expect(html.match(/data-ask-card="pending"/gu)?.length).toBe(2);
   });
 });

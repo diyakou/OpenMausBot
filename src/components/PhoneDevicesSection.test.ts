@@ -12,10 +12,8 @@ import type { CompanionState } from "./PhoneSetupFlow";
 import {
   companionAccountActionError,
   companionPairingMode,
-  deriveCompanionPanelStatus,
   deriveTailscalePairingStatus,
   loadCompanionBridgeState,
-  pairingSurfaceCopy,
   RouteNotices,
   shouldHydrateCompanionEmail,
   showTunnelRetiredNotice,
@@ -47,21 +45,6 @@ describe("companion account action errors", () => {
 });
 
 describe("companion status refresh", () => {
-  it("omits the redundant status pill when device access is ready for its first pairing", () => {
-    expect(deriveCompanionPanelStatus({
-      enabled: true,
-      devices: [],
-    })).toBeNull();
-  });
-
-  it("does not show a healthy status when the enabled sidecar reports an error", () => {
-    expect(deriveCompanionPanelStatus({
-      enabled: true,
-      devices: [],
-      error: "sidecar stopped responding",
-    })).toEqual({ label: "Remote access needs attention", good: false });
-  });
-
   it("keeps account refreshes when the local Companion status fails", async () => {
     const remoteAccount = account("signed-out", "Email a code");
     const refreshed = await loadCompanionBridgeState(
@@ -200,16 +183,6 @@ describe("companion pairing availability", () => {
 });
 
 describe("Tailscale pairing onboarding", () => {
-  it("keeps HTTPS as the recommended default surface", () => {
-    expect(pairingSurfaceCopy({ localFallback: false, tailscaleFallback: false })).toEqual({
-      title: "Secure HTTPS pairing",
-      subtitle: "Recommended. The simplest setup, and it keeps working when the paired device leaves this Wi-Fi.",
-    });
-    expect(pairingSurfaceCopy({ localFallback: false, tailscaleFallback: true }).title).toBe(
-      "Tailscale pairing",
-    );
-  });
-
   it("explains every step from off to ready", () => {
     const tailscale = (route: { on: boolean; since: number | null; name?: string | null }) => ({
       wifi: { on: false, since: null }, relay: { on: false, since: null }, https: { on: false, since: null }, tailscale: route,
@@ -218,6 +191,12 @@ describe("Tailscale pairing onboarding", () => {
     expect(deriveTailscalePairingStatus({ enabled: false, tailscaleProblem: "not-installed" })).toMatchObject({ kind: "not-installed", title: "Tailscale isn't installed on this computer." });
     expect(deriveTailscalePairingStatus({ enabled: false, tailscaleProblem: "signed-out" })).toMatchObject({ kind: "signed-out", title: "Open Tailscale and sign in, then try again." });
     expect(deriveTailscalePairingStatus({ enabled: true, routes: tailscale({ on: true, since: 1, name: null }) }).kind).toBe("magicdns");
+    expect(deriveTailscalePairingStatus({ enabled: false, tailscaleProblem: "magicdns" })).toMatchObject({ kind: "magicdns", title: "Tailscale found, but MagicDNS is still needed" });
+    expect(deriveTailscalePairingStatus({ enabled: true, tailscaleProblem: "custom-name" })).toMatchObject({
+      kind: "magicdns",
+      title: "Tailscale is connected, but phone pairing and sharing with your other computers need a Tailscale name ending in .ts.net.",
+      detail: "Your tailnet gives its own names (Headscale, say). Pair the device over Same Wi-Fi instead.",
+    });
     expect(deriveTailscalePairingStatus({ enabled: false, routes: tailscale({ on: true, since: 1, name: "mac.tail1234.ts.net" }) })).toMatchObject({
       kind: "waiting",
       title: "Ready on mac.tail1234.ts.net",

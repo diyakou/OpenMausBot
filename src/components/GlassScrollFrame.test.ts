@@ -132,7 +132,7 @@ describe("the scroll fade", () => {
 });
 
 describe("a fading bar", () => {
-  const css = readFileSync("src/styles.css", "utf8");
+  const css = readFileSync("src/styles.css", "utf8").replace(/\r\n/g, "\n");
   const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[[\]().:"]/g, "\\$&")} \\{[^}]*\\}`))?.[0] ?? "";
 
   it("marks itself, and a plain bar stays glass", () => {
@@ -144,9 +144,47 @@ describe("a fading bar", () => {
 
   it("fades into the canvas with no tint or blur: hidden at the edge, full strength over its last 60px", () => {
     const fade = rule('.glass-bar[data-glass-fade]::before');
-    expect(fade).toContain("linear-gradient(to bottom, var(--color-app), var(--color-app) calc(100% - var(--glass-fade)), transparent)");
+    expect(fade).toContain("linear-gradient(to bottom, var(--color-app), var(--color-app) calc(100% - var(--glass-fade)), color-mix(in srgb, var(--color-app) 90%, transparent))");
     expect(fade).toMatch(/[^-]backdrop-filter: none/);
     expect(fade).toContain("mask-image: none");
     expect(rule('.glass-bar[data-glass-fade]')).toContain("--glass-fade: 60px");
+  });
+});
+
+describe("Simple mode's floating chat header", () => {
+  const css = readFileSync("src/styles.css", "utf8").replace(/\r\n/g, "\n");
+  const rule = (selector: string) => css.match(new RegExp(`(?:^|\\n)${selector.replace(/[[\]().:"]/g, "\\$&")} \\{[^}]*\\}`))?.[0] ?? "";
+
+  it("draws no band, and the transcript fades in linearly from the bar's edge to 24px below it, where the first row rests", () => {
+    expect(rule(".glass-bar[data-chathead-float]::before")).toContain("content: none");
+    const fade = rule(".glass-scroller[data-top-fade]");
+    expect(fade).toContain("--top-fade: 24px");
+    expect(fade).toContain("--top-rest: 24px");
+    const gradient = "linear-gradient(to bottom, transparent calc(var(--glass-top, 0px) + var(--top-rest) - var(--top-fade)), #000 calc(var(--glass-top, 0px) + var(--top-rest)))";
+    expect(fade).toContain(`--scroller-top-mask: ${gradient}`);
+    expect(fade).toContain("-webkit-mask-image: var(--scroller-top-mask)");
+    expect(fade).toContain("\n  mask-image: var(--scroller-top-mask)");
+  });
+
+  it("frees the header's band while the header has faded, so the transcript runs up to the top edge", () => {
+    const freed = rule("[data-glass-frame][data-chathead-faded] .glass-scroller[data-top-fade]");
+    expect(freed).toContain("--scroller-top-mask: linear-gradient(to bottom, transparent, #000 var(--top-fade))");
+  });
+
+  it("keeps the mask's variable off the rows, so freeing the band restyles the scroller alone", () => {
+    expect(rule("@property --scroller-top-mask")).toContain("inherits: false");
+  });
+
+  it("lets clicks between its controls through to the transcript", () => {
+    expect(rule("[data-chathead-float]")).toContain("pointer-events: none");
+    expect(css).toContain('[data-chathead-float] > :not([data-look="chat-header"]),\n[data-chathead-float] :is([data-chathead-identity], [data-chathead-controls]) > * {\n  pointer-events: auto;');
+  });
+
+  it("hides scrolled rows behind phone bars' controls and fades each edge inward over 12px", () => {
+    const phone = css.match(/@media \(max-width: 767\.98px\) \{\n  \.glass-bar\[data-glass-fade\][^]*?\n\}/)?.[0] ?? "";
+    expect(phone).toContain(".glass-bar[data-glass-fade] {\n    --glass-fade: 12px;\n  }");
+    expect(phone).toContain('.glass-bar:where([data-glass-bar="top"])[data-glass-fade]::before {\n    background: linear-gradient(to bottom, var(--color-app) calc(100% - var(--glass-fade)), transparent);\n  }');
+    expect(phone).toContain('.glass-bar:where([data-glass-bar="bottom"])[data-glass-fade]::before {\n    background: linear-gradient(to top, var(--color-app) calc(100% - var(--glass-fade)), transparent);\n  }');
+    expect(phone).toContain(".glass-scroller[data-top-fade] {\n    --top-fade: 12px;\n    --top-rest: 0px;\n  }");
   });
 });

@@ -9,6 +9,7 @@ import { readFileSync, rmSync } from "node:fs";
 import type { IncomingHttpHeaders, ServerResponse } from "node:http";
 import { join } from "node:path";
 import { writeFileAtomic } from "./atomic.ts";
+import { cloudClockWoke } from "./cloud-clock.ts";
 
 /** Why a home is not idle, as fixed codes (the Admin keeps the latest one for its operator page). */
 export type CloudPowerBusy = "turn" | "run" | "handoff" | "live-call" | "computer" | "maintenance" | "recent-activity" | "recent-work" | "just-woke" | "due-soon";
@@ -68,14 +69,23 @@ const WAKE_CODES: readonly [RegExp, string][] = [
 export const wakeCode = (path: string) => WAKE_CODES.find(([pattern]) => pattern.test(path))?.[1] ?? "page";
 /** Paths that never count as someone using the home: the event stream, the public probe, Files and lending loops,
  * and the Admin's own power reads. */
-const BACKGROUND = [/^\/api\/events$/, /^\/api\/health$/, /^\/api\/sync(\/|$)/, /^\/api\/shared-computers(\/|$)/, /^\/api\/cloud\/power(\/|$)/];
+const BACKGROUND = [/^\/api\/events$/, /^\/api\/health$/, /^\/api\/sync(\/|$)/, /^\/api\/shared-computers(\/|$)/, /^\/api\/cloud\/power(\/|$)/, /^\/api\/network-connectors\/(?:enrol|nc_[\w-]+\/link)$/];
 export const CLOUD_POWER_PATH = "/api/cloud/power";
 export const CLOUD_POWER_SLEEP_PATH = "/api/cloud/power/sleep";
 export const CLOUD_BACKGROUND_HEADER = "x-omb-background";
 export const CLOUD_POWER_HEADER = "x-omb-cloud-power";
+/** Set by the home's edge alone (deploy/fly/edge-routes.caddy, which drops any client's copy) on a health check that
+ * reached it by address, not by its public name: the provider's own machine check, which never woke anything. Read on
+ * the health path alone. */
+export const CLOUD_PROBE_HEADER = "x-omb-probe";
+const byAddress = (path: string, headers: IncomingHttpHeaders) => {
+  if (wakeCode(path) !== "health") return false;
+  const marked = headers[CLOUD_PROBE_HEADER];
+  return marked === "address" || (Array.isArray(marked) && marked.includes("address"));
+};
 const MARKER = "cloud-sleep.json";
 /** Long-polls and streams that stay open by design: never "in flight" work. */
-const HELD = [/^\/api\/events$/, /^\/api\/sync\/changes$/, /^\/api\/shared-computers\/asks$/, /^\/api\/shared-computers\/[\w-]+\/(?:poll|link)$/, /^\/api\/bot-link\/sync$/];
+const HELD = [/^\/api\/events$/, /^\/api\/sync\/changes$/, /^\/api\/shared-computers\/asks$/, /^\/api\/shared-computers\/[\w-]+\/(?:poll|link)$/, /^\/api\/bot-link\/sync$/, /^\/api\/network-connectors\/nc_[\w-]+\/link$/];
 
 /** The answer a held poll (Files sync, lending) gets once the home agreed to sleep: the desktop pauses until it wakes. */
 export function answerAsleep(res: ServerResponse, json: (res: ServerResponse, status: number, body: unknown) => void) {
@@ -121,7 +131,11 @@ export function createCloudPower(options: {
   let wokeAt = bootedAt, lastActivityAt: number | null = null, lastWorkAt: number | null = null;
   /** The last wake from sleep; null while this process has only ever booted normally. */
   let sleptUntil: number | null = options.bootedFromSleep ? bootedAt : null;
-  if (options.bootedFromSleep) options.onWoke?.();
+  /** A wake: the Admin hears (`onWoke`), and the home's clock is measured again (server/cloud-clock.ts): a resume may have left it
+   * behind, and a clock the supervisor just set forward is a jump like a resume's. */
+  // The clock first: its measurement is what the wake notice waits for before it is signed (cloud-woke.ts).
+  const woke = () => { cloudClockWoke(); options.onWoke?.(); };
+  if (options.bootedFromSleep) woke();
   /** The first request since `wokeAt` (`arrived`), and whether one came. */
   let wokeBy: CloudPowerReport["wokeBy"] = null, wokeSeen = false, bootWake = Boolean(options.bootedFromSleep);
   let sleepingSince: number | null = null, inFlight = 0;
@@ -160,7 +174,7 @@ export function createCloudPower(options: {
     bootWake = false;
     sleptUntil = at;
     endSleep();
-    options.onWoke?.();
+    woke();
   };
   /** Samples work (so "finished two minutes ago" needs no hook in every kind of work) and notices a resume. */
   const tick = () => {
@@ -201,11 +215,12 @@ export function createCloudPower(options: {
     noteActivity,
     begin,
     /** Any request at all, first thing (the server's own and its webhooks'): the first after a wake or a boot is what woke
-     * it (`wokeBy`). Only its kind is kept. A resume is noticed here too, before the clock tick. */
+     * it (`wokeBy`). Only its kind is kept. A resume is noticed here too, before the clock tick. A by-address probe
+     * (`CLOUD_PROBE_HEADER`) comes every few seconds whatever woke the home, so it is never taken for what did. */
     arrived(path: string, headers: IncomingHttpHeaders) {
       const at = now();
       resumed(at);
-      if (wokeSeen || at - wokeAt > WOKE_BY_MS) return;
+      if (wokeSeen || at - wokeAt > WOKE_BY_MS || byAddress(path, headers)) return;
       wokeSeen = true;
       wokeBy = { by: wakeCode(path), background: !countsAsActivity(path, headers) };
       if (bootWake) options.onBootWakeRequest?.(at);

@@ -7,7 +7,7 @@ import { ChromeRow } from "./ChromeRow";
 
 const props: ComponentProps<typeof ChromeRow> = {
   botName: "Scout", tabs: [], nav: { url: "about:blank", loading: false, canGoBack: false, canGoForward: false },
-  connected: false, control: null, takeStatus: "", commandsReady: false, profileName: "Work", fullscreen: false, maximized: false, menu: null,
+  connected: false, control: null, takeStatus: "", commandsReady: false, closesLastTab: false, profileName: "Work", fullscreen: false, maximized: false, menu: null,
   onCommand: vi.fn(), onAddress: vi.fn(), onTake: vi.fn(), onHandBack: vi.fn(), onFullscreen: vi.fn(), onMaximize: vi.fn(), onProfiles: vi.fn(),
 };
 
@@ -32,5 +32,10 @@ describe("browser window controls", () => {
     const html = renderToStaticMarkup(createElement(ChromeRow, { ...props, maximized: true, fullscreen: true }));
     expect(html).toContain(`title="${restore}" aria-label="${restore}"`);
     expect(html).toContain(`title="${exit}" aria-label="${exit}"`);
+  });
+
+  it("writes the address in 16px where it is tapped: an iPhone zooms the page into a smaller field", () => {
+    const html = renderToStaticMarkup(createElement(ChromeRow, props));
+    expect(html.match(/<input[^>]*>/)?.[0]).toContain("touch:text-[16px]");
   });
 });

@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { AppConfig } from "./config.ts";
-import { claudeUserSkillsDir, settingsTurnFields } from "./turn-settings.ts";
+import { claudeUserSkillsDir, codexUserSkillsEnabled, settingsTurnFields, userSkillsStatus } from "./turn-settings.ts";
 
 const dirs: string[] = [];
 const temp = () => {
@@ -28,6 +28,24 @@ describe("the person's own Claude Code skills", () => {
     expect(readFileSync(join(root, ".claude", "skills", "deploy", "SKILL.md"), "utf8")).toBe("v2");
     expect(existsSync(join(root, ".claude", "skills", "deploy", "scripts", "run.sh"))).toBe(true);
     expect(claudeUserSkillsDir(data, home)).toBe(root);
+  });
+
+  it("leaves out the personal skills a bot's project ships itself, so the project's version wins", () => {
+    const home = temp(), data = temp(), cwd = temp();
+    for (const name of ["deploy", "crm"]) {
+      mkdirSync(join(home, ".claude", "skills", name), { recursive: true });
+      writeFileSync(join(home, ".claude", "skills", name, "SKILL.md"), `personal ${name}`);
+    }
+    mkdirSync(join(cwd, ".claude", "skills", "deploy"), { recursive: true });
+    writeFileSync(join(cwd, ".claude", "skills", "deploy", "SKILL.md"), "project deploy");
+    const root = claudeUserSkillsDir(data, home, cwd)!;
+    expect(root).not.toBe(join(data, "claude-user-skills"));
+    expect(existsSync(join(root, ".claude", "skills", "deploy"))).toBe(false);
+    expect(readFileSync(join(root, ".claude", "skills", "crm", "SKILL.md"), "utf8")).toBe("personal crm");
+    // The project drops its copy: the personal one comes back on the next turn.
+    rmSync(join(cwd, ".claude", "skills", "deploy"), { recursive: true });
+    expect(claudeUserSkillsDir(data, home, cwd)).toBe(join(data, "claude-user-skills"));
+    expect(claudeUserSkillsDir(data, home, temp())).toBe(join(data, "claude-user-skills"));
   });
 
   it("has nothing to add without a skills folder", () => {
@@ -62,10 +80,40 @@ describe("turn fields from Settings", () => {
     expect(readFileSync(join(home, ".claude", "skills", "deploy", "SKILL.md"), "utf8")).toBe("mine");
   });
 
+  it("takes a project's own links away too once the switch is off, never what they point to", () => {
+    const data = temp(), home = temp(), cwd = temp();
+    for (const name of ["deploy", "crm"]) {
+      mkdirSync(join(home, ".claude", "skills", name), { recursive: true });
+      writeFileSync(join(home, ".claude", "skills", name, "SKILL.md"), `personal ${name}`);
+    }
+    mkdirSync(join(cwd, ".claude", "skills", "deploy"), { recursive: true });
+    const on = settingsTurnFields({ features: { claudeUserSkills: true } } as AppConfig, data, false, home, cwd);
+    expect(on.userSkillsDir).toContain(join(data, "claude-user-skills", "for"));
+    settingsTurnFields({} as AppConfig, data, false, home, cwd);
+    expect(existsSync(join(data, "claude-user-skills"))).toBe(false);
+    expect(readFileSync(join(home, ".claude", "skills", "crm", "SKILL.md"), "utf8")).toBe("personal crm");
+  });
+
   it("keeps the MCP switch its own, and an organization's MCP limit wins", () => {
     const on = { features: { claudeUserMcp: true } } as AppConfig;
     expect(settingsTurnFields(on, temp(), false, temp()).mcpFromUserConfig).toBe(true);
     expect(settingsTurnFields(on, temp(), true, temp()).mcpFromUserConfig).toBe(false);
     expect(settingsTurnFields(on, temp(), false, temp())).not.toHaveProperty("userSkillsDir");
+  });
+});
+
+describe("Codex personal skills", () => {
+  it("stay on unless features.codexUserSkills is false", () => {
+    expect(codexUserSkillsEnabled({} as AppConfig)).toBe(true);
+    expect(codexUserSkillsEnabled({ features: {} } as AppConfig)).toBe(true);
+    expect(codexUserSkillsEnabled({ features: { codexUserSkills: true } } as AppConfig)).toBe(true);
+    expect(codexUserSkillsEnabled({ features: { codexUserSkills: false } } as AppConfig)).toBe(false);
+    expect(settingsTurnFields({} as AppConfig, temp(), false, temp())).not.toHaveProperty("codexUserSkills");
+    expect(settingsTurnFields({ features: { codexUserSkills: false } } as AppConfig, temp(), false, temp()).codexUserSkills).toBe(false);
+  });
+
+  it("report both personal-skills switches in the config status", () => {
+    expect(userSkillsStatus({} as AppConfig)).toEqual({ claudeUserSkills: false, codexUserSkills: true });
+    expect(userSkillsStatus({ features: { claudeUserSkills: true, codexUserSkills: false } } as AppConfig)).toEqual({ claudeUserSkills: true, codexUserSkills: false });
   });
 });

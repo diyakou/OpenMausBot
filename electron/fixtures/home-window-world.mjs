@@ -26,7 +26,7 @@ export function world({ clean = null, journal = done(), marker = null, state = c
     team: { down: false, signedIn: true, version: "0.1.130", health: 200, gone: false, ...team },
     /** Another Cloud of the person's own, answering at CLIENT; `gone`: the Admin's pairing says it is no longer theirs. */
     client: { down: false, signedIn: true, version: "0.1.130", health: 200, gone: false, ...client },
-    went: [], calls: [], fetched: [], pairs: 0, teamPairs: [], ownPairs: [], wakes: 0, waking: [], splash: [], published: [], local: [], reloads: 0, signIns: [],
+    went: [], calls: [], fetched: [], pairs: 0, refreshes: 0, teamPairs: [], ownPairs: [], wakes: 0, waking: [], splash: [], published: [], local: [], reloads: 0, signIns: [],
     /** The servers this computer's bots moved to, asked for again (`reopen`), and what main answers. `reopenGate`: a
      * recovery whose navigation is still loading. */
     reopened: [], reopenAnswer: true, reopenGate: null,
@@ -46,7 +46,14 @@ export function world({ clean = null, journal = done(), marker = null, state = c
   w.contents = contents;
   w.window = { isDestroyed: () => false, webContents: contents };
   const account = {
-    state: () => w.state,
+    state: () => { w.stateReads = (w.stateReads ?? 0) + 1; return w.state; },
+    /** The session read again (cloud-account.mjs `refresh`): `w.refreshed`, when set, is what the Admin says then. */
+    refresh: async () => { w.refreshes++; if (w.refreshed) w.state = w.refreshed; return w.state; },
+    /** While the Admin's session read keeps failing (`w.failingUntil`), when the account tries it again by itself. */
+    failingUntil: () => w.failingUntil ?? 0,
+    /** When the last session read began (`w.lastAttemptAt`); `freshen`, as the account's: read when that is a minute old. */
+    lastAttemptAt: () => w.lastAttemptAt ?? 0,
+    freshen: () => { w.freshens = (w.freshens ?? 0) + 1; return w.freshRead ?? null; },
     power: () => w.power,
     powerOf: (origin) => (origin === CLOUD ? w.power : (w.state?.clouds ?? []).find((cloud) => cloud.origin === origin)?.power ?? null),
     async wakeHome() { w.wakes++; await w.cloud.wakeGate; if (w.cloud.wakes) w.power = { ...w.power, state: "awake" }; return "awake"; },
@@ -59,6 +66,7 @@ export function world({ clean = null, journal = done(), marker = null, state = c
         return { origin: CLIENT, code: "CCCC-LLLL-AAAA", expiresAt: w.clock + 60_000 };
       }
       w.pairs++;
+      if (w.cloud.pairError) throw w.cloud.pairError;
       if (w.state?.status !== "connected" || w.cloud.down) throw new Error("My Cloud is not ready to connect yet.");
       return { origin: CLOUD, code: "AAAA-BBBB-CCCC", expiresAt: w.clock + 60_000 };
     },
@@ -68,8 +76,10 @@ export function world({ clean = null, journal = done(), marker = null, state = c
       if (w.state?.status !== "connected" || w.team.down) throw new Error("Cloud request failed.");
       return { origin: TEAM, code: "TTTT-EEEE-AAAA", expiresAt: w.clock + 60_000 };
     },
-    signInAgain: async () => { w.signIns.push("again"); },
-    begin: async () => { w.signIns.push("begin"); },
+    /** A sign-in started: the browser is open on it until `w.clock + 600_000`; `w.beginBlocked`: the account can't start one
+     * now (cloud-account.mjs `begin` answers its state as it was, a sign-out's storage that failed). */
+    signInAgain: async () => { w.signIns.push("again"); if (!w.beginBlocked) w.state = { status: "connecting", enrollment: { userCode: "12345678", expiresAt: w.clock + 600_000 } }; },
+    begin: async () => { w.signIns.push("begin"); if (!w.beginBlocked) w.state = { status: "connecting", enrollment: { userCode: "12345678", expiresAt: w.clock + 600_000 } }; },
     signOut: async () => { w.signIns.push("out"); w.state = { status: "signed-out" }; },
     reopen: async () => { w.signIns.push("reopen"); },
     async hideCloud(cloudId) {

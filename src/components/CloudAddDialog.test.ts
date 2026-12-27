@@ -54,7 +54,7 @@ const nodes = (value: ReactNode): Node[] => {
 const text = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/&#x27;/g, "'").replace(/&amp;/g, "&").replace(/\s+/g, " ").trim();
 const label = (node: Node) => text(renderToStaticMarkup(node));
 const button = (tree: Node[], name: string) => tree.find(node => node.type === "button" && (label(node) === name || label(node).startsWith(name) || node.props["aria-label"] === name));
-const actions = (): CloudAddActions => Object.fromEntries(["start", "signIn", "back", "email", "sendCode", "changeEmail", "code", "resend", "browser", "reopenBrowser",
+const actions = (): CloudAddActions => Object.fromEntries(["start", "signIn", "back", "email", "sendCode", "resetSaved", "cancelBrowser", "changeEmail", "code", "resend", "browser", "reopenBrowser",
   "cancelSignIn", "reopenCheckout", "copyLink", "changePlan", "retry", "name", "color", "openCloud", "openTeam", "notNow", "interest", "close"].map(name => [name, vi.fn()])) as unknown as CloudAddActions;
 const baseUi = (extra: Partial<CloudAddUi> = {}): CloudAddUi => ({ chosen: null, current: null, offerShown: TRIAL, now: NOW, busy: false, openFailed: false, email: EMAIL, code: "", profileEmail: EMAIL,
   look: { typed: "Studio", name: "Studio", color: "teal" }, counting: null, copied: false, payFailed: false, interest: null, ...extra });
@@ -82,14 +82,14 @@ describe("each screen of the sheet says one thing and offers one next step", () 
       `Voice replies: ${voice}`, "Always on, around the clock", "Cloud desktops: as many as your bots need", "Fair use: up to 15 at once", `${cpus} shared CPUs · ${cpus} GB memory`,
       `Plus ${swap} GB of swap`, "Daily backups, kept 14 days", "Start free trial"];
     inOrder(text(html), ["MausBot Cloud", "Your bots, always on.", "Runs your bots 24/7 in the cloud, even when this computer is off.", "Compare plans", "Choose your plan",
-      "Starter", "$15", "/month", "Your bots keep working with your laptop closed, at the lowest price.", ...card(100, 20, "about 30 minutes of speech a month", 2, 3),
-      "Free for 7 days, then $15/month + tax",
-      "Pro", "Most popular", "$49", "/month", "Your bots keep working 24/7, even when your laptop is closed.", ...card(300, 100, "about an hour of speech a month", 4, 4),
-      "Free for 7 days, then $49/month + tax",
-      "Max", "$99", "/month", "The biggest cloud machine, for bots that use computers all day.", ...card(800, 100, "about 3 hours of speech a month", 8, 4),
-      "Free for 7 days, then $99/month + tax",
       "Today", "Trial starts, with $5 of Claude credit", "Oct 13", "Reminder email", "Oct 15", "First payment",
       "Card needed, nothing charged until your trial ends. Cancel in the app any time.", "14-day money-back",
+      "Starter", "$15", "/month", "For daily briefings, reminders and light browsing.", ...card(100, 20, "about 30 minutes of speech a month", 2, 3),
+      "Free for 7 days, then $15/month + tax",
+      "Pro", "Most popular", "$49", "/month", "For regular research and browser routines throughout the day.", ...card(300, 100, "about an hour of speech a month", 4, 4),
+      "Free for 7 days, then $49/month + tax",
+      "Max", "$99", "/month", "For long jobs and bots working across several desktops.", ...card(800, 100, "about 3 hours of speech a month", 8, 4),
+      "Free for 7 days, then $99/month + tax",
       "Every plan includes", "Works while you're away", "Routines, long jobs and replies keep going around the clock.", "Private to you", "Reach it from anywhere",
       "A real browser and desktop", "Bring everything over", "Your bots, chats and memory move across in about a minute.",
       "Secure checkout in your browser", "Apple Pay", "G Pay", "Card", "Cancel in two clicks", "Already have a plan? Sign in"]);
@@ -135,6 +135,14 @@ describe("each screen of the sheet says one thing and offers one next step", () 
     for (const gone of ["Personal", "$29", "Your plan"]) expect(text(theirs)).not.toContain(gone);
   });
 
+  it("Choose tells someone with bots on this computer that a bot lives in one place, under the lede, and nobody else", () => {
+    const shown = (botsHere: boolean) => renderToStaticMarkup(createElement(ChooseScreen, { offer: TRIAL, now: NOW, busy: false, signedOut: false, notice: null, botsHere, onStart: vi.fn(), onSignIn: vi.fn() }));
+    inOrder(text(shown(true)), ["MausBot Cloud", "Each bot lives in one place: this computer or My Cloud. Bots on My Cloud keep working while this computer is off.", "Starter"]);
+    expect(shown(false)).not.toContain("data-cloud-one-place");
+    expect(text(panel({ kind: "offer", offer: TRIAL, signedOut: false, notice: null }, { botsHere: true }).html)).toContain("Each bot lives in one place");
+    expect(panel({ kind: "offer", offer: TRIAL, signedOut: false, notice: null }).html).not.toContain("data-cloud-one-place");
+  });
+
   it("Choose from an Admin that still sells Personal: no Personal card, Pro is Most popular, and every card keeps the same rows", () => {
     const wire = ({ tier, label, amount, allowances }: (typeof PLANS)[number]) => ({ tier, label, price: { currency: "USD", amount, interval: "month" }, allowances });
     const personal = { ...PLANS[0]!, tier: "personal", label: "Personal", amount: 2900 };
@@ -151,11 +159,19 @@ describe("each screen of the sheet says one thing and offers one next step", () 
     }
   });
 
+  it("keeps mixed offers specific to each card and marks only the pending selection", () => {
+    const offer = { ...TRIAL, plans: [PLAIN.plans[0]!, TRIAL.plans[1]!] };
+    const { html, tree } = panel({ kind: "offer", offer, signedOut: true, notice: null }, { chosen: "pro", busy: true });
+    expect(text(html)).not.toContain("First payment");
+    expect(text(html)).toContain("$15 + tax today, then each month");
+    expect(text(html).match(/Free for 7 days/g)).toHaveLength(1);
+    expect(tree.filter(node => node.props["aria-busy"]).map(node => node.props["data-plan-buy"])).toEqual(["pro"]);
+  });
+
   it("Choose without a trial: each card's button gets that plan at its price, due today, with no card line or timeline; no Sign in once signed in", () => {
     const { html, tree, handlers } = panel({ kind: "offer", offer: PLAIN, signedOut: false, notice: null }, { offerShown: PLAIN });
     const plain = text(html);
-    inOrder(plain, ["Starter", "Get Starter", "$15 + tax today, then each month", "Pro", "Get Pro", "$49 + tax today, then each month", "Max", "Get Max", "$99 + tax today, then each month",
-      "14-day money-back"]);
+    inOrder(plain, ["14-day money-back", "Starter", "Get Starter", "$15 + tax today, then each month", "Pro", "Get Pro", "$49 + tax today, then each month", "Max", "Get Max", "$99 + tax today, then each month"]);
     for (const gone of ["Card needed", "Trial starts", "Reminder email", "First payment", "Already have a plan", "Claude credit", "Start free trial"]) expect(plain).not.toContain(gone);
     button(tree, "Get Pro")!.props.onClick(); expect(handlers.start).toHaveBeenCalledExactlyOnceWith("pro");
     expect(text(panel({ kind: "offer", offer: { ...PLAIN, refundDays: undefined }, signedOut: false, notice: null }).html)).not.toContain("money-back");
@@ -171,6 +187,17 @@ describe("each screen of the sheet says one thing and offers one next step", () 
     button(unreachable.tree, "Try again")!.props.onClick(); expect(unreachable.handlers.retry).toHaveBeenCalledOnce();
     expect(text(panel({ kind: "error", reason: "failed" }).html)).toContain("Checkout couldn't open. Nothing was charged. Try again.");
     expect(text(panel({ kind: "error", reason: "rate-limited" }).html)).toContain("You've opened several checkouts in the last hour.");
+  });
+
+  it("keeps the selected price through verification only for a matching checkout", () => {
+    const email: CloudAddView = { kind: "sign-in", phase: { step: "email", intent: true, problem: null } };
+    const code: CloudAddView = { kind: "sign-in", phase: { step: "code", intent: true, email: EMAIL, resendAt: NOW, problem: null, triesLeft: null } };
+    for (const view of [email, code, { kind: "signing-in", checkout: true, code: "ABCDE-FGHJK" }] as const) {
+      expect(text(panel(view, { chosen: "starter" }).html)).toContain("Starter Free for 7 days, then $15/month + tax");
+      expect(panel(view, { chosen: "missing" }).html).not.toContain("data-selected-plan");
+    }
+    expect(text(panel(email, { chosen: "max", offerShown: PLAIN }).html)).toContain("Max $99 + tax today, then each month");
+    expect(panel({ ...email, phase: { ...email.phase, intent: false } }, { chosen: "max" }).html).not.toContain("data-selected-plan");
   });
 
   it("Sign in, email: create the account with a code, the profile's email filled in, and single sign-on in the browser", () => {
@@ -217,6 +244,21 @@ describe("each screen of the sheet says one thing and offers one next step", () 
     expect(text(panel({ kind: "sign-in", phase }).html)).not.toContain("aren't open yet");
   });
 
+  it("a sign-in that can't start says why truthfully, never 'couldn't reach', with its one way on", () => {
+    const email = (problem: any): CloudAddView => ({ kind: "sign-in", phase: { step: "email", intent: false, problem } });
+    const saved = panel(email("saved"));
+    expect(text(saved.html)).toContain("This computer has a saved MausBot Cloud sign-in that it can't read, so a new sign-in can't start.");
+    expect(text(saved.html)).not.toContain("Couldn't reach");
+    button(saved.tree, "Clear it and send the code")!.props.onClick(); expect(saved.handlers.resetSaved).toHaveBeenCalledOnce();
+    const waiting = panel(email("saved-wait"));
+    expect(text(waiting.html)).toContain("The app tries again by itself"); expect(button(waiting.tree, "Clear it and send the code")).toBeUndefined();
+    const browser = panel(email("connecting"));
+    expect(text(browser.html)).toContain("A sign-in is still under way in your browser.");
+    button(browser.tree, "Cancel it and send the code")!.props.onClick(); expect(browser.handlers.cancelBrowser).toHaveBeenCalledOnce();
+    expect(text(panel(email("busy")).html)).toContain("Try again in a moment.");
+    expect(text(panel(email("failed")).html)).toContain("Couldn't reach MausBot Cloud. Check your connection and try again.");
+  });
+
   it("Sign in: the Admin's answers in plain words, with the one way on", () => {
     const code = (problem: any, triesLeft: number | null = null): CloudAddView => ({ kind: "sign-in", phase: { step: "code", intent: true, email: EMAIL, resendAt: NOW - 1, problem, triesLeft } });
     expect(text(panel(code("wrong-code", 3)).html)).toContain("That code isn't right. 3 tries left.");
@@ -225,7 +267,7 @@ describe("each screen of the sheet says one thing and offers one next step", () 
     expect(text(expired.html)).toContain("That code can't be used any more. Send a new one.");
     button(expired.tree, "Send a new code")!.props.onClick(); expect(expired.handlers.resend).toHaveBeenCalledOnce();
     for (const [problem, line] of [["signup-closed", "New Cloud accounts aren't available yet."], ["device-limit", "Sign one out on your Plan page"],
-      ["rate-limited", "Too many codes were asked for just now."], ["failed", "Couldn't reach MausBot Cloud."]] as const) expect(text(panel(code(problem)).html)).toContain(line);
+      ["rate-limited", "Too many codes were asked for just now."]] as const) expect(text(panel(code(problem)).html)).toContain(line);
     const sso = panel({ kind: "sign-in", phase: { step: "email", intent: true, problem: "sso" } });
     expect(text(sso.html)).toContain("Your organization uses single sign-on. Continue in browser");
     expect(text(sso.html)).not.toContain("Work account with single sign-on?");
@@ -245,8 +287,8 @@ describe("each screen of the sheet says one thing and offers one next step", () 
   it("Pay: the checklist (signed in, waiting for the payment, setup next), Reopen checkout, Copy link and Change plan; late after 30 minutes", () => {
     const waiting: CloudAddView = { kind: "waiting", plan: "pro", browser: "checkout", late: false, link: true, email: EMAIL };
     const { html, tree, handlers } = panel(waiting);
-    inOrder(text(html), ["Finish in your browser", "Checkout opened in your browser. Pay there and this window moves on by itself.",
-      "Signed in", EMAIL, "Waiting for your payment", "Pro · free for 7 days · $0.00 today", "Set up your new Cloud", "About 2 minutes, all automatic",
+    inOrder(text(html), ["Finish in your browser", "Confirm your trial in the browser. This window updates automatically.",
+      "Signed in", EMAIL, "Waiting for trial confirmation", "Pro · free for 7 days · $0.00 today, then $49/month + tax", "Set up your new Cloud", "About 2 minutes, all automatic",
       "Reopen checkout", "Copy link", "Change plan"]);
     expect(html).toContain('aria-current="step"');
     button(tree, "Reopen checkout")!.props.onClick(); expect(handlers.reopenCheckout).toHaveBeenCalledOnce();
@@ -257,8 +299,8 @@ describe("each screen of the sheet says one thing and offers one next step", () 
     expect(text(panel({ ...waiting, link: false }).html)).not.toContain("Copy link");
     expect(text(panel({ ...waiting, plan: "max" }, { offerShown: PLAIN }).html)).toContain("Max · $99/month + tax");
     const late = text(panel({ ...waiting, late: true }).html);
-    inOrder(late, ["We haven't seen a payment yet.", "If you paid, it shows up here within a few minutes.", "Reopen checkout", "Change plan"]);
-    expect(text(panel({ ...waiting, browser: "signin", link: false }).html)).toContain("Your browser shows the next step.");
+    inOrder(late, ["Your trial hasn’t been confirmed yet", "If you finished checkout, confirmation can take a few minutes.", "Reopen checkout", "Change plan"]);
+    expect(text(panel({ ...waiting, browser: "signin", link: false }).html)).toContain("Confirm your trial in the browser.");
   });
 
   it("Setting up: the badge (trial, credit, or paid), the Admin's steps, a name, a colour and the switcher preview; Open waits for ready", () => {
@@ -267,6 +309,7 @@ describe("each screen of the sheet says one thing and offers one next step", () 
     inOrder(text(html), ["Pro trial started · $5 Claude credit added", "Setting up your new Cloud", "About 2 minutes. Keep working if you like, it opens when it's ready.",
       "Reserving your machine", "Preparing storage", "Starting Studio", "Checking it's ready", "Name it", "Pick a colour", "In your switcher", "Studio", "Pro · always on", "Open Studio"]);
     expect(html).toContain('aria-valuenow="25"');
+    expect(html).toContain("transform:scaleX(0.25)");
     expect(button(tree, "Open Studio")!.props.disabled).toBe(true);
     const name = tree.find(node => node.props.id === "cloud-add-name")!;
     expect([name.props.value, name.props.maxLength, name.props.placeholder]).toEqual(["Studio", 28, "My Cloud"]);
@@ -288,6 +331,7 @@ describe("each screen of the sheet says one thing and offers one next step", () 
     const { html, tree, handlers } = panel(view, { counting: 3 });
     inOrder(text(html), ["Studio is ready", "It keeps your bots running 24/7, even when this computer is off.", "Opening in 3…", "Not now", "Open Studio"]);
     expect(html).toContain('aria-valuenow="100"');
+    expect(html).toContain("transform:scaleX(1)");
     button(tree, "Not now")!.props.onClick(); expect(handlers.notNow).toHaveBeenCalledOnce();
     button(tree, "Open Studio")!.props.onClick(); expect(handlers.openCloud).toHaveBeenCalledOnce();
     const still = text(panel(view).html);
@@ -395,9 +439,36 @@ describe("the sheet", () => {
     expect(bridge.signInVerify).toHaveBeenCalledExactlyOnceWith("48201937");
     expect(bridge.checkout).toHaveBeenCalledExactlyOnceWith("max", "app_menu");
     account = { ...free, checkout: { plan: "max", startedAt: NOW, link: true } };
-    expect(await settle()).toContain("Waiting for your payment");
+    expect(await settle()).toContain("Waiting for trial confirmation");
     expect(track).toHaveBeenCalledWith("cloud_signin", { step: "signed_in", source: "app_menu" });
     expect(track).toHaveBeenCalledWith("cloud_checkout_opened", { plan: "max", trial: true, source: "app_menu" });
+    const events = vi.mocked(track).mock.calls.filter(([name]) => name === "cloud_funnel").map(([, props]) => props!);
+    expect(events.filter(p => p.step !== "screen").map(p => p.step)).toEqual([
+      "entered", "plan_selected", "code_requested", "code_sent", "code_submitted", "signed_in", "checkout_requested", "checkout_opened",
+    ]);
+    expect(events.filter(p => p.step === "screen").map(p => p.stage)).toEqual(["checking", "offer", "email", "code", "waiting"]);
+    expect(JSON.stringify(events)).not.toMatch(/person@|48201937/);
+  });
+
+  it("attributes activation after dismissal to the original entry and deduplicates account updates", async () => {
+    f.state.cloudAdd = { source: "app_missed_runs" };
+    account = free;
+    await settle();
+    await buy("pro");
+    await press("Close");
+    f.state.cloudAdd = null;
+    await settle();
+    const checkout = { plan: "pro", startedAt: NOW, link: true as const };
+    push(paid({ checkout, trial: trial(), machine: { status: "provisioning" } }));
+    push(paid({ checkout, trial: trial(), machine: { status: "ready" } }));
+    push(paid({ checkout, trial: trial(), machine: { status: "ready" } }));
+    const events = vi.mocked(track).mock.calls.filter(([name]) => name === "cloud_funnel").map(([, props]) => props!);
+    expect(events.every(p => p.source === "app_missed_runs")).toBe(true);
+    expect(events.filter(p => p.step !== "screen").map(p => p.step)).toEqual([
+      "entered", "plan_selected", "checkout_requested", "checkout_opened", "closed", "activated", "ready",
+    ]);
+    expect(events.find(p => p.step === "closed")).toMatchObject({ stage: "waiting", plan: "pro" });
+    expect(events.at(-1)).toMatchObject({ plan: "pro", trial: true });
   });
 
   it("Compare plans shows every card's details and hides them again; a button names the cards it opens", async () => {
@@ -420,6 +491,19 @@ describe("the sheet", () => {
     vi.stubGlobal("window", { ogb: { cloudAccount: bridge, cloudAdd: { state: vi.fn(), start: vi.fn() } }, addEventListener: vi.fn(), removeEventListener: vi.fn() });
     await settle();
     expect(render()).toContain('data-add-cloud-flow="app_whats_new_team"');
+  });
+
+  it("Send code with a saved sign-in this computer can't read: one click clears it and sends the code", async () => {
+    await settle(); await buy("pro");
+    bridge.signInStart.mockResolvedValueOnce({ outcome: "blocked", reason: "saved", reset: true });
+    bridge.resetSaved = vi.fn(async () => ({ status: "signed-out" }));
+    tree().find(node => node.type === "form")!.props.onSubmit({ preventDefault() {} }); await flush();
+    const html = await settle();
+    expect(html).toContain("saved MausBot Cloud sign-in that it can't read"); expect(html).not.toContain("Couldn't reach");
+    await press("Clear it and send the code");
+    expect(bridge.resetSaved).toHaveBeenCalledOnce();
+    expect(bridge.signInStart).toHaveBeenCalledTimes(2);
+    expect(await settle()).toContain(`Enter the 8-digit code sent to ${EMAIL}`);
   });
 
   it("the Admin's word that new accounts are closed reaches the code step", async () => {
@@ -459,6 +543,27 @@ describe("the sheet", () => {
     await press("Change");
     tree().find(node => node.type === "form")!.props.onSubmit({ preventDefault() {} }); await flush();
     expect(await settle()).toContain("Your organization uses single sign-on.");
+    await press("Continue in browser");
+    expect(bridge.signInCancel).toHaveBeenCalled();
+    expect(bridge.checkout).toHaveBeenCalledExactlyOnceWith("pro", "app_menu");
+  });
+
+  it.each(["failed outcome", "rejected IPC"])("verification with a %s retains the pasted code and offers browser sign-in", async failure => {
+    await settle(); await buy("pro");
+    tree().find(node => node.type === "form")!.props.onSubmit({ preventDefault() {} }); await flush(); await settle();
+    if (failure === "failed outcome") bridge.signInVerify.mockResolvedValueOnce({ outcome: "failed" });
+    else bridge.signInVerify.mockRejectedValueOnce(new Error("fixture IPC failure"));
+    const code = "48201937";
+    tree().find(node => node.type === "input")!.props.onPaste({ clipboardData: { getData: () => code }, preventDefault() {}, currentTarget: { parentElement: { querySelectorAll: () => [] } } });
+    await flush(); await settle();
+    const rendered = tree();
+    const alert = rendered.find(node => node.props.role === "alert")!;
+    expect.soft(label(nodes(alert.props.children).find(node => node.type === "p")!)).toBe("Couldn’t complete sign-in. Continue in browser to finish signing in.");
+    const boxes = rendered.filter(node => node.type === "input");
+    expect(boxes).toHaveLength(8);
+    expect.soft(boxes.map(box => box.props.value).join("")).toBe(code);
+    expect(bridge.signInVerify).toHaveBeenCalledExactlyOnceWith(code);
+    expect(button(rendered, "Continue in browser")!.props.className).toContain("ui-button-primary");
     await press("Continue in browser");
     expect(bridge.signInCancel).toHaveBeenCalled();
     expect(bridge.checkout).toHaveBeenCalledExactlyOnceWith("pro", "app_menu");
@@ -534,7 +639,7 @@ describe("the sheet", () => {
   it("after a restart mid-checkout: Pay from the Admin's open checkout, then setup, then ready is theirs to open, not one Cloud for now", async () => {
     focused = false;
     account = free; offer = { ...TRIAL, checkout: { plan: "pro", openUntil: NOW + 3600_000 } };
-    expect(await settle()).toContain("Waiting for your payment");
+    expect(await settle()).toContain("Waiting for trial confirmation");
     push(paid({ trial: trial(), machine: { status: "provisioning", setup: { step: "storage" } } }));
     expect(await settle()).toContain("Setting up your new Cloud");
     push(paid({ trial: trial(), machine: ready }));

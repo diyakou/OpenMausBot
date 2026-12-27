@@ -38,18 +38,28 @@ export const PEER_HOW = {
   ask_bot: "chat.peer.asked",
 } as const satisfies Record<PeerLine["delivery"], string>;
 
-/** The folded request: one line, opened by a click. */
-export function PeerCompactRow({ preview, onOpen }: { preview: string; onOpen: () => void }) {
+/** OpenMausBot's own note before a delivered line ("[From … · retry · …]") is for the bot: the fold shows the words after it,
+ * or says a retry plainly. Opening the message still shows it whole. */
+const NOTE = /^\[From [^\]\n]*\]?\s*/u;
+function foldPreview(preview: string): string {
+  if (!NOTE.test(preview)) return preview;
+  const rest = preview.replace(NOTE, "").trim();
+  return /^\[From [^·]*· retry ·/u.test(preview) || !rest ? t("chat.peer.retried") : rest;
+}
+
+/** A folded message: one line, opened by a click, with `label` before the preview. */
+export function PeerCompactRow({ preview, onOpen, label, testId = "peer-compact" }: { preview: string; onOpen: () => void; label?: string; testId?: string }) {
   return (
     <button
       type="button"
       onClick={onOpen}
       title={t("chat.showFull")}
-      data-testid="peer-compact"
+      data-testid={testId}
       className="flex w-fit max-w-[min(var(--chat-bubble-max),var(--chat-bubble-pct))] items-center gap-1.5 rounded-xl bg-card px-3 py-1.5 text-left text-[14px] text-ink-secondary hover:text-ink"
     >
       <ChevronRight size={14} className="shrink-0" />
-      <span className="truncate">{preview}</span>
+      {label && <span className="shrink-0 font-medium">{label}</span>}
+      <span className={label ? "min-w-0 truncate" : "truncate"}>{foldPreview(preview)}</span>
     </button>
   );
 }
@@ -119,6 +129,7 @@ export function PeerExchangeView({ lines, peerName, peerBot, botName, self, onCl
                 <div className={cn("whitespace-pre-wrap [overflow-wrap:anywhere] rounded-xl px-3 py-2 text-[14px] leading-relaxed text-ink", line.from === "peer" ? "bg-card" : "bg-inset/40")}>
                   {line.text}
                 </div>
+                {line.steerUnconfirmed && <UnconfirmedDelivery />}
               </li>
             );
           })}
@@ -126,4 +137,28 @@ export function PeerExchangeView({ lines, peerName, peerBot, botName, self, onCl
       </aside>
     </div>
   );
+}
+
+function UnconfirmedDelivery() {
+  return <p className="mb-1 px-1 text-[12px] leading-4 text-ink-secondary">{t("chat.notice.steerUnconfirmed")}</p>;
+}
+
+export function PeerLabel({ peer, bots }: { peer: PeerLine; bots: readonly Bot[] }) {
+  const author = authorOf(bots, peer);
+  const how = t(PEER_HOW[peer.delivery]);
+  const label = (
+    <div className="mb-1 flex items-center gap-1.5 pl-0.5" data-testid="peer-label">
+      <BotAvatar
+        bot={author ?? { name: peer.name, color: "blue" }}
+        state={normalizeState(author?.mascotExpression) ?? "happy"}
+        size={20}
+        motion="none"
+        motionKey={0}
+        animated={false}
+      />
+      <span className={cn("text-[13px] font-semibold", author ? "bot-identity" : "text-ink-secondary")} data-bot-color={author?.color}>{peer.name}</span>
+      <span className="text-[12px] text-ink-tertiary">· {how}</span>
+    </div>
+  );
+  return peer.steerUnconfirmed ? <>{label}<UnconfirmedDelivery /></> : label;
 }

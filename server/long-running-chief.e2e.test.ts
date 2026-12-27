@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { join } from "node:path";
@@ -8,25 +8,31 @@ import { fileURLToPath } from "node:url";
 import { expect, it } from "vitest";
 
 import { launchVerificationServer, runControlOmb, verificationServerArgs, verificationServerEnvironment } from "../scripts/control-omb.ts";
-import { CONTROL_WAITED } from "./control-client.ts";
+import { CONTROL_WAITED_HELD } from "./control-client.ts";
 import { CONSENT_RULE } from "./peer-provenance.ts";
 import { waitForExit } from "./testing/cleanup.ts";
 import { readHandoffs } from "./testing/handoff-rows.ts";
 import { hostTimeout } from "./testing/host-timeout.ts";
+import { jsonLines } from "./testing/json-lines.ts";
+import { onOwnServer, sharedServer, type ServerTurn } from "./testing/shared-server.ts";
 import { openSse, type SseRecorder } from "./testing/sse.ts";
 
 const ROOT = fileURLToPath(new URL("..", import.meta.url));
 const SETTLED = "Your downstream room requests have settled.";
-const jsonl = (path: string) => existsSync(path)
-  ? readFileSync(path, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line)) : [];
 const terminal = (status: string | undefined) => status === "completed" || status === "failed" || status === "cancelled";
 
 type ModelAnswer = { say: string } | { call: true } | { hold: Promise<void>; after: ModelAnswer };
 type ModelRequest = { lastUser: string; toolsSinceUser: number };
 
-async function chiefJob(test: (f: any) => Promise<void>) {
-  // The approval deadline and the stall window elapse only on marker files, never on their own.
-  const parentEnv = { ...process.env, OMB_TEST_APPROVAL_CLOCK: "1", OMB_TEST_STALL_CLOCK: "1" };
+// The approval deadline and the stall window elapse only on marker files, never on their own.
+const parentEnv = { ...process.env, OMB_TEST_APPROVAL_CLOCK: "1", OMB_TEST_STALL_CLOCK: "1" };
+const launch = () => launchVerificationServer(parentEnv, undefined, undefined, undefined, undefined, { scripted: true });
+const onSharedServer = sharedServer(launch);
+const chiefJob = (test: (f: any) => Promise<void>) => onSharedServer((turn) => runChiefJob(turn, test));
+/** For a test that restarts its server or changes one of its settings. */
+const chiefJobOnOwnServer = (test: (f: any) => Promise<void>) => onOwnServer(launch, (turn) => runChiefJob(turn, test));
+
+async function runChiefJob({ session, dir, own }: ServerTurn, test: (f: any) => Promise<void>) {
   const requests: ModelRequest[] = [];
   let answer: (request: ModelRequest) => ModelAnswer = () => ({ say: "OK" });
   let callSerial = 0;
@@ -36,6 +42,8 @@ async function chiefJob(test: (f: any) => Promise<void>) {
     // Only a turn's POST carries a body; the Ollama probe GETs /api/version first (ollama-context.ts).
     if (req.method !== "POST") { res.writeHead(404); res.end(); return; }
     for await (const chunk of req) body += chunk;
+    // Naming a work thread a hand-off opened is a one-shot of its own, not a step of any turn here: it gets no title.
+    if (body.includes("Reply with only a short title")) { res.writeHead(404); res.end(); return; }
     const sent = JSON.parse(body) as { messages: Array<{ role: string; content?: unknown }>; tools?: Array<{ function: { name: string } }> };
     const text = (message: { content?: unknown }) => typeof message.content === "string" ? message.content
       : Array.isArray(message.content) ? message.content.map((part: any) => part?.text ?? "").join("\n") : "";
@@ -55,7 +63,6 @@ async function chiefJob(test: (f: any) => Promise<void>) {
     await reply(res, answer(request)).catch(() => {});
   });
   await new Promise<void>((resolve) => model.listen(0, "127.0.0.1", resolve));
-  const session = await launchVerificationServer(parentEnv, undefined, undefined, undefined, undefined, { scripted: true });
   const url = session.info.url;
   const dataDir = session.info.dataDir;
   let server: ChildProcess = session.child;
@@ -105,6 +112,7 @@ async function chiefJob(test: (f: any) => Promise<void>) {
       writeFileSync(planPath, JSON.stringify(plan));
     };
     writeFileSync(planPath, JSON.stringify(plan));
+    rmSync(`${planPath}.evidence.jsonl`, { force: true });
     await listen();
 
     const newJob = async (title: string) => (await api("POST", `/api/bots/${clive.id}/tasks`, { title })).body.task.threadId as string;
@@ -124,7 +132,7 @@ async function chiefJob(test: (f: any) => Promise<void>) {
     const root = (threadId: string) => tree(threadId).find((node) => !node.parentId);
     const child = (threadId: string, botId: string, marker: string) =>
       tree(threadId).find((node) => node.parentId && node.botId === botId && String(node.text).includes(marker));
-    const turns = (botId?: string): any[] => jsonl(`${planPath}.evidence.jsonl`).filter((turn) => !botId || turn.botId === botId);
+    const turns = (botId?: string): any[] => jsonLines(`${planPath}.evidence.jsonl`).filter((turn) => own(turn) && (!botId || turn.botId === botId));
     const turn = (key: string) => turns().find((candidate) => candidate.planKey === key);
     const prompt = (record: any) => {
       const content = record?.prompt?.message?.content;
@@ -142,7 +150,7 @@ async function chiefJob(test: (f: any) => Promise<void>) {
     const respond = async (botId: string, threadId: string, card: any, behavior: "allow" | "deny") =>
       expect((await api("POST", `/api/bots/${botId}/respond`, { threadId, requestId: card.card.requestId, behavior })).status).toBe(200);
     const tasks = async (botId: string): Promise<any[]> => ((await api("GET", "/api/bots?messages=0")).body.bots as any[]).find((candidate) => candidate.id === botId)?.tasks ?? [];
-    const gate = (name: string) => join(dataDir, `${name}.gate`);
+    const gate = (name: string) => join(dir, `${name}.gate`);
     const open = (name: string) => writeFileSync(gate(name), "open");
     const expireApprovals = async (until: () => boolean | Promise<boolean>) => {
       writeFileSync(join(dataDir, "expire-approvals"), "now");
@@ -172,7 +180,6 @@ async function chiefJob(test: (f: any) => Promise<void>) {
   } finally {
     events?.close();
     if (restarted) await waitForExit(server, { signal: "SIGTERM" });
-    await session.close();
     model.closeAllConnections();
     await new Promise<void>((resolve) => model.close(() => resolve()));
   }
@@ -217,12 +224,12 @@ it("carries a consult-and-implement job over several teammate turns, through a s
   expect(f.root(job).status).toBe("completed");
   const review = f.prompt(f.turn("A1"));
   expect(review).toContain("IMPLEMENT-FINISHED");
-  expect(review).not.toContain("Stopped after 64 steps");
+  expect(review).not.toContain("Stopped after 200 tool calls");
   expect(review).not.toContain("assign what is left");
   expect(review).not.toContain('"result":"error"');
   expect((await f.tasks(f.eli.id)).map((task: any) => task.title).filter((title: string) => title.startsWith("Continue:"))).toEqual([]);
   expect(f.model.requests.filter((sent: ModelRequest) => sent.lastUser.includes("[Auto-continuation]"))).toEqual([]);
-  expect(f.model.requests.filter((sent: ModelRequest) => sent.lastUser.includes("IMPLEMENT-CAP") && !sent.lastUser.includes(STEP_CAP_CONTINUES))).toHaveLength(64);
+  expect(f.model.requests.filter((sent: ModelRequest) => sent.lastUser.includes("IMPLEMENT-CAP") && !sent.lastUser.includes(STEP_CAP_CONTINUES))).toHaveLength(201);
   const continued = f.model.requests.filter((sent: ModelRequest) => sent.lastUser.includes(STEP_CAP_CONTINUES));
   expect(continued).toHaveLength(1);
   expect(continued[0]!.lastUser).toMatch(/Every step so far is listed in \S*handoffs\S*; read it before going on\./);
@@ -261,7 +268,7 @@ it("carries a consult-and-implement job over several teammate turns, through a s
     expect(f.prompt(f.turn(key))).not.toMatch(DISTRUST);
   }
   const mainThreads = Object.fromEntries(((await f.api("GET", "/api/bots?messages=0")).body.bots as any[]).map((bot) => [bot.id, bot.mainThreadId]));
-  expect(mainThreads).toMatchObject({ [f.clive.id]: job, [f.mira.id]: f.mira.activeTaskId, [f.eli.id]: f.eli.activeTaskId });
+  expect(mainThreads).toMatchObject({ [f.clive.id]: f.clive.activeTaskId, [f.mira.id]: f.mira.activeTaskId, [f.eli.id]: f.eli.activeTaskId });
 }), hostTimeout(120_000));
 
 it("tells the Chief what happened to each approval: allowed or denied, and parks a hand-off on the person when nobody answered", () => chiefJob(async (f) => {
@@ -317,7 +324,7 @@ it("tells the Chief what happened to each approval: allowed or denied, and parks
   expect(f.notifications.filter((notification: any) => notification.kind === "done").map((notification: any) => notification.body)).toEqual([expect.stringContaining("APPROVALS-FINAL")]);
 }), hostTimeout(120_000));
 
-it.each(["SIGTERM", "SIGKILL"] as const)("wakes the Chief after a restart cuts its teammates mid-job, and it reports (%s)", (signal) => chiefJob(async (f) => {
+it.each(["SIGTERM", "SIGKILL"] as const)("wakes the Chief after a restart cuts its teammates mid-job, and it reports (%s)", (signal) => chiefJobOnOwnServer(async (f) => {
   f.script(f.clive.id,
     { key: "R0", match: ["PHASE-RESTART-JOB"], steps: [
       { arguments: { bot_ids: [f.mira.id], message: "CONSULT-SCHEMA: consult on the export schema." } },
@@ -429,7 +436,7 @@ it("tells the Chief a teammate's turn stalled, in the watchdog's words", () => c
     ["done", expect.stringContaining("STALL-FINAL")]]);
 }), hostTimeout(90_000));
 
-it("lets a card hold only its own job: other jobs run beside it, or say once whose card they wait behind", () => chiefJob(async (f) => {
+it("lets a card hold only its own job: other jobs run beside it, or say once whose card they wait behind", () => chiefJobOnOwnServer(async (f) => {
   f.script(f.clive.id,
     { key: "G0", match: ["PHASE-G-JOB"], steps: [{ arguments: { bot_ids: [f.mira.id], message: "SHIP-CHECK: run the test suite and say whether the export can ship." } }], reply: "G0: Mira is checking." },
     { key: "G1", match: [SETTLED, "PHASE-G-JOB"], reply: "G-FINAL: the export can ship." },
@@ -514,7 +521,7 @@ it("tells a teammate the person's job is its task, and a routine's handoff is no
 }), hostTimeout(90_000));
 
 // Auto reaches the person's own desktop only on macOS and Windows.
-(process.platform === "linux" ? it.skip : it)("holds a teammate's screen call while another job has the computer, and both jobs finish", () => chiefJob(async (f) => {
+(process.platform === "linux" ? it.skip : it)("holds a teammate's screen call while another job has the computer, and both jobs finish", () => chiefJobOnOwnServer(async (f) => {
   const userData = join(f.dataDir, "user-data");
   mkdirSync(userData, { recursive: true });
   writeFileSync(join(userData, "cua-connection.json"), JSON.stringify({ mode: "embedded", status: "ready", socketPath: join(f.dataDir, "cua.sock"),
@@ -548,7 +555,7 @@ it("tells a teammate the person's job is its task, and a routine's handoff is no
   await f.final(april, "APRIL-FINAL");
 
   const [waited, acted] = f.turn("KS").screen;
-  expect(waited.state).toEqual({ held: true, helpOpen: false, blockedReason: CONTROL_WAITED });
+  expect(waited.state).toEqual({ held: true, helpOpen: false, blockedReason: CONTROL_WAITED_HELD });
   expect(waited.ms).toBeGreaterThanOrEqual(1_000);
   expect(acted.state).toEqual({ held: false, helpOpen: false });
   expect(f.turn("MS").screen.map((call: any) => call.state)).toEqual([{ held: false, helpOpen: false }]);

@@ -6,7 +6,7 @@ import { engineFailureKind } from "./drivers/engine-errors.ts";
 import { classifyError } from "./drivers/retry.ts";
 import { EngineMemory, FIRST_FRAME_MS, readHostMemory, withEngineMemory, type HostMemory } from "./engine-memory.ts";
 import { containerLimited, readCgroupMemory, readPids, readProcessLimits } from "./process-limits.ts";
-import { BROWSER_NO_ROOM, BROWSER_TASKS, ENGINE_TASKS, gateHost, linuxTreeUse, margin, ProcessBudget, turnsSetting, turnsUnder, type TreeUse } from "./process-room.ts";
+import { BROWSER_NO_ROOM, BROWSER_TASKS, ENGINE_TASKS, engineTasks, gateHost, linuxTreeUse, margin, ProcessBudget, turnsSetting, turnsUnder, type TreeUse } from "./process-room.ts";
 import { outOfProcesses, shortageCode } from "./process-shortage.ts";
 import { describeSpawnFailure, linuxGroupOnlyExited } from "./procs.ts";
 import { classifyRoutineFailure, recoverRun, ROUTINE_BUSY_WAIT_MS } from "./routine-recovery.ts";
@@ -28,11 +28,11 @@ describe("the container's limits, from Linux's own files", () => {
   it("reads the memory limit and what counts against it, leaving out file pages the kernel can drop", () => {
     const v2 = files({ "/sys/fs/cgroup/memory.max": "2147483648\n", "/sys/fs/cgroup/memory.current": "1500000000\n", "/sys/fs/cgroup/memory.stat": "anon 900000000\ninactive_file 400000000\n",
       "/sys/fs/cgroup/memory.events": "low 0\noom 3\noom_kill 2\n", "/sys/fs/cgroup/memory.pressure": "some avg10=1.00 avg60=0 avg300=0 total=1\nfull avg10=0.50 avg60=0 avg300=0 total=1\n" });
-    expect(readCgroupMemory(v2)).toEqual({ limitBytes: 2 * GB, usedBytes: 1_100_000_000, oomKills: 2, fullStall10: 0.5 });
+    expect(readCgroupMemory(v2)).toEqual({ limitBytes: 2 * GB, usedBytes: 1_100_000_000, oomKills: 2, fullStall10: 0.5, someStall10: 1 });
     expect(readCgroupMemory(files({ "/sys/fs/cgroup/memory.max": "max\n", "/sys/fs/cgroup/memory.current": "5\n" }))).toBeNull();
     const v1 = files({ "/sys/fs/cgroup/memory/memory.limit_in_bytes": "1073741824\n", "/sys/fs/cgroup/memory/memory.usage_in_bytes": "600000000\n",
       "/sys/fs/cgroup/memory/memory.stat": "total_inactive_file 100000000\n", "/sys/fs/cgroup/memory/memory.oom_control": "oom_kill_disable 0\nunder_oom 0\noom_kill 1\n" });
-    expect(readCgroupMemory(v1)).toEqual({ limitBytes: GB, usedBytes: 500_000_000, oomKills: 1, fullStall10: null });
+    expect(readCgroupMemory(v1)).toEqual({ limitBytes: GB, usedBytes: 500_000_000, oomKills: 1, fullStall10: null, someStall10: null });
     expect(readCgroupMemory(files({ "/sys/fs/cgroup/memory/memory.limit_in_bytes": "9223372036854771712\n", "/sys/fs/cgroup/memory/memory.usage_in_bytes": "1\n" }))).toBeNull();
   });
 
@@ -40,7 +40,7 @@ describe("the container's limits, from Linux's own files", () => {
     const host = { "/proc/meminfo": "MemTotal:       67108864 kB\nMemAvailable:   60000000 kB\nSwapFree:        8388608 kB\n", "/proc/vmstat": "oom_kill 40\n" };
     const container = { ...host, "/sys/fs/cgroup/memory.max": String(2 * GB), "/sys/fs/cgroup/memory.current": String(1536 * MB), "/sys/fs/cgroup/memory.stat": "inactive_file 0\n", "/sys/fs/cgroup/memory.events": "oom_kill 1\n" };
     const read = (map: Record<string, string>) => (path: string) => { if (path in map) return map[path]!; throw new Error("ENOENT"); };
-    expect(readHostMemory(read(container))).toEqual({ totalBytes: 2 * GB, availableBytes: 512 * MB, swapFreeBytes: 0, oomKills: 1, fullStall10: null });
+    expect(readHostMemory(read(container))).toEqual({ totalBytes: 2 * GB, availableBytes: 512 * MB, swapFreeBytes: 0, oomKills: 1, fullStall10: null, someStall10: null });
     // No limit below the machine's memory: the machine's numbers, as before.
     expect(readHostMemory(read(host))).toMatchObject({ totalBytes: 67108864 * 1024, swapFreeBytes: 8388608 * 1024, oomKills: 40 });
     expect(readHostMemory(read({ ...host, "/sys/fs/cgroup/memory.max": "max\n", "/sys/fs/cgroup/memory.current": "1\n" }))).toMatchObject({ totalBytes: 67108864 * 1024 });
@@ -167,6 +167,30 @@ describe("the pids budget", () => {
     made.noteForceKilled(); made.noteLateReaped(); made.noteLateReaped();
     expect(made.short(ENGINE_TASKS, 0)).toBe(true);
     expect(made.counts()).toEqual({ limit: 4096, spawnFailed: { EAGAIN: 0, EMFILE: 1, ENFILE: 0, ENOMEM: 1, ENOENT: 1, other: 2 }, forceKilled: 1, lateReaped: 2 });
+  });
+});
+
+describe("an engine's own size against the pids limit", () => {
+  it("counts Grok's runtime threads, a pre-warmed pool of 16 and a worker per CPU, beside every other engine's usual size", () => {
+    expect(engineTasks("grokAgent", 4)).toBe(ENGINE_TASKS + 16 + 4);
+    expect(engineTasks("grokAgent", 16)).toBe(ENGINE_TASKS + 32);
+    expect(engineTasks("codex", 16)).toBe(ENGINE_TASKS);
+  });
+
+  it("holds an engine still starting at its own size, so fewer others start beside it", async () => {
+    // pids.max 256 keeps 32 back: 26 running, an engine of 80 and one of 60 promised, and a third of 60 would pass 224.
+    const big = server({ pids: 256, turns: 100 });
+    expect(await big.memory.admit("big", new AbortController().signal, () => {}, "process", undefined, ENGINE_TASKS + 20)).toBe(true);
+    expect(await big.memory.admit("a", new AbortController().signal, () => {})).toBe(true);
+    const stop = new AbortController(), notices: string[] = [];
+    const third = big.memory.admit("b", stop.signal, (text) => notices.push(text));
+    await settle();
+    expect(notices).toHaveLength(1);
+    stop.abort();
+    expect(await third).toBe(false);
+
+    const generic = server({ pids: 256, turns: 100 });
+    for (const thread of ["first", "a", "b"]) expect(await generic.memory.admit(thread, new AbortController().signal, () => {})).toBe(true);
   });
 });
 
@@ -669,6 +693,29 @@ describe("a new engine that never comes up", () => {
     s.memory.turnStarted("t1");
     expect(s.memory.stoppedForRoom("t1", 1000)).toBe(false);
     expect(s.memory.stoppedForRoom("t1")).toBe(false);
+  });
+  it("admits each engine at its own size: a Grok start waits where an engine of the usual size fits", async () => {
+    // Under pids.max 256, 120 and a busy engine's 44 running: one more of the usual 60 reaches the 224 below the margin,
+    // Grok's runtime threads pass it.
+    const send = async (driverKind: string) => {
+      const s = server({ pids: 256, turns: 100 });
+      s.state.base = 120;
+      expect(await s.start("busy")).toBe(true);
+      // Its processes are all there by now, so nothing more is held for it.
+      s.advance(6_000);
+      const decorated = withEngineMemory(fakeInstance(driverKind).instance, s.memory), notices: string[] = [];
+      decorated.adapter.onEvent((event) => { if (event.type === "runtime.notice") notices.push(event.message); });
+      return { decorated, notices, turn: decorated.adapter.sendTurn({ threadId: "t1", text: "hi" } as SendTurnInput) };
+    };
+    const usual = await send("claudeAgent");
+    expect(await usual.turn).toEqual({ turnId: "turn-t1" });
+    expect(usual.notices).toEqual([]);
+    const grok = await send("grokAgent");
+    const caught = grok.turn.catch((error: unknown) => error);
+    await settle();
+    expect(grok.notices).toHaveLength(1);
+    await grok.decorated.adapter.interruptTurn("t1", "turn-t1");
+    expect(await caught).toBeInstanceOf(TurnNotStartedError);
   });
 });
 

@@ -24,7 +24,7 @@ async function serve() {
       if ("bot" in which && which.bot === "guest-bot") return { status: 409, error: "A temporary browser saves no sign-ins." };
       return { binaryPath: "/engine", session: "bot-pepper", env: {}, encryptionKey: "k" } satisfies BrowserSitesTarget;
     },
-    list: async () => ({ running: false, sites: [{ site: "example.com", cookies: 2, storage: 1 }] }),
+    list: async () => ({ running: false, sites: [{ site: "example.com", cookies: 2, storage: 1, direct: true }] }),
     signOut: async (target, site) => { signedOut.push({ session: target.session, site }); return { running: true, sites: [] }; },
   })];
   const server = createServer(async (req, res) => {
@@ -50,7 +50,7 @@ describe("signed-in sites routes", () => {
     const response = await fetch(`${base}/api/browser-sites?profile=profile-work`);
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(await response.json()).toEqual({ running: false, sites: [{ site: "example.com", cookies: 2, storage: 1 }] });
+    expect(await response.json()).toEqual({ running: false, sites: [{ site: "example.com", cookies: 2, storage: 1, direct: true }] });
     expect((await fetch(`${base}/api/browser-sites?bot=pepper`)).status).toBe(200);
     expect(asked).toEqual([{ profile: "profile-work" }, { bot: "pepper" }]);
   });
@@ -69,6 +69,20 @@ describe("signed-in sites routes", () => {
     expect((await post({ profile: "profile-work", site: "example.com" })).status).toBe(200);
     expect((await post({ bot: "pepper" })).status).toBe(200);
     expect(signedOut).toEqual([{ session: "bot-pepper", site: "example.com" }, { session: "bot-pepper", site: null }]);
+  });
+
+  it("let the owner's paired phone read and clear a bot's sign-ins, never a whole browser profile's", async () => {
+    const { base, asked, signedOut } = await serve();
+    const phone = { "x-openmausbot-companion": "1" };
+    expect((await fetch(`${base}/api/browser-sites?bot=pepper`, { headers: phone })).status).toBe(200);
+    const out = await fetch(`${base}/api/browser-sites/sign-out`, { method: "POST", headers: { ...phone, "content-type": "application/json" }, body: JSON.stringify({ bot: "pepper", site: "example.com" }) });
+    expect(out.status).toBe(200);
+    expect(signedOut).toEqual([{ session: "bot-pepper", site: "example.com" }]);
+    expect((await fetch(`${base}/api/browser-sites?profile=profile-work`, { headers: phone })).status).toBe(403);
+    const profileOut = await fetch(`${base}/api/browser-sites/sign-out`, { method: "POST", headers: { ...phone, "content-type": "application/json" }, body: JSON.stringify({ profile: "profile-work" }) });
+    expect(profileOut.status).toBe(403);
+    expect(asked).toEqual([{ bot: "pepper" }, { bot: "pepper" }]);
+    expect(signedOut).toHaveLength(1);
   });
 
   it("refuse a form post, a bad site and a missing target", async () => {

@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -9,7 +9,7 @@ import type { ProviderInstance } from "../../contracts.ts";
 import { removeTempDir } from "../../testing/cleanup.ts";
 import { recordEvents, type EventRecorder } from "../../testing/events.ts";
 import { BUILT_IN_DRIVERS } from "../builtIn.ts";
-import { keychain, MistralVibeAgentDriver, removeMistralVibeSignIn, resolveMistralVibeModels, vibeSignedIn } from "./mistral-vibe.ts";
+import { keychain, MistralVibeAgentDriver, MISTRAL_VIBE_MODELS, removeMistralVibeSignIn, resolveMistralVibeModels, vibeSignedIn } from "./mistral-vibe.ts";
 
 const FAKE_CLI = join(dirname(fileURLToPath(import.meta.url)), "../../testing/fake-acp-cli.ts");
 const MODELS = "mistral-medium-3.5,zai-glm-5-3-flash,Mistral Large,Codestral";
@@ -74,6 +74,61 @@ describe("Mistral (Vibe) ACP driver", () => {
     expect(vibeSignedIn({ VIBE_HOME: join(scratch, "absent"), MISTRAL_API_KEY: "fixture-key" }, probe)).toBe(true);
   });
 
+  function oidcHome() {
+    const home = join(scratch, "vibe-home");
+    mkdirSync(home, { recursive: true });
+    writeFileSync(join(home, "auth_mechanism.json"), JSON.stringify({ version: 1, mechanism: "oidc" }));
+    return home;
+  }
+
+  it("reads Vibe's OIDC status without a whoami cache or a model session, and defers sign-out to Vibe", async () => {
+    oidcHome();
+    const { instance } = await create({
+      FAKE_ACP_VIBE_STATUS: JSON.stringify({ authenticated: true, signOutAvailable: true }),
+      VIBE_AUTH_MECHANISM: "ignored",
+    });
+    const methods = () => JSON.parse(readFileSync(join(scratch, "rpc.json"), "utf8"));
+    expect(await instance.snapshot()).toMatchObject({ state: "available", authenticated: true });
+    expect(methods()).toEqual(["initialize", "_auth/status"]);
+    await expect(instance.signOut!()).rejects.toThrow("Sign out in Mistral Vibe");
+    expect(methods()).toEqual(["initialize", "_auth/status"]);
+  });
+
+  it.each([false, "true", null])("does not let a stale cache overrule OIDC status %j", async (authenticated) => {
+    writeFileSync(join(oidcHome(), "whoami_cache.json"), JSON.stringify({ customer_id: "old" }));
+    const { instance } = await create({ FAKE_ACP_VIBE_STATUS: JSON.stringify({ authenticated }) });
+    expect(await instance.snapshot()).toMatchObject({ authenticated: false });
+  });
+
+  it("does not treat a rejected status method as a login", async () => {
+    oidcHome();
+    const failure = join(scratch, "unsupported.json");
+    writeFileSync(failure, JSON.stringify({ code: -32601, message: "not supported" }));
+    const { instance } = await create({ FAKE_ACP_RPC_FAILURE_FILE: failure, FAKE_ACP_RPC_FAILURE_METHOD: "_auth/status" });
+    expect(await instance.snapshot()).toMatchObject({ authenticated: false });
+  });
+
+  it.each([true, false])("checks the OIDC session before first-chat browser sign-in (authenticated: %j)", async (authenticated) => {
+    oidcHome();
+    const rpc = join(scratch, "rpc.jsonl");
+    const { instance, recorder } = await create({
+      FAKE_ACP_VIBE_STATUS: JSON.stringify({ authenticated }), FAKE_ACP_RPC_APPEND_FILE: rpc,
+    });
+    const { turnId } = await instance.adapter.sendTurn({ threadId: "oidc", text: "hello", approvalMode: "ask" });
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    const methods = readFileSync(rpc, "utf8").trim().split("\n").map((row) => JSON.parse(row).method);
+    expect(methods).toContain("_auth/status");
+    expect(methods.includes("authenticate")).toBe(!authenticated);
+    expect(methods).toContain("session/prompt");
+  });
+
+  it("does not start a browser login for background memory on an OIDC profile", async () => {
+    writeFileSync(join(oidcHome(), "whoami_cache.json"), JSON.stringify({ customer_id: "old" }));
+    const { instance } = await create({ FAKE_ACP_TEXT_REPLY: "[]" });
+    expect(await instance.generateMemoryText!("hello")).toBe("[]");
+    expect(JSON.parse(readFileSync(join(scratch, "rpc.json"), "utf8"))).not.toContain("authenticate");
+  });
+
   it("reports a pasted key as an API-key account and keeps sign-out from removing the CLI's own sign-in", async () => {
     const home = join(scratch, "vibe-home");
     mkdirSync(home, { recursive: true });
@@ -115,6 +170,12 @@ describe("Mistral (Vibe) ACP driver", () => {
     expect(JSON.parse(readFileSync(dump, "utf8")).argv).toEqual([]);
   });
 
+  it("ships a stock catalog matching the current vibe-acp defaults", () => {
+    expect(MISTRAL_VIBE_MODELS.default).toBe("mistral-large-4-0");
+    expect(MISTRAL_VIBE_MODELS.options.map((option) => option.id)).toContain("mistral-large-4-0");
+    expect(MISTRAL_VIBE_MODELS.options.map((option) => option.id)).not.toContain("mistral-medium-3.5");
+  });
+
   it("starts nothing when the instance is created", async () => {
     await create();
     expect(existsSync(join(scratch, "launch.json"))).toBe(false);
@@ -136,6 +197,106 @@ describe("Mistral (Vibe) ACP driver", () => {
     expect(launch.env.OPENAI_COMPAT_API_KEY).toBeUndefined();
     const promptRows = readFileSync(join(scratch, "launch.json.prompts.jsonl"), "utf8").trim().split("\n");
     expect(JSON.parse(promptRows.at(-1)!)).toMatchObject({ model: "zai-glm-5-3-flash" });
+  });
+
+  it("surfaces Vibe's thinking levels as model variants and applies the chosen one", async () => {
+    const { instance, recorder } = await create({
+      MISTRAL_API_KEY: "engine-fixture-key",
+      FAKE_ACP_VARIANTS: JSON.stringify({
+        "mistral-medium-3.5": {
+          id: "thinking",
+          currentValue: "max",
+          options: [
+            { value: "off", name: "Off" },
+            { value: "low", name: "Low" },
+            { value: "high", name: "High" },
+            { value: "xhigh", name: "Xhigh" },
+            { value: "max", name: "Max" },
+          ],
+        },
+      }),
+    });
+    expect(instance.adapter.capabilities.modelVariants).toBe(true);
+    const { turnId } = await instance.adapter.sendTurn({
+      threadId: "mistral-vibe-effort", text: "hello", model: "mistral-medium-3.5",
+      variant: "low", approvalMode: "ask",
+    });
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+
+    expect(recorder.events).toContainEqual(expect.objectContaining({
+      type: "session.model-variants",
+      model: "mistral-medium-3.5",
+      variants: {
+        options: [
+          { id: "off", label: "Off" },
+          { id: "low", label: "Low" },
+          { id: "high", label: "High" },
+          { id: "xhigh", label: "Xhigh" },
+          { id: "max", label: "Max" },
+        ],
+        currentValue: "max",
+      },
+    }));
+    expect(JSON.parse(readFileSync(join(scratch, "launch.json.config.json"), "utf8"))).toContainEqual({
+      method: "session/set_config_option",
+      params: { sessionId: "fake-acp-session", configId: "thinking", value: "low" },
+    });
+  });
+
+  // A close that fails re-loads in a fresh process instead: one more launch per new bearer.
+  it.each([["1", 1], ["error", 3]])("closes the live session before re-loading it with a new MCP bearer, so vibe-acp streams each reply once (close: %s)", async (close, processes) => {
+    const launches = join(scratch, "launches");
+    const { instance, recorder } = await create({
+      MISTRAL_API_KEY: "engine-fixture-key", FAKE_ACP_LAUNCH_COUNT_FILE: launches,
+      FAKE_ACP_SESSION_CLOSE: String(close), FAKE_ACP_COPY_LIVE_LOAD: "1", FAKE_ACP_TEXT_REPLY: "hello",
+    });
+    const agents = (token: string) => ({
+      command: process.execPath,
+      args: ["/app/dist-server/agents-proxy.js"],
+      env: { OMB_HARNESS_URL: "http://127.0.0.1:8799", OMB_COMMS_TOKEN: token, OMB_BOT_ID: "sprout", OMB_THREAD_ID: "mistral-vibe-bearer" },
+    });
+    const reply = async (text: string, token: string, resume: boolean) => {
+      const { turnId } = await instance.adapter.sendTurn({
+        threadId: "mistral-vibe-bearer", text, model: "mistral-medium-3.5", approvalMode: "ask",
+        ...(resume ? { resumeCursor: "fake-acp-session" } : {}), integrations: { agents: agents(token) },
+      });
+      await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+      return recorder.events.find((event) => event.turnId === turnId && event.type === "item.completed" && event.itemType === "assistant_text");
+    };
+    expect(await reply("one", "token-one", false)).toMatchObject({ text: "hello" });
+    expect(await reply("two", "token-two", true)).toMatchObject({ text: "hello" });
+    expect(await reply("three", "token-three", true)).toMatchObject({ text: "hello" });
+    expect(Number(readFileSync(launches, "utf8"))).toBe(processes);
+  });
+
+  it("forgets a closed live session when its re-load is refused, so the next turn loads it instead of prompting the closed copy", async () => {
+    const reject = join(scratch, "reject");
+    const rpc = join(scratch, "rpc.jsonl");
+    const { instance, recorder } = await create({
+      MISTRAL_API_KEY: "engine-fixture-key", FAKE_ACP_COPY_LIVE_LOAD: "1", FAKE_ACP_TEXT_REPLY: "hello",
+      FAKE_ACP_REJECT_LIVE_LOAD_FILE: reject, FAKE_ACP_REJECT_LIVE_LOAD_DSH: "1", FAKE_ACP_RPC_APPEND_FILE: rpc,
+    });
+    const agents = (token: string) => ({
+      command: process.execPath,
+      args: ["/app/dist-server/agents-proxy.js"],
+      env: { OMB_HARNESS_URL: "http://127.0.0.1:8799", OMB_COMMS_TOKEN: token, OMB_BOT_ID: "sprout", OMB_THREAD_ID: "mistral-vibe-refused" },
+    });
+    const run = async (text: string, token: string, resume: boolean) => {
+      const { turnId } = await instance.adapter.sendTurn({
+        threadId: "mistral-vibe-refused", text, model: "mistral-medium-3.5", approvalMode: "ask",
+        ...(resume ? { resumeCursor: "fake-acp-session" } : {}), integrations: { agents: agents(token) },
+      });
+      return recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    };
+    const methods = () => readFileSync(rpc, "utf8").trim().split("\n").map((line) => (JSON.parse(line) as { method: string }).method);
+    expect(await run("one", "token-one", false)).toMatchObject({ ok: true });
+    writeFileSync(reject, "1");
+    expect(await run("two", "token-two", true)).toMatchObject({ ok: false });
+    expect(methods().slice(-2)).toEqual(["session/close", "session/load"]);
+    const before = methods().length;
+    rmSync(reject);
+    expect(await run("three", "token-one", true)).toMatchObject({ ok: true });
+    expect(methods().slice(before)).toContain("session/load");
   });
 
   it("turns Vibe's session/request_permission into an approval card and answers with the person's choice", async () => {

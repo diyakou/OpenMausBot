@@ -5,9 +5,11 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 
 import type { Message } from "@/state/store";
 import { setLocale, t } from "@/lib/i18n";
+import { inStore } from "@/testing/in-store";
 
 const api = vi.hoisted(() => vi.fn());
-vi.mock("@/state/store", () => ({ api }));
+// CardHint reads the store when there is one; this card is drawn outside any.
+vi.mock("@/state/store", async () => ({ api, StoreContext: (await import("react")).createContext(null) }));
 const { ConnectorCard } = await import("./ConnectorCard");
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
@@ -19,7 +21,7 @@ async function render(connector: Partial<NonNullable<Message["connector"]>>) {
     id: "m1", role: "bot", kind: "connector", at: 1,
     connector: { slug: "whatsapp", label: "WhatsApp", description: "Send messages", status: "authorizing", resumeKey: "r1", alias: "business", ...connector },
   };
-  await act(async () => root.render(createElement(ConnectorCard, { botId: "atlas", threadId: "thread", message })));
+  await act(async () => root.render(inStore(createElement(ConnectorCard, { botId: "atlas", threadId: "thread", message }))));
 }
 
 beforeEach(() => {

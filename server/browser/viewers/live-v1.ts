@@ -5,6 +5,7 @@ import type { ServerResponse } from "node:http";
 
 import { BROWSER_HELD_ELSEWHERE } from "../../../shared/browser-held.ts";
 import { BROWSER_ASLEEP_ERROR, BROWSER_WAITING, BrowserLiveError, parseBrowserLiveAction } from "../../browser-live.ts";
+import { writeBytes } from "../../write-bytes.ts";
 import type { BrowserService, BrowserTarget } from "../service.ts";
 import type { Viewer, ViewerOutput } from "./core.ts";
 
@@ -88,6 +89,12 @@ export class LiveV1 {
     if (viewer.res.headersSent) return;
     viewer.res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store", "X-Accel-Buffering": "no", Connection: "keep-alive" });
     viewer.res.flushHeaders();
+    viewer.heartbeat = setInterval(() => {
+      if (!this.#current(viewer) || (viewer.sent && Date.now() - viewer.sent.at > 2 * HEARTBEAT_MS)) { this.#close(viewer); return; }
+      if (viewer.ready) this.#control(viewer);
+      this.#send(viewer, { type: "heartbeat" });
+    }, HEARTBEAT_MS);
+    viewer.heartbeat.unref?.();
   }
 
   #send(viewer: V1Viewer, message: ObjectValue): void {
@@ -96,7 +103,7 @@ export class LiveV1 {
     if (viewer.res.writableLength > MAX_BUFFER) { this.#close(viewer); return; }
     const { type, ...data } = message;
     let written: boolean;
-    try { written = viewer.res.write(`event: ${String(type)}\ndata: ${JSON.stringify(data)}\n\n`); } catch { this.#close(viewer); return; }
+    try { written = writeBytes(viewer.res, `event: ${String(type)}\ndata: ${JSON.stringify(data)}\n\n`); } catch { this.#close(viewer); return; }
     if (!written) {
       viewer.blocked = true;
       viewer.drainTimer = setTimeout(() => this.#close(viewer), HEARTBEAT_MS);
@@ -194,6 +201,7 @@ export class LiveV1 {
     const waiting = setTimeout(() => {
       if (viewer.ready || viewer.closed) return;
       this.#startEvents(viewer);
+      this.#send(viewer, { type: "heartbeat" });
       this.#send(viewer, BROWSER_WAITING);
     }, WAITING_AFTER_MS);
     waiting.unref?.();
@@ -214,12 +222,6 @@ export class LiveV1 {
       this.#send(viewer, { type: "ready", viewerId: viewer.id });
       this.#controlAll(viewer.session);
       await core.refresh();
-      viewer.heartbeat = setInterval(() => {
-        if (!this.#current(viewer) || (viewer.sent && Date.now() - viewer.sent.at > 2 * HEARTBEAT_MS)) { this.#close(viewer); return; }
-        this.#control(viewer);
-        this.#send(viewer, { type: "heartbeat" });
-      }, HEARTBEAT_MS);
-      viewer.heartbeat.unref?.();
     } catch (error) {
       clearTimeout(waiting);
       console.warn("browser-live:", error);
@@ -256,10 +258,10 @@ export class LiveV1 {
     }
   }
 
-  #refusal(viewer: V1Viewer, otherwise: string): BrowserLiveError {
+  #refusal(viewer: V1Viewer, otherwise: string, reason: "not_controlling" | "take_refused" = "not_controlling"): BrowserLiveError {
     const holder = this.#service.heldBy(viewer.session);
-    if (holder && holder !== viewer.person) return new BrowserLiveError(BROWSER_HELD_ELSEWHERE, 409);
-    return new BrowserLiveError(this.#service.interrupted(viewer.session) ? RESTART_NEEDED : otherwise, 409);
+    if (holder && holder !== viewer.person) return new BrowserLiveError(BROWSER_HELD_ELSEWHERE, 409, "held_elsewhere");
+    return this.#service.interrupted(viewer.session) ? new BrowserLiveError(RESTART_NEEDED, 409, "restart_needed") : new BrowserLiveError(otherwise, 409, reason);
   }
 
   async action({ viewerId, botId, owner, body }: { viewerId: string; botId: string; owner: string; body: unknown }): Promise<unknown> {
@@ -302,12 +304,12 @@ export class LiveV1 {
     }
     if (action.type === "take") {
       const before = this.#service.heldBy(viewer.session);
-      if (before !== null && before !== viewer.person) throw this.#refusal(viewer, "Another browser view or bot action is using this browser. Try again shortly.");
+      if (before !== null && before !== viewer.person) throw this.#refusal(viewer, "Another browser view or bot action is using this browser. Try again shortly.", "take_refused");
       const busy = this.#service.profiles().find((profile) => profile.session === viewer.session)?.control.agents ?? 0;
       await core.input({ type: "takeControl" });
       this.#controlAll(viewer.session);
-      if (!core.controlState().controlling) throw this.#refusal(viewer, "Another browser view or bot action is using this browser. Try again shortly.");
-      if (!this.#current(viewer)) { this.#close(viewer); throw new BrowserLiveError("This browser view closed.", 409); }
+      if (!core.controlState().controlling) throw this.#refusal(viewer, "Another browser view or bot action is using this browser. Try again shortly.", "take_refused");
+      if (!this.#current(viewer)) { this.#close(viewer); throw new BrowserLiveError("This browser view closed.", 409, "view_gone"); }
       return { ok: true, waited: busy > 0 };
     }
     if (!core.controlState().controlling) throw this.#refusal(viewer, "Browser control changed. Try again.");
@@ -316,6 +318,7 @@ export class LiveV1 {
     try {
       if (action.type === "command") await core.input(commandMessage(action.args));
       else if (action.type === "input") await core.input(inputMessage(action.message));
+      else if (action.type === "inputs") { for (const message of action.messages) await core.input(inputMessage(message)); }
       if (!core.controlState().controlling) throw this.#refusal(viewer, "Browser control changed. Try again.");
       core.pushTabs();
       return { ok: true };

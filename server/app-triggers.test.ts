@@ -8,6 +8,8 @@ import { appEventCatalog } from "./app-event-catalog.ts";
 import { eventCount } from "./app-events.ts";
 import { brokerClient } from "./app-trigger-broker.ts";
 import { AppTriggerManager, type AppTriggerManagerOptions } from "./app-triggers.ts";
+import { eventRouter } from "./routine-events.ts";
+import { createRoutineScripts, isolatedTools, withRoutineScripts } from "./host/routine-scripts.ts";
 import { RoutineManager } from "./routines.ts";
 import { startBrokerFake, type BrokerFake } from "./testing/broker-fake.ts";
 
@@ -55,7 +57,7 @@ function manager(overrides: Partial<AppTriggerManagerOptions> = {}) {
         if (failure === "after-save") throw new Error("crashed after the run was saved");
         return run;
       },
-      merge: (triggerId, eventId, sameConversation, merge) => routines.mergeIntoQueuedRun(triggerId, eventId, sameConversation, merge),
+      merge: (triggerId, eventId, sameConversation, merge, resultsThreadId) => routines.mergeIntoQueuedRun(triggerId, eventId, sameConversation, merge, resultsThreadId),
       receipt: (triggerId, eventId) => routines.webhookRunReceipt(triggerId, eventId),
       pending: (triggerId) => routines.activeWebhookRunCount(triggerId),
       cancelQueued: (triggerId, message) => routines.cancelQueuedWebhook(triggerId, message),
@@ -73,6 +75,56 @@ async function gmailTrigger(triggers: AppTriggerManager, filter = { from: "acme.
 }
 
 describe("AppTriggerManager", () => {
+  it("keeps a guided recipe off until its test event arrives, and lets that test run while paused", async () => {
+    const triggers = manager();
+    const saved = await triggers.create({
+      botId: "bot-1", name: "Watch channel", prompt: "Answer mentions.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE",
+      enabled: false, verificationPending: true,
+    });
+    await expect(triggers.update(saved.id, { enabled: true })).rejects.toThrow("Run Test in Automations");
+    await triggers.runNow(saved.id);
+    await drain(triggers);
+    expect(triggers.get(saved.id)?.verificationPending).toBeUndefined();
+    expect(runsOf(saved.id)).toHaveLength(1);
+    await expect(triggers.update(saved.id, { enabled: true })).resolves.toMatchObject({ enabled: true });
+  });
+
+  it("polls for a paused recipe's service test event with no one draining the queue", async () => {
+    const triggers = manager();
+    const saved = await triggers.create({
+      botId: "bot-1", name: "Watch channel", prompt: "Answer mentions.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE",
+      enabled: false, verificationPending: true,
+    });
+    await triggers.reconcile();
+    triggers.start();
+    try {
+      await expect(triggers.runNow(saved.id)).resolves.toMatchObject({ via: "service" });
+      await expect.poll(() => triggers.get(saved.id)?.verificationPending, { timeout: 15_000 }).toBeUndefined();
+    } finally {
+      await triggers.stop();
+    }
+  });
+
+  it("runs an app event in isolation and sends its report to the chosen available conversation", async () => {
+    const options = { canChooseEventThread: (botId: string, id: string) => botId === "bot-1" && id === "orders" };
+    const triggers = manager(options);
+    const saved = await gmailTrigger(triggers);
+    await expect(triggers.update(saved.id, { preferredThreadId: "missing" })).rejects.toThrow("available conversation");
+    await triggers.update(saved.id, { preferredThreadId: "orders" });
+    const restarted = manager(options);
+    await restarted.runNow(saved.id);
+    await drain(restarted);
+    expect(runsOf(saved.id)[0]?.resultsThreadId).toBe("orders");
+    restarted.rememberReport(saved.id, "bot-1", "orders");
+    await restarted.update(saved.id, { preferredThreadId: null });
+    const reloaded = manager(options);
+    expect(reloaded.snapshot().triggers[0]).toMatchObject({ lastReportedThreadId: "orders" });
+    expect(reloaded.snapshot().triggers[0]?.preferredThreadId).toBeUndefined();
+    await reloaded.runNow(saved.id);
+    await drain(reloaded);
+    expect(runsOf(saved.id).every((run) => run.resultsThreadId === "orders")).toBe(true);
+  });
+
   it("rejects a concurrent duplicate before one event can queue two runs", async () => {
     const client = brokerClient(() => ({ url: broker.url, token: owner.token }));
     const type = await client.triggerType("GMAIL_NEW_GMAIL_MESSAGE");
@@ -329,7 +381,7 @@ describe("appEventCatalog", () => {
     const client = brokerClient(() => ({ url: broker.url, token: owner.token }));
     const everything = await appEventCatalog({ broker: client, connected, bot: {} });
     expect(everything.apps.map((app) => app.app)).toEqual(["gmail", "slack"]);
-    expect(everything.apps[0]!.events.map((event) => event.event)).toEqual(["GMAIL_NEW_GMAIL_MESSAGE", "GMAIL_EMAIL_SENT"]);
+    expect(everything.apps[0]!.events.map((event) => event.event)).toEqual(["GMAIL_NEW_GMAIL_MESSAGE", "GMAIL_EMAIL_SENT", "GMAIL_POLL_WITH_ENDPOINT_FLAG"]);
     expect(everything.apps[0]!.events[0]).toMatchObject({ delivery: "poll", filterFields: ["sender", "subject"] });
     const gmailOnly = await appEventCatalog({ broker: client, connected, bot: { connectorTools: { gmail: { tools: "*" } } } });
     expect(gmailOnly.apps.map((app) => app.app)).toEqual(["gmail"]);
@@ -524,5 +576,186 @@ describe("app-event automation that keeps one conversation", () => {
     await drain(triggers);
     expect(runsOf(trigger.id)[0]).toMatchObject({ deliveryId: "msg_same_2", status: "queued" });
     expect(runsOf(trigger.id)[0]).not.toHaveProperty("sameConversation");
+  });
+});
+
+describe("a bot limited to some accounts of an app", () => {
+  let support = "";
+  beforeEach(() => {
+    support = broker.account(owner.userId, "gmail", "support");
+    connected.gmail!.accounts.push({ id: support, alias: "support", status: "ACTIVE" });
+  });
+
+  it("watches only an account it may use: the one allowed is picked, another is refused", async () => {
+    const triggers = manager({ accountLimit: (botId, app) => (botId === "bot-1" && app === "gmail" ? [support] : undefined) });
+    const picked = await gmailTrigger(triggers);
+    expect(picked).toMatchObject({ accountId: support, accountLabel: "support" });
+    await expect(triggers.create({ botId: "bot-1", name: "Sales", prompt: "Draft a reply.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE", account: "sales" }))
+      .rejects.toThrow("This bot may use only support in Gmail");
+    expect(triggers.list().map((trigger) => trigger.accountId)).toEqual([support]);
+  });
+
+  it("starts no run for an account the bot may no longer use", async () => {
+    let allowed: string[] | undefined;
+    const triggers = manager({ accountLimit: () => allowed });
+    const trigger = await triggers.create({ botId: "bot-1", name: "Sales", prompt: "Draft a reply.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE", account: "sales" });
+    allowed = [support];
+    expect((await broker.deliver(trigger.remote.triggerId!, { subject: "Hello", sender: "j@acme.com" }, "msg_1")).status).toBe(200);
+    await drain(triggers);
+    expect(runsOf(trigger.id)).toHaveLength(0);
+    expect(triggers.attempts().at(-1)).toMatchObject({ triggerId: trigger.id, outcome: "rejected", reason: "its bot may no longer use this account" });
+    await expect(triggers.runNow(trigger.id)).rejects.toThrow("Its bot may no longer use this account");
+    // The app stops sending what would only be rejected, and the automation says why.
+    await triggers.reconcile();
+    const client = brokerClient(() => ({ url: broker.url, token: owner.token }));
+    expect((await client.inventory()).triggers.find((binding) => binding.triggerId === trigger.remote.triggerId)?.enabled).toBe(false);
+    expect(triggers.get(trigger.id)).toMatchObject({ enabled: true, problem: { kind: "error", text: expect.stringContaining("Access settings") } });
+    allowed = undefined;
+    await triggers.reconcile();
+    expect((await client.inventory()).triggers.find((binding) => binding.triggerId === trigger.remote.triggerId)?.enabled).toBe(true);
+    expect(triggers.get(trigger.id)?.problem).toBeUndefined();
+  });
+
+  it("cancels runs still queued when the bot loses the account", async () => {
+    let allowed: string[] | undefined;
+    const triggers = manager({ accountLimit: () => allowed });
+    const trigger = await triggers.create({ botId: "bot-1", name: "Sales", prompt: "Draft a reply.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE", account: "sales" });
+    await broker.deliver(trigger.remote.triggerId!, { subject: "Hello", sender: "j@acme.com" }, "msg_q1");
+    await drain(triggers);
+    expect(runsOf(trigger.id)).toMatchObject([{ status: "queued" }]);
+    allowed = [support];
+    await triggers.reconcile();
+    expect(runsOf(trigger.id)).toMatchObject([{ status: "cancelled", error: expect.stringContaining("may no longer use this account") }]);
+  });
+
+  it("refuses a queued run as it starts, before any reconcile, even while the service is unavailable", async () => {
+    let allowed: string[] | undefined;
+    let service: ReturnType<AppTriggerManagerOptions["service"]> = { available: true };
+    const triggers = manager({ accountLimit: () => allowed, service: () => service });
+    const trigger = await triggers.create({ botId: "bot-1", name: "Sales", prompt: "Draft a reply.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE", account: "sales" });
+    await broker.deliver(trigger.remote.triggerId!, { subject: "Hello", sender: "j@acme.com" }, "msg_q2");
+    await drain(triggers);
+    expect(runsOf(trigger.id)).toMatchObject([{ status: "queued" }]);
+    expect(triggers.runRefusal(trigger.id)).toBeNull();
+    allowed = [support];
+    service = { available: false, reason: "unavailable" };
+    expect(triggers.runRefusal(trigger.id)).toContain("may no longer use this account");
+    allowed = undefined;
+    expect(triggers.runRefusal(trigger.id)).toBeNull();
+    expect(triggers.runRefusal("no-such-automation")).toBeNull();
+  });
+
+  it("refuses the run's turn right before it is sent when the bot lost the account during its setup", async () => {
+    const { createAppTriggerHost } = await import("./app-trigger-host.ts");
+    const bot: Record<string, unknown> = { id: "bot-1", name: "Scout", color: "#000" };
+    const seen: Array<string | null> = [];
+    let host: ReturnType<typeof createAppTriggerHost> | undefined;
+    const starting = new RoutineManager({
+      file: join(dir, "turn-routines.json"), botState: () => "ready", createTask: () => ({ threadId: "thread-turn" }),
+      startTurn: async (_botId, threadId, _prompt, _runOn, _source, _onDispatchError, runId) => {
+        seen.push(host!.turnRefusal(threadId, runId));
+        bot.connectorScopes = { apps: { gmail: "read" }, accounts: { gmail: [support] } };
+        seen.push(host!.turnRefusal(threadId, runId));
+      },
+    });
+    host = createAppTriggerHost({
+      file: join(dir, "turn-app-triggers.json"), store: { bot: (id: string) => (id === bot.id ? bot : undefined) } as never,
+      connectionMode: () => "managed", access: () => ({ url: broker.url, token: owner.token }),
+      connectedApps: async () => connected, routines: () => starting, webhooks: { list: () => [] } as never,
+      webhookBase: () => "http://127.0.0.1:8800", botState: () => "ready", timeZone: () => "UTC", visibleBot: () => true,
+      emit: () => {}, audit: () => {},
+    });
+    try {
+      const trigger = await host.manager.create({ botId: "bot-1", name: "Sales", prompt: "Draft a reply.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE", account: "sales" });
+      await broker.deliver(trigger.remote.triggerId!, { subject: "Hello", sender: "j@acme.com" }, "msg_turn");
+      await drain(host.manager);
+      await starting.tick();
+      expect(seen).toEqual([null, expect.stringContaining("may no longer use this account")]);
+      expect(host.turnRefusal("thread-turn", undefined)).toBeNull();
+    } finally {
+      starting.close();
+    }
+  });
+
+  it("lists only the accounts the bot may use in its event list", async () => {
+    const client = brokerClient(() => ({ url: broker.url, token: owner.token }));
+    const bot = { connectorScopes: { apps: { gmail: "read" as const }, accounts: { gmail: [support] } } };
+    const catalog = await appEventCatalog({ broker: client, connected, bot });
+    expect(catalog.apps.map((app) => app.accounts)).toEqual([[{ id: support, alias: "support" }]]);
+  });
+});
+
+it("delivers filtered app events into a durable code checkpoint without merging events or waking AI", async () => {
+  routines.close();
+  const startTurn = vi.fn(async () => {});
+  let revoked = false;
+  const make = () => new RoutineManager({
+    pausedText: (_bot, run) => revoked && run?.eventSource === "app" ? "Account revoked" : null,
+    file: join(dir, "routines.json"), botState: () => "ready", createTask: () => ({threadId: "unused"}), startTurn,
+    checks: withRoutineScripts(undefined, createRoutineScripts({ tools: () => isolatedTools })),
+  });
+  routines = make();
+  const route = eventRouter(() => routines);
+  const routine = routines.create({ botId: "bot-1", name: "Collect", prompt: "Report", schedule: { type: "event" },
+    script: { code: "return {state:[...(state ?? []),event.data.payload.text],resume:{types:['app.event']}};" } });
+  const slack = broker.account(owner.userId, "slack");
+  connected.slack = { connected: true, accounts: [{ id: slack, status: "ACTIVE" }] };
+  const input = { name: "Orders", prompt: "", app: "slack", event: "SLACK_CHANNEL_MESSAGE_RECEIVED", automationId: routine.id, filter: { text: "Order" } };
+  const first = manager({ router: route });
+  await expect(first.create({ ...input, botId: "other" })).rejects.toMatchObject({status:409});
+  const trigger = await first.create({ ...input, botId: "bot-1" });
+  const publish = (subject: string, id: string) => broker.deliver(trigger.remote.triggerId!, { text: subject, user: "ada" }, id);
+  await publish("Ignore", "ignored"); await publish("Order 1", "one"); await drain(first);
+  expect(first.attempts().map(row => row.outcome)).toContain("filtered");
+  expect(routines.listRuns()).toHaveLength(1);
+  await expect.poll(() => routines.routineById(routine.id)?.scriptRun?.state, { timeout: 10000 }).toEqual(["Order 1"]);
+  routines.close(); routines = make();
+  const second = manager({ router: route });
+  expect(second.get(trigger.id)?.automationId).toBe(routine.id);
+  await publish("Order 1", "one"); await publish("Order 2", "two"); await publish("Order 3", "three"); await drain(second);
+  await expect.poll(() => routines.routineById(routine.id)?.scriptRun?.state, { timeout: 10000 }).toEqual(["Order 1", "Order 2", "Order 3"]);
+  expect(routines.listRuns().every(row => row.triggerSource === "webhook" && row.eventSource === "app" && row.status === "completed")).toBe(true);
+  routines.update(routine.id, { enabled: false });
+  await publish("Order 4", "four"); await drain(second);
+  expect(second.attempts().some(row => row.outcome === "rejected")).toBe(true);
+  routines.update(routine.id, { enabled: true });
+  revoked = true;
+  await publish("Order 5", "five"); await drain(second);
+  await expect.poll(() => routines.listRuns().some(run => run.error === "Account revoked"), { timeout: 5000 }).toBe(true);
+  expect(routines.routineById(routine.id)?.scriptRun?.runs).toBe(3);
+  expect(startTurn).not.toHaveBeenCalled();
+}, 30_000);
+
+describe("app-trigger routes check which bots the caller may see", () => {
+  it("answers a hidden bot's events, automation change, test and delete as not found", async () => {
+    const { createAppTriggerHost } = await import("./app-trigger-host.ts");
+    const bots: Record<string, any> = { "rui-maus": { id: "rui-maus", name: "Rui's Maus", color: "#000" }, mine: { id: "mine", name: "Mine", color: "#000" } };
+    const host = createAppTriggerHost({
+      file: join(dir, "routes-app-triggers.json"),
+      store: { bot: (id: string) => bots[id] } as never,
+      connectionMode: () => "managed", access: () => ({ url: broker.url, token: owner.token }),
+      connectedApps: async () => connected, routines: () => routines, webhooks: { list: () => [] } as never,
+      webhookBase: () => "http://127.0.0.1:8800", botState: () => "ready", timeZone: () => "UTC",
+      visibleBot: (_auth, botId) => botId === "mine",
+      emit: () => {}, audit: () => {},
+    });
+    const theirs = await host.manager.create({ botId: "rui-maus", name: "Theirs", prompt: "Draft.", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE" });
+    const call = async (method: string, path: string, body?: unknown) => {
+      const url = new URL(path, "http://localhost");
+      const answers: Array<{ status: number; body: any }> = [];
+      const json = ((_res: unknown, status: number, answer: unknown) => { answers.push({ status, body: answer }); }) as never;
+      await host.routes({ req: {} as never, res: {} as never, url, path: url.pathname, method, auth: { kind: "session", scopes: ["admin"] } as never, json, readBody: async () => body });
+      expect(answers).toHaveLength(1);
+      return answers[0]!;
+    };
+    expect((await call("GET", "/api/app-triggers/events?botId=rui-maus")).status).toBe(404);
+    expect((await call("GET", "/api/app-triggers/events?botId=mine")).status).toBe(200);
+    expect((await call("POST", "/api/app-triggers", { botId: "rui-maus", app: "gmail", event: "GMAIL_NEW_GMAIL_MESSAGE", prompt: "P", name: "N" })).status).toBe(404);
+    expect((await call("PATCH", `/api/app-triggers/${theirs.id}`, { enabled: false })).status).toBe(404);
+    expect((await call("POST", `/api/app-triggers/${theirs.id}/test`)).status).toBe(404);
+    expect((await call("DELETE", `/api/app-triggers/${theirs.id}`)).status).toBe(404);
+    expect((await call("GET", "/api/app-triggers")).body.triggers).toEqual([]);
+    expect((await call("POST", "/api/app-triggers/sync")).body.triggers).toEqual([]);
+    expect(host.manager.get(theirs.id)).toMatchObject({ enabled: true, name: "Theirs" });
   });
 });

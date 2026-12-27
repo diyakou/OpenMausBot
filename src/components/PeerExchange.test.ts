@@ -1,8 +1,11 @@
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { readdirSync, readFileSync } from "node:fs";
+
 import { describe, expect, it } from "vitest";
 
-import { PeerCompactRow, PeerExchangeView, PeerOpenedActions } from "./PeerExchange";
+import { PEER_HOW, PeerCompactRow, PeerExchangeView, PeerOpenedActions } from "./PeerExchange";
+import { peerExchange } from "@/lib/peer-message";
 
 const peer = { botId: "L", name: "Liaison", delivery: "coordinate_bots" as const, body: "Long request" };
 
@@ -27,6 +30,18 @@ describe("PeerOpenedActions", () => {
 });
 
 describe("PeerExchangeView", () => {
+  it("keeps the delivery warning separate from the peer's words and off confirmed lines", () => {
+    const ask = { role: "user", kind: "text", peerAsk: { botId: "L", name: "Liaison" } } as const;
+    const lines = peerExchange([
+      { ...ask, id: "p1", text: "First request", at: 1 },
+      { ...ask, id: "p2", text: "And the tests", at: 2, steerUnconfirmed: true },
+    ], "me", peer);
+    expect(lines.map((line) => line.text)).toEqual(["First request", "And the tests"]);
+    const html = renderToStaticMarkup(createElement(PeerExchangeView, { lines, peerName: peer.name, botName: "Helper", onClose: () => {} }));
+    expect(html.match(/Delivery unconfirmed/g)).toHaveLength(1);
+    expect(html.indexOf("Delivery unconfirmed")).toBeGreaterThan(html.indexOf("And the tests"));
+  });
+
   it("lists both bots' lines in order, named, beside the chat", () => {
     const html = renderToStaticMarkup(createElement(PeerExchangeView, {
       lines: [
@@ -45,5 +60,19 @@ describe("PeerExchangeView", () => {
     expect(html.indexOf("First request")).toBeLessThan(html.indexOf("Done with the first"));
     expect(html).toContain('data-from="peer"');
     expect(html).toContain('data-from="bot"');
+  });
+});
+
+describe("PEER_HOW", () => {
+  it("labels how a bot reached this one in words, never by a tool's name, in every language", () => {
+    const tools = Object.keys(PEER_HOW);
+    for (const file of readdirSync("src/locales").filter((name) => name.endsWith(".json") && name !== "source-hashes.json")) {
+      const catalog = JSON.parse(readFileSync(`src/locales/${file}`, "utf8")) as Record<string, string>;
+      for (const key of Object.values(PEER_HOW)) {
+        const label = catalog[key];
+        if (label === undefined) continue;
+        expect(tools.filter((tool) => label.includes(tool)), `${file} ${key}`).toEqual([]);
+      }
+    }
   });
 });

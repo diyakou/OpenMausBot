@@ -1,0 +1,53 @@
+---
+title: GitHub
+description: Let bots read repositories, open pull requests and answer issues.
+---
+
+GitHub has two entries in **Apps**. Connect one or both.
+
+| Entry | Connect it when a bot should |
+|---|---|
+| **GitHub sign-in** | Work on code: clone a repository, push a branch, open a pull request |
+| **GitHub** | Work on GitHub without the code: read and answer issues, comment on pull requests |
+
+## Sign in for code
+
+<Steps>
+<Step>
+In **Apps**, press **Connect** next to **GitHub sign-in**.
+</Step>
+<Step>
+Press **Copy code & open GitHub**, paste the code there and approve.
+</Step>
+<Step>
+The card shows **Connected as** and your GitHub name.
+</Step>
+</Steps>
+
+<Shot name="github" alt="The GitHub sign-in card with a one-time code and the button Copy code & open GitHub" />
+
+Then give a bot the repository and the job:
+
+<Prompt to="Dev" face="dev">Clone ada/studio-website. The booking page says £54, and it should be £45. Fix it on a new branch and open a pull request.</Prompt>
+
+You can also wait until it’s needed. When a bot can’t get into a repository, its chat shows a **Connect GitHub** button. And if you already use GitHub’s `gh` command on this computer, there’s nothing to do: MausBot uses that sign-in.
+
+## Work with issues
+
+Connect the **GitHub** tile like [any other app](/docs/connected-apps#connect-an-app). Now a bot can keep an eye on a repository:
+
+<Prompt to="Dev" face="dev">Every Monday at 9, list the new issues in ada/studio-website. Draft a reply to each, and wait for my OK before you post.</Prompt>
+
+## What bots may do as you
+
+GitHub asks you to allow all your repositories, private ones too. Pushes and pull requests appear under your name.
+
+[MausBot Cloud](/docs/cloud) adds limits. A bot there never gets the sign-in itself. It pushes only to repositories it cloned in the same conversation, never to the default branch, and it can’t delete branches. On a Team Cloud, each person signs in for themselves, and only their private chats use it.
+
+## If the sign-in can’t start
+
+This happens mostly on Windows. The card then offers **Paste a token instead**. Choose **Create a fine-grained token on GitHub**, pick the repositories your bots may use, and paste the token. MausBot keeps it encrypted and never shows it again.
+
+## Sign out
+
+**Disconnect** removes the sign-in from MausBot. To end it at GitHub too, open [your authorized apps](https://github.com/settings/applications), choose **GitHub CLI**, then **Revoke**. That also signs out the `gh` command on every computer you use it on.

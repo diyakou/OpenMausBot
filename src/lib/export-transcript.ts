@@ -1,4 +1,5 @@
 import type { Message } from "@/state/store";
+import { closeUnfinishedCodeFence } from "../../shared/markdown-code-fence";
 import { splitTranscriptAttachments } from "./composer-attachments";
 import { copyText } from "./copy-text";
 
@@ -80,7 +81,7 @@ export function formatTranscriptMarkdown(options: ExportTranscriptOptions): stri
     const userContent = isUser ? splitTranscriptAttachments(message.text ?? "", false, false) : null;
     const text = userContent?.display ?? message.text;
     if (text?.trim()) {
-      messageLines.push(text);
+      messageLines.push(closeUnfinishedCodeFence(text));
     }
 
     // Export display names, never private storage paths or actionable image URLs.
@@ -132,20 +133,50 @@ export function formatTranscriptMarkdown(options: ExportTranscriptOptions): stri
   return lines.join("\n");
 }
 
-export function slugifyTranscriptFilename(title: string, date = new Date()): string {
-  const base =
-    title
+function filenameSlug(value: string, fallback: string): string {
+  return (
+    value
       .trim()
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .slice(0, 120)
-      .replace(/^-|-$/g, "") || "conversation";
+      .replace(/^-|-$/g, "") || fallback
+  );
+}
 
-  const year = date.getFullYear();
-  const month = String(date.getMonth() + 1).padStart(2, "0");
-  const day = String(date.getDate()).padStart(2, "0");
+function pad2(value: number): string {
+  return String(value).padStart(2, "0");
+}
 
-  return `${base}-transcript-${year}-${month}-${day}.md`;
+function fileDate(date: Date): string {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+export function slugifyTranscriptFilename(title: string, date = new Date()): string {
+  return `${filenameSlug(title, "conversation")}-transcript-${fileDate(date)}.md`;
+}
+
+export interface ExportReplyOptions {
+  text: string;
+  author: string;
+  at: number;
+}
+
+export function formatReplyMarkdown({ text, author, at }: ExportReplyOptions): string {
+  return [
+    `# Reply from ${markdownLabel(author)}`,
+    `_Sent on ${formatExportDate(new Date(at))}_`,
+    "",
+    "---",
+    "",
+    closeUnfinishedCodeFence(text.trim()),
+    "",
+  ].join("\n");
+}
+
+export function replyFilename(author: string, at: number): string {
+  const date = new Date(at);
+  return `${filenameSlug(author, "bot")}-reply-${fileDate(date)}-${pad2(date.getHours())}${pad2(date.getMinutes())}.md`;
 }
 
 export function downloadMarkdownTranscript(filename: string, content: string): void {
@@ -160,6 +191,6 @@ export function downloadMarkdownTranscript(filename: string, content: string): v
   window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
-export async function copyTranscriptToClipboard(content: string): Promise<boolean> {
+export async function copyTranscriptToClipboard(content: string | Promise<string>): Promise<boolean> {
   return (await copyText(content)) === "copied";
 }

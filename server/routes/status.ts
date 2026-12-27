@@ -1,25 +1,47 @@
+import { setTimeout as sleep } from "node:timers/promises";
+
 import { readBotActivity } from "../activity.ts";
-import { activityCsv, activityEntries, parseActivityWhat, readAdminActivityRange } from "../admin-activity.ts";
+import { activityCsv, activityEntries, flushAdminActivity, parseActivityWhat, readAdminActivityRange } from "../admin-activity.ts";
 import { loadBrand } from "../brand.ts";
 import { browserEngineStatus, ensureChrome, installAgentBrowserBinary, resolveAgentBrowserBinary } from "../browser-engine.ts";
 import { DATA_DIR, EVENTS_DIR, NATIVE_DIR, instanceConfigs, type AppConfig } from "../config.ts";
 import { boundRetentionDays, decisionsCsv, readDecisionRange, readDecisions, type DecisionRow } from "../decision-log.ts";
+import { doctorSummary } from "../doctor/start.ts";
 import { flushNativeLog } from "../drivers/native.ts";
+import type { EventLogDrops } from "../harness/bus.ts";
 import { editionForMembers, editionStatus, entitled } from "../enterprise.ts";
 import { reportableServerVersion } from "../environment.ts";
 import { fleetAvailable, fleetRequest, fleetSocketPath } from "../fleet-client.ts";
 import { noteKeyAccepted, noteKeyRejected } from "../key-rejections.ts";
-import { loadPlanUsage, planAccountsFromInstances } from "../plan-usage.ts";
+import { livePlanAccounts } from "../plan-usage-cache.ts";
+import type { ProviderRegistry } from "../harness/registry.ts";
+import type { LimitTakeover } from "../host/limit-takeover.ts";
+import { loadPlanUsage, planAccountsFromInstances, type PlanUsageCli, type PlanUsageDeps, type PlanUsageReport } from "../plan-usage.ts";
 import { tregProviderApi } from "../included-services.ts";
-import { checkProviderKey, PROVIDER_KEY_KINDS, providerBaseUrl, type ProviderKeyKind } from "../provider-key-check.ts";
+import { checkProviderKey, isPhoneProviderUrl, PROVIDER_KEY_KINDS, providerBaseUrl, type ProviderKeyKind } from "../provider-key-check.ts";
 import { checkTregKey } from "../research.ts";
 import type { Store } from "../store.ts";
 import { readThreadEvents } from "../thread-events.ts";
 import { parseUsageRange } from "../usage-ledger.ts";
 import type { ConfigStatus } from "./config.ts";
 import type { PrivateRecords } from "../host/private-records.ts";
-import type { RequestAuth } from "../request-auth.ts";
+import { fromPairedDevice, type RequestAuth } from "../request-auth.ts";
 import { PASS, type RouteHandler } from "./table.ts";
+
+const LOG_WAIT_MS = 1_000;
+
+/** A manual Refresh's check of a Claude account known signed out: one whose CLI reads its plan again is signed in. */
+export function claudeRefreshHooks(
+  registry: Pick<ProviderRegistry, "lastSnapshot" | "refreshAfterRenewal">,
+  limitTakeover: Pick<LimitTakeover, "signedIn" | "stillSignedOut">,
+): NonNullable<PlanUsageDeps["signIn"]> {
+  return {
+    signedOut: (id) => limitTakeover.stillSignedOut(id) || registry.lastSnapshot(id)?.authenticated === false,
+    renewed(id, since) {
+      if (limitTakeover.signedIn(id, since)) return registry.refreshAfterRenewal(id);
+    },
+  };
+}
 
 export interface StatusRouteDeps {
   store: Pick<Store, "bot" | "bots" | "tasks" | "groupByThread">;
@@ -37,6 +59,13 @@ export interface StatusRouteDeps {
   records?: Pick<PrivateRecords, "decisionRow" | "adminActionShown">;
   /** Whether bots run in the bot box: the MausBot connector reads it on a server its owner runs, on or off and nothing more. */
   boxOn?(): boolean;
+  /** Canonical-log events dropped because its queue was full since this server started. */
+  eventLogDrops?(): EventLogDrops;
+  /** The plan usage this page just read: the limit clock takes it too, so a limit it shows has reset no longer holds turns. */
+  planUsageRead?(report: PlanUsageReport): void;
+  /** Claude's and Codex's readings through their own CLIs. */
+  planUsageCli?: PlanUsageCli;
+  claudeRefresh?: PlanUsageDeps["signIn"];
 }
 
 
@@ -52,10 +81,12 @@ export function createStatusRoutes(deps: StatusRouteDeps): RouteHandler {
     const decision = deps.records?.decisionRow(auth) ?? ((row: DecisionRow) => row);
     // The packaged app's port fallback: the forked child proves it is ours by echoing its pid.
     if (method === "GET" && path === "/api/health") {
+      // The data checks of this version's first start (server/doctor/start.ts): counts and check names only.
+      const doctor = doctorSummary();
       return json(res, 200, { app: "openmausbot", ...(version ? { version } : {}), pid: process.pid, static: Boolean(STATIC_DIR), capabilities: {
-        guardedMessages: 1, guardedRequests: 1, guardedFullAccess: 1, guardedOnBehalfOf: 1,
+        guardedMessages: 1, guardedRequests: 1, guardedFullAccess: 1, guardedOnBehalfOf: 1, tagAnswers: 1,
         ...(sharedWorkspaceFullAccessEnabled() ? { sharedWorkspaceFullAccess: 1 } : {}),
-      }, ...(deps.boxOn ? { box: deps.boxOn() ? "on" : "off" } : {}) });
+      }, ...(deps.boxOn ? { box: deps.boxOn() ? "on" : "off" } : {}), ...(deps.eventLogDrops ? { eventLogDrops: deps.eventLogDrops() } : {}), ...(doctor ? { doctor } : {}) });
     }
     // JSON-only, so a form posted from another local page cannot start the install. One install at a time.
     if (method === "POST" && path === "/api/browser-engine/install") {
@@ -126,24 +157,36 @@ export function createStatusRoutes(deps: StatusRouteDeps): RouteHandler {
         return json(res, 400, { error: "limit must be a positive whole number" });
       }
       const limit = parsedLimit;
-      flushNativeLog(threadId);
+      // A log whose disk does not answer is not read: the read below would hold up the whole server.
+      const written = await Promise.race([flushNativeLog(threadId).then(() => true), sleep(LOG_WAIT_MS, false, { ref: false })]);
+      if (!written) return json(res, 503, { error: "this conversation's log cannot be read now: a disk does not answer" });
       return json(res, 200, readThreadEvents({ eventsDir: EVENTS_DIR, nativeDir: NATIVE_DIR, threadId, limit }));
     }
 
     // Subscription windows (5-hour and weekly). Unlisted, so it stays admin.
     if (method === "GET" && path === "/api/plan-usage") {
       res.setHeader("cache-control", "no-store");
+      const grokOnly = url.searchParams.get("grok") === "1";
+      const accounts = livePlanAccounts(() => planAccountsFromInstances(instanceConfigs(cfg)));
       const report = await loadPlanUsage({
-        accounts: planAccountsFromInstances(instanceConfigs(cfg)),
+        waitForGrok: grokOnly,
+        accounts: grokOnly ? accounts.filter(account => account.driver === "grok") : accounts,
         refresh: url.searchParams.get("refresh") === "1",
+        cli: deps.planUsageCli,
+        signIn: url.searchParams.get("manual") === "1" ? deps.claudeRefresh : undefined,
       });
-      return json(res, 200, report);
+      if (!grokOnly) deps.planUsageRead?.(report);
+      return json(res, 200, { ...report, providers: report.providers.filter(row => row.driver !== "grok" || row.ok) });
     }
 
     // One read-only request from this server; the verdict never carries the key.
     if (method === "POST" && path === "/api/keys/test") {
       const body = await readBody(req, 8192);
       const provider = body?.provider;
+      // A phone tests the key it pasted, never a saved key; an OpenAI-compatible one at an https address it typed, else
+      // where the computer sends it.
+      const pairedDevice = fromPairedDevice(req, auth);
+      if (pairedDevice && typeof body?.key !== "string") return json(res, 400, { error: "Paste a key to test." });
       if (provider === "treg") {
         if (body?.key !== undefined && typeof body.key !== "string") return json(res, 400, { error: "key must be a string" });
         const key = typeof body?.key === "string" ? body.key.trim() : cfg.treg?.key?.trim() || "";
@@ -163,7 +206,8 @@ export function createStatusRoutes(deps: StatusRouteDeps): RouteHandler {
       const key = typeof body?.key === "string" ? body.key.trim() : saved?.key?.trim() || "";
       if (!key) return json(res, 400, { error: "No key to test. Paste one or save one first." });
       if (key.length > 512) return json(res, 400, { error: "That does not look like an API key." });
-      const url = typeof body?.url === "string" && body.url.trim() ? body.url.trim() : (saved && "url" in saved ? saved.url : undefined);
+      const asked = typeof body?.url === "string" ? body.url.trim() : "";
+      const url = asked && (!pairedDevice || (kind === "openaiCompat" && isPhoneProviderUrl(asked))) ? asked : (saved && "url" in saved ? saved.url : undefined);
       res.setHeader("cache-control", "no-store");
       const verdict = await checkProviderKey({ provider: kind, key, url });
       if (kind !== "anthropic") {
@@ -188,6 +232,7 @@ export function createStatusRoutes(deps: StatusRouteDeps): RouteHandler {
       if (!range) return json(res, 400, { error: "from and to must be dates (YYYY-MM-DD), from no later than to, at most a year apart" });
       const what = parseActivityWhat(url.searchParams.get("what"));
       if (!what) return json(res, 400, { error: "what must be all, approvals, decisions, config, people, session, webhook, mcp, engine, bot, budget or visibility" });
+      await flushAdminActivity(DATA_DIR); // rows are appended in the background; a change already answered is listed
       const entries = activityEntries(readDecisionRange(DATA_DIR, range).map(decision), readAdminActivityRange(DATA_DIR, range).filter(deps.records?.adminActionShown(auth) ?? (() => true)), {
         what,
         who: (url.searchParams.get("who") ?? "").slice(0, 200),

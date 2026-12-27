@@ -70,7 +70,8 @@ describe("template folders", () => {
 
   it("refuses unsafe paths and opens only the files a template has", () => {
     for (const path of ["../bot.md", "/etc/passwd", "skills\\x\\SKILL.md", ".hidden/bot.md", "a/../bot.md", "a//b"]) expect(safeFolderPath(path)).toBeNull();
-    const kept = normalizeShareFolder({ "bot.md": "x", "../team.md": "y", "skills/a/SKILL.md": "z", "skills/a/run.sh": "rm -rf", "avatars/a.svg": "<svg/>", "memory/notes.md": "secret" });
+    const kept = normalizeShareFolder({ "bot.md": "x", "../team.md": "y", "skills/a/SKILL.md": "z", "skills/a/run.sh": "rm -rf", "skills/a/.env": "KEY=1",
+      "skills/a/node_modules/x.js": "x", "avatars/a.svg": "<svg/>", "memory/notes.md": "secret" });
     expect(Object.keys(kept).sort()).toEqual(["bot.md", "skills/a/SKILL.md"]);
   });
 
@@ -87,6 +88,19 @@ describe("template folders", () => {
     const team = writeShareFolder(fullTeam(), "department");
     expect(() => readShareFolder({ ...team, "avatars/lead.png": new TextEncoder().encode("<svg onload=alert(1)>") })).toThrow(PackageFormatError);
     expect(() => readShareFolder({ ...team, "avatars/lead.png": new Uint8Array(70 * 1024) })).toThrow(/larger than 64 KB/);
+  });
+
+  it("reads a folder that leaves out its id, release or department name, as its format allows", () => {
+    const manifest = ["---", "botmrr: 2", "name: Clip Crew", "tagline: Turn recordings into clips.", "summary: Clips.", "category: Creative",
+      "author:", "  name: Someone", "license: MIT", "outcomes:", "  - Clips", "setupMinutes: 5", "requirements:", "  apps: []", "  capabilities: []",
+      "team:", "  leader: lead", "agents:", "  - key: lead", "    name: Lead", "    appearance:", "      color: red",
+      "routines:", "  - key: daily", "    name: Daily", "    agent: lead", "    prompt: Go", "    runOn: maus", "    durationMinutes: 15",
+      "    enabledAfterInstall: false", "    schedule:", "      type: daily", "      time: \"09:00\"", "      weekdays: [mon, 7]", "---", "", "Body."].join("\n");
+    const folder = readShareFolder({ "team.md": manifest }, "clip-crew");
+    if (folder.kind !== "package") throw new Error("expected a package");
+    expect(folder.document.package).toMatchObject({ id: "clip-crew", release: "1.0.0", team: { name: "Clip Crew", leader: "lead" } });
+    expect(folder.document.package.routines?.[0]?.schedule).toMatchObject({ type: "daily", weekdays: [1, 0] });
+    expect(() => readShareFolder({ "team.md": manifest })).toThrow("package.id");
   });
 
   it("refuses two manifests, no manifest and a newer version", () => {

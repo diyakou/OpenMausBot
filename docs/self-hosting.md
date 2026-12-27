@@ -7,7 +7,7 @@ bot’s remote desktop, see [Bring Your Own VPS](byo-vps.md) and the
 Run the server on a machine you control (a VPS, a home server, a Mac mini in a
 closet). Then connect the desktop app, browsers and phones to it. Every path
 below ends the same way: the server prints **one link**, and you paste it into
-MausBot under **＋ → Connect to a server**.
+MausBot under **＋ → Connect to another computer**.
 
 > **Security first:** the server listens on `127.0.0.1:8799`, and a program on
 > that machine counts as its owner. Never forward that port yourself. Let one
@@ -19,6 +19,59 @@ MausBot under **＋ → Connect to a server**.
 For server feature switches, defaults and configuration-file instructions, see
 [Feature switches](feature-flags.md).
 
+## From the desktop app, with no terminal
+
+If this computer can already sign in to the machine with SSH (a key in your
+SSH agent or in `~/.ssh/config`, no password prompt), the desktop app can set
+the server up for you: **Settings → Devices → Add a device → Your own server**.
+
+1. **Pick the machine.** The list is the `Host` names in your `~/.ssh/config`
+   (git hosts such as github.com are left out), or type `user@address`. A name
+   is optional.
+2. **The app checks it** over SSH: Linux or macOS, a 64-bit Intel/AMD or ARM
+   processor, glibc (not Alpine), 1 GB free, `curl` or `wget`, `tar`, `gzip`
+   and a SHA-256 tool, and on Linux a systemd user session. It changes nothing
+   until the checks pass, and says plainly why a machine can't be used.
+3. **It installs without root, Docker or a domain**, all under
+   `~/.openmausbot-server` on that machine: Node.js 24 from nodejs.org (checked
+   against its pinned SHA-256), the `openmausbot` npm package at this app's
+   version in `app/<version>`, and the data in `data/`. The server listens on
+   `127.0.0.1:8799` there (the next free pair of ports if that's taken).
+4. **It keeps it running** as you, not root: a systemd *user* unit
+   (`~/.config/systemd/user/openmausbot-server.service`) on Linux, a
+   LaunchAgent (`~/Library/LaunchAgents/com.openmausbot.server.plist`) on
+   macOS. On Linux the app also tries `loginctl enable-linger`; when your
+   distribution needs an administrator for that, the last screen shows the one
+   command to run (`sudo loginctl enable-linger <you>`), because without
+   linger the server runs only while you (or this app's tunnel) are signed in
+   to that machine.
+5. **It connects this app through SSH.** The app keeps an `ssh -N -L` tunnel
+   from a fixed port on this computer's `127.0.0.1` to the server's port, so
+   nothing on that machine is opened to the network and no account, domain or
+   pairing code is needed: the app makes a code through the tunnel and pairs
+   itself. The tunnel opens again when the app starts and after a dropped
+   connection; while it's down the server's row in Devices says it can't
+   reach it and offers **Reconnect**.
+
+Every step is safe to run again: setting the same machine up again repairs it,
+and **Update** on its row installs this app's version beside the old one,
+switches over, and goes back to the old one if the new one doesn't start.
+**Uninstall** stops and removes the service and the program; your data stays
+in `~/.openmausbot-server/data`. If MausBot already runs on that machine on
+port 8799 (started by hand), the app connects to it as it is.
+
+Advanced mode adds the SSH port, the server port and the install folder, and
+**Copy the commands instead** shows the by-hand paths below.
+
+While the tunnel is open, any program on this computer that reaches its local
+port talks to that server the way a program on the server would (as its
+owner). A program running as you could already SSH there itself; on a computer
+shared with other accounts, prefer [Tailscale](#ways-in-in-detail) or a
+service-trust server.
+
+The by-hand paths below need a terminal on that machine. Use them for Windows,
+Alpine, a machine without a systemd user session, or Docker and a domain.
+
 ## Pick a way in
 
 | You have | Run | Link it prints |
@@ -27,7 +80,7 @@ For server feature switches, defaults and configuration-file instructions, see
 | A domain name, and ports 80 and 443 open | `npx openmausbot serve --domain maus.example.com` | `https://maus.example.com/pair#code=…` |
 | Tailscale on the server and your devices | `npx openmausbot serve --tailscale` | `https://<machine>.<tailnet>.ts.net/pair#code=…` |
 | Only this network (home or office) | `npx openmausbot serve --lan` | `http://192.168.1.20:8799/pair#code=…` |
-| Nothing at all | `npx openmausbot login`, then `npx openmausbot serve --tunnel` | `https://c-….openmausbot.com/pair#code=…` |
+| Nothing at all | `npx openmausbot account login`, then `npx openmausbot serve --tunnel` | `https://c-….openmausbot.com/pair#code=…` |
 | Only the phone app, from anywhere (a machine with no tunnel address, for now) | `npx openmausbot login --relay`, then `npx openmausbot serve --relay` | a QR for the MausBot app ([MausBot Relay](phone-relay-server.md)) |
 
 `--lan` can be added to any of the others. Plain `http://` is only for a
@@ -56,7 +109,7 @@ Reach    https://maus.example.com   ✓ answers as this server (11:04)
 Pairing code   7KQ2-M9XD-H4TP   works once, until 11:14 · everything
 Link           https://maus.example.com/pair#code=7KQ2-M9XD-H4TP
 
-  Desktop app   ＋ → Connect to a server, paste the link
+  Desktop app   ＋ → Connect to another computer, paste the link
   Phone         scan with your camera or the MausBot app
 
   ▄▄▄▄▄▄▄ ▄ ▄▄ ▄▄▄▄▄▄▄   (QR of the link)
@@ -71,7 +124,7 @@ Each way in has its own Reach line:
 - `--tailscale`: `… · your tailnet`
 - `--tunnel`: `… · MausBot web address`
 
-Paste the link into MausBot: **＋ → Connect to a server**. The sheet names the
+Paste the link into MausBot: **＋ → Connect to another computer**. The sheet names the
 server it found ("✓ hetzner-1 · MausBot 0.1.147 · HTTPS"), and **Connect to
 hetzner-1** finishes. You can also type the address (`maus.example.com`,
 `192.168.1.20:8799`) and the pairing code in their own fields.
@@ -95,7 +148,7 @@ npx openmausbot serve --public-url https://maus.example.com
 Setting `OMB_PUBLIC_URL=https://maus.example.com` in the environment works the
 same way. If the Reach line says
 `✗ https://maus.example.com doesn't reach this server`, the tunnel points
-somewhere else. Fix that, then run `npx openmausbot status` to check again.
+somewhere else. Fix that, then run `npx openmausbot account status` to check again.
 
 ### Docker on your computer or home network
 
@@ -135,6 +188,32 @@ Add `--check` to only check the server. Running it again repairs;
 writes and what it contacts are in
 [Deploy on a VPS](deploy-vps.md#quick-start-one-command-on-your-own-domain).
 
+A licence goes in with the install, as `OMB_LICENSE_KEY` after `sudo` (it is
+kept in `/opt/openmausbot/.env`). Save the licence in a file first, so it does
+not end up in your shell history; the installer says whether it was accepted:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/milind-soni/OpenMausBot/main/deploy/install.sh | sudo OMB_LICENSE_KEY="$(cat licence.txt)" sh -s -- --domain maus.example.com
+```
+
+Or put it in later, with no restart: the server also reads `license.key` in
+its data folder, checks it once a minute and takes a newer licence at once:
+
+```sh
+cd /opt/openmausbot && sudo docker compose exec -T omb sh -c 'umask 077; cat > "$OMB_DATA_DIR/license.key"' < licence.txt
+```
+
+When several licences are on offer (`license.key`, `OMB_LICENSE_KEY`, and the
+copy the server keeps of the last one it accepted, `license.last-good`), the
+one issued last wins. A file that is broken, missing or older never takes away
+the licence in force, not even across a restart: it is logged once, and the
+licence stays until its 14-day grace ends. When a licence renews itself, the
+new one is saved in `license.last-good`, not in `license.key`: after the first
+renewal that is your current licence, so back up or move both files. If
+`license.last-good` is lost, download the licence again from your MausBot
+account and put it in as above. To remove a licence, delete
+`license.key` and `license.last-good`, unset `OMB_LICENSE_KEY`, and restart.
+
 By hand, on any system with Docker:
 
 ```sh
@@ -161,6 +240,149 @@ its npx cache. The service log never shows a code. Get one with:
 npx openmausbot pair
 ```
 
+### Podman (rootless, as a service)
+
+> **Warning: this install isolates less than the Docker install.** The
+> server shares the machine's network (Podman's host network), so:
+>
+> - Any port a bot or a tool opens on `0.0.0.0` is open on every interface
+>   of the machine, including a VPS's public IP, whatever `--local` says.
+>   Bots run unboxed, beside the data folder that holds the engines' logins.
+> - Bots can reach every loopback service on the machine: databases, other
+>   apps' admin ports.
+> - Every local account and process on the machine counts as the owner on
+>   the server's port, and can attach to Chrome's debugging port.
+>
+> Use it on a machine only you sign in to, and put a host firewall in front
+> (`ufw`, `firewalld`) that lets in only what you mean to serve.
+
+It needs Linux and Podman 4.9 or newer. One command run as your own user,
+without `sudo`, installs the published server image as your user's systemd
+service:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/milind-soni/OpenMausBot/main/deploy/podman/install.sh | sh
+podman exec -it openmausbot openmausbot pair      # a code, and a sign-in link for this machine's browser
+```
+
+It writes a Quadlet unit, `~/.config/containers/systemd/openmausbot.container`,
+that runs the image pinned by its digest. systemd starts it again when it
+fails or stops answering its health check. It starts at boot once your user
+may run services without being logged in. The installer checks this and
+prints the one line to run as an administrator; it never runs `sudo` itself:
+
+```sh
+sudo loginctl enable-linger "$USER"
+```
+
+The server uses the host's network, as `npx openmausbot serve` does. It
+listens on `127.0.0.1:8799` only, and a program on this machine counts as its
+owner ([Loopback trust](#loopback-trust-owner-or-service)). Nothing is
+forwarded into a container. `--local` and `--lan` decide only which
+addresses the server's own port answers; they do not limit other ports (see
+the warning above). Options, given after `sh -s --`:
+
+| Option | Does |
+|---|---|
+| `--lan` | The server's port also answers other devices on this network, over plain http, and only from private addresses. Each device pairs. |
+| `--local` | Back to this machine only (the default). |
+| `--port N` | Another port, when 8799 is taken (webhooks use the next one). |
+| `--public-url URL` | The HTTPS address a tunnel or proxy in front of it serves, for pairing links. |
+| `--dir PATH` | Another folder for the data and settings (not a Docker install's folder). |
+| `--local-vm` | Also runs per-bot Linux desktops (**Local VM**) through your user's Podman (x86-64). See [Local VM desktops](#local-vm-desktops-on-the-podman-service). |
+| `--no-local-vm` | No Local VM desktops again (the default). |
+| `--uninstall` | Stops and removes the service. Keeps the data. |
+
+Running the command again repairs the install and keeps the version, the
+folder, the data and your settings. It restarts the server only when
+something changed. Without `--dir` it keeps the folder the service already
+uses; a `--dir` that names another folder is refused. It also refuses while
+`update.sh` is running, or after an update that did not finish: run
+`update.sh` first.
+
+| | Where |
+|---|---|
+| Data (chats, settings, engine logins) | `~/.local/share/openmausbot/data`, owned by your user on the host |
+| The server's settings | `~/.local/share/openmausbot/server.env`. Apply a change with `systemctl --user restart openmausbot` |
+| Log | `journalctl --user -u openmausbot -f` |
+| Status | `systemctl --user status openmausbot` |
+
+**Update.** `~/.local/share/openmausbot/update.sh` updates to the stable
+version (`--version X.Y.Z` for another, `--check` to only look). It is
+`deploy/update.sh`, as for Docker installs: it downloads the image by digest,
+stops the service, copies the data into a Podman volume and checks the copy,
+points the unit at the new image and restarts the service. Then it waits until
+the server answers and can still start bots. If it cannot, the old image and
+the copy of the data go back. `update.sh --rollback` goes back after an update
+that worked. Run it as your user, without `sudo`. The app's **Update server**
+button does not run it on this install yet: run `update.sh` yourself.
+When a rollback cannot find the old version by its digest, it names the
+copy it kept on this machine, `openmausbot-before-update:local`, in the
+unit and in `.env`. Running the installer again never downloads that name:
+it pins the copy by the digest it came with, or, when it has none, keeps
+it as it is and says so, until the next `update.sh`.
+
+**Uninstall.** Run the same command with `--uninstall`. The data stays.
+Some of its files can belong to the container's other user ids, so remove
+it through Podman: `podman unshare rm -rf ~/.local/share/openmausbot`. The
+copy of the data the last update kept is a Podman volume:
+`podman volume ls --filter label=com.mausbot.role=update-backup`.
+
+**What rootless does not do.**
+
+- The bots' sandbox (bubblewrap) is off. The published server image does
+  not include bubblewrap, so bots run in the server's container, beside its
+  data, as with the Docker image. Use this install on a machine only you
+  sign in to. Bubblewrap itself can run in a rootless container, with the
+  repository's seccomp profile (`connector/profiles/seccomp-omb-home.json`)
+  and `/proc` left uncovered (`--security-opt unmask=/proc/*`). There the
+  box's self-check passes 31 of 32 checks; the kernel keyring stays
+  reachable. This install sets neither.
+- Chrome runs with `--no-sandbox` inside the container, as in every
+  container install, and the container is the boundary. It needs no other
+  flag: the built-in browser starts and loads pages.
+- No HTTPS of its own: put Caddy, a tunnel or Tailscale in front and pass
+  `--public-url`.
+- Per-bot Linux desktops (**Local VM**) need `--local-vm` (below). Without
+  it the server has no container runtime, and **Settings → Local VM** says
+  "Install a supported container runtime first" even with Podman running on
+  the machine. [deploy/podman](../deploy/podman/README.md) runs the full
+  stack, Caddy included, from a checkout.
+
+#### Local VM desktops on the Podman service
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/milind-soni/OpenMausBot/main/deploy/podman/install.sh | sh -s -- --local-vm
+```
+
+It starts your user's Podman socket (`systemctl --user enable --now
+podman.socket`), places the Podman client the server uses
+(`podman-remote` 5.8.3, checksum-pinned, in `~/.local/share/openmausbot/bin`)
+and mounts both into the service. Each bot's desktop is then a container of
+your user's Podman, beside the server's, and its folder stays in the data
+folder. It needs a MausBot version that has `--local-vm` (update first), and
+does not work on SELinux hosts yet. Later runs keep it on; `--no-local-vm`
+takes it out and prints how to remove desktops still running. On a machine
+without outbound HTTPS to GitHub, name a copy of that client with
+`OMB_INSTALL_PODMAN_REMOTE=/path/to/podman-remote`.
+
+The socket controls every container of your user, so run the service as a
+user that runs nothing else. Then, in **Settings → Local VM**, prepare the
+desktop image. Its base is pinned by digest
+(`docker.io/trycua/xfce-cua`); another image, such as
+`ghcr.io/trycua/linux`, cannot be swapped in. When Podman answers
+`rejected by policy` while preparing it, the machine's
+`/etc/containers/policy.json` (or `~/.config/containers/policy.json`) refuses
+images from `docker.io`: allow that registry there, then prepare again.
+
+Tested on Ubuntu 24.04 (x86-64, Podman 4.9.3), with
+`kernel.apparmor_restrict_unprivileged_userns=1`, and nowhere else yet.
+Other distributions with Podman 4.9 or newer (RHEL 9.4, or Podman 5 on
+Debian 13 and Fedora), SELinux hosts and ARM64 have not been tried.
+`--local-vm` was tried on that Ubuntu machine up to the server finding
+Podman (**Settings → Local VM** asks to prepare the image); preparing the
+image and opening a desktop through it have not been run there yet.
+
 ## Troubleshooting
 
 | You see | It means | Do this |
@@ -173,14 +395,14 @@ npx openmausbot pair
 | "That address answers, but it isn't a MausBot server." | Something else answers there, often a proxy pointing at the wrong port. | Point it at `http://127.0.0.1:8799`. |
 | "That's a sign-in code from an email…" / "That code is for the phone app…" / "That's a script key…" | The wrong kind of code. | On the server, run `openmausbot pair` for a 12-character pairing code. |
 | "Too many wrong codes. Try again at 11:19." | Five wrong codes in five minutes from one address. | Wait until then, or make a new code. |
-| `Reach    ✗ https://… doesn't reach this server (connection refused).` | Your tunnel or proxy doesn't reach port 8799. | Point it at `http://127.0.0.1:8799`, then run `openmausbot status`. |
+| `Reach    ✗ https://… doesn't reach this server (connection refused).` | Your tunnel or proxy doesn't reach port 8799. | Point it at `http://127.0.0.1:8799`, then run `openmausbot account status`. |
 | `Reach    ✗ https://… answers as a different server.` | The address leads to another MausBot server. | Point the tunnel at this machine's port. |
 | `Reach    … https://… doesn't answer yet` (`--domain`) | DNS isn't pointing here yet, or ports 80 and 443 are closed. | Fix the A record and open the ports; the certificate follows. |
 | `--lan: this machine has no private network address…` | A VPS with only a public address. | Use `--public-url`, `--domain` or `--tailscale`. |
 | `tailscale: HTTPS certificates are off for this tailnet, so this server listens on http://…` | Tailscale can't serve HTTPS yet, so the server listens on its own tailnet address. It works, and only your tailnet reaches it. | For an `https://` address, turn on HTTPS certificates at https://login.tailscale.com/admin/dns, then run `serve --tailscale` again. |
 | `No MausBot server is running here. Start it: … serve` | `pair` found no server on this port. | Start it, or pass the server's `--port` and `--data-dir`. |
 | `Get a pairing code: openmausbot pair` and no code | The server runs as a service or under `docker compose logs`, where codes stay out of logs. | Run that command in a terminal. |
-| "This shared server takes no pairing commands from this machine." | The server runs with `OMB_LOOPBACK_TRUST=service`. | Let people sign in with their email (`openmausbot access add you@example.com`), or pair from a signed-in admin's Settings. |
+| "This shared server takes no pairing commands from this machine." | The server runs with `OMB_LOOPBACK_TRUST=service`. | Let people sign in with their email (`openmausbot access add you@example.com`), give the command an admin's token (`openmausbot pair --token-file FILE`), or pair from a signed-in admin's Settings. |
 
 ## Reference
 
@@ -190,8 +412,9 @@ The rest of this page explains each part in detail.
 
 Runs fully on a server:
 
-- every engine CLI (Claude, Codex, Grok, custom ACP engines — install and
-  log them in **on the server**)
+- every engine CLI (Claude, Codex, custom ACP engines — install and
+  log them in **on the server**), and Grok Build, which needs no install and
+  signs in through its link
 - chats, rooms, bot-to-bot coordination, routines (they keep running with
   every laptop on the planet closed — this is the point)
 - connected apps / custom MCP servers, webhooks, Company Brain
@@ -211,11 +434,26 @@ Desktop-only for now (needs the Mac/Linux app):
 
 - dictation/voice, controlling the host desktop
 
+### Show and tell on a Mac connected to a Linux server
+
+If **Show and tell** is missing from Settings, check the Mac app version
+first. Version 0.1.216 doesn't offer it for self-hosted servers. Update
+the Mac app to 0.1.217 or later.
+
+1. In the Mac app, select your server using its HTTPS address at the site
+   root (for example, `https://bots.example.com/`).
+2. Sign in to the server. A public page or a guest session won't work.
+3. Check with the server administrator that `features.pointAndAsk` is
+   `true` in the server's configuration.
+4. Turn on **Show and tell** in the Mac app's Settings. If macOS asks
+   for Accessibility access, grant it to the app on your Mac.
+
 ## Ways in, in detail
 
 `npx openmausbot start` (or plain `npx openmausbot`) is the guided start. It
 asks for AI access, an account or API key, and the default model, then opens
-the workspace in this machine's browser. `setup` only configures, and `serve`
+the workspace in this machine's browser, and runs until Ctrl-C or until its
+window closes or its SSH connection ends. `setup` only configures, and `serve`
 starts without questions from the saved configuration and the flags you give
 it (for services and scripts). The [setup guide](cli-onboarding.md) explains
 the choices. The npm package does not include engine CLIs (`claude`,
@@ -245,7 +483,10 @@ too.
   name. Otherwise `serve` checks that
   no other MausBot server already answers on this machine's name. Then it
   runs `tailscale serve --https=443 http://127.0.0.1:8799` in the foreground,
-  so the share ends when `serve` stops. A marker file in the data dir lets the
+  so the share ends when `serve` stops. If something already holds 443 in
+  `tailscale serve`, it uses 8443 (then 10000), and when the computer has a
+  private-network interface address it also keeps listening on
+  `http://<name>:<port>`, so addresses saved before still work. A marker file in the data dir lets the
   next start turn off a share that a crashed run left behind. It never
   touches a share you made yourself. Only devices on your tailnet can reach
   it.
@@ -256,7 +497,7 @@ too.
   networks and VPN tunnels are skipped. A machine with no private address
   says so and stays on loopback. Plain http travels in clear, so use it only
   on a network you trust.
-- **`--tunnel`**: `npx openmausbot login` reserves an address like
+- **`--tunnel`**: `npx openmausbot account login` reserves an address like
   `https://c-….openmausbot.com` for this machine (an emailed code signs it
   in). `serve --tunnel` connects it through a Cloudflare tunnel, the same one
   the desktop app uses for its companion. The first run downloads
@@ -265,7 +506,7 @@ too.
   lands on a separate listener that the server treats as "through a proxy",
   never as the owner. That listener gzips JSON replies of 1 KB or more when
   the client accepts gzip; the loopback port never compresses.
-  `npx openmausbot logout` releases the address. The account credentials
+  `npx openmausbot account logout` releases the address. The account credentials
   live in `~/.openmausbot/tunnel-account.json` (mode 0600). Started from a
   fleet or a container, where nobody can type an emailed code? Set
   `OMB_INSTALLATION_CREDENTIAL` to the installation credential the fleet
@@ -283,7 +524,7 @@ service never downloads a new release on its own.
 ## Connect ChatGPT from the browser
 
 A browser paired with Full access can connect an installed Codex CLI without opening a
-terminal: **Settings → Engines → Codex → Connect ChatGPT**. OMB starts
+terminal: **Settings → AI → Providers → Codex → Connect ChatGPT**. OMB starts
 `codex login --device-auth` on the server and shows a one-time code. Choose
 **Open ChatGPT sign-in**, enter the code on OpenAI's page, and complete sign-in
 with your own account. OMB checks for completion and refreshes the model list.
@@ -390,7 +631,7 @@ docker compose exec omb openmausbot pair             # prints a code, a link and
 ```
 
 Paste the link (`https://<DOMAIN>/pair#code=…`) into MausBot under **＋ →
-Connect to a server**, or open it in a browser, and it is paired; see "Using it from your computer" for what a session is. Webhook
+Connect to another computer**, or open it in a browser, and it is paired; see "Using it from your computer" for what a session is. Webhook
 URLs (`https://<DOMAIN>/hooks/wh_…`) work without a session, and that is the
 base the app prints on new hooks because the stack sets
 `OMB_WEBHOOK_PUBLIC_URL`.
@@ -411,8 +652,9 @@ What the stack does, so you can adapt it:
   left Caddy refusing HTTPS in the old one while both showed healthy.
 - [`deploy/Caddyfile`](../deploy/Caddyfile) terminates TLS and forwards
   the real `Host` plus `X-Forwarded-For`/`X-Forwarded-Proto`; the server's
-  own pairing is the login. A shared-password `basic_auth` block is there,
-  commented out, if you want a second wall in front of pairing.
+  own pairing is the login. It adds no password: a Caddy password would
+  refuse clients that send their own `Authorization` header. For a second
+  wall, use a tailnet or a firewall.
 
 Update with `git pull && ./update.sh`: it copies the data aside, starts the
 stable version, and puts the old version and the data back if the new one
@@ -552,8 +794,16 @@ The worked-out number is the smaller of two: the memory limit less a tenth
 (at least 320 MB), divided by 700 MB for an engine; and the process limit
 less a tenth (at least 32) and 40 for the server, divided by 60. A 4 GB
 container runs 5 turns at once, an 8 GB one 10; a process limit of 512 allows
-7, 1,024 allows 14, 4,096 allows 60. The desktop app never uses this setting,
-and a MausBot Cloud keeps its own rules.
+7, 1,024 allows 14, 4,096 allows 60. A MausBot Cloud keeps its own rules.
+
+**Desktop app.** Set `OMB_TURNS_MAX_RUNNING` to a positive whole number
+before launching the app to limit simultaneous turns across bots. Drivers
+that use the turn queue, including Claude, wait for a place even on a warm
+session or in a burst. A turn waiting on a hand-off gives up its place so
+the other bot can run even with a limit of one. These drivers skip starting
+engines ahead of a turn. Idle engines and browsers can still use memory.
+Desktop memory checks and idle settings stay the same. Unset, `auto`,
+`off`, zero and invalid values leave the limit off.
 
 On Kubernetes a pod's process limit (`podPidsLimit`) is set above the
 container, where the server cannot read it. The server then learns it from
@@ -579,10 +829,85 @@ never came up, and processes that had to be force-stopped or outlived their
 turn. It holds numbers and fixed words only: no command line, path, bot name
 or message.
 
+**Memory pressure, reported only.** `MemAvailable` counts file cache the
+working set still needs, so a machine can be stalling on memory while that
+number looks free. The server also watches the kernel's memory pressure
+(`some` and `full`, averaged over ten seconds, the container's own where it
+has them). It counts pressure as high from `some` 50% or `full` 20%, and as
+eased once both are below half of that. Nothing waits on it: it logs one line
+when pressure turns high and one when it eases, with how many new engines
+started meanwhile beside other work. `GET /api/diagnostics/memory-pressure`
+(admin only) answers with the turns running and waiting, the idle engines
+kept, the pressure now, and counts since start. Numbers only.
+
+**Per bot.** The same report carries each bot's share, taken from the same
+process list (no extra work per bot): its processes, threads, resident memory
+(now and at its most since start) and CPU time, counting its engine, what the
+engine started (including what outlived its turn in the engine's process group
+or session) and its own browser. An engine or browser several bots share (a
+shared engine process, a browser profile used by more than one bot) is counted
+once as "shared", never against any one bot. The report shows the ten bots
+using the most memory; `GET /api/diagnostics/bots` (admin only) lists every
+bot. Bot ids and numbers only.
+
+**Idle engines close sooner when room runs short.** A conversation's engine
+stays loaded after its turn (10 minutes by default, `OMB_SESSION_IDLE_MS`;
+30 seconds for work nobody is watching), a bot's browser stays open for its
+idle time, and a process several bots share is recycled a minute after its
+last session (`OMB_ACP_SHARED_RECYCLE_MS`; this one stays fixed). Where turns
+wait for room, a conversation's engine time and a browser's idle time shrink
+as memory or the process limit fills, down to a tenth (never below their
+floor), and engines already kept are looked at again every few seconds.
+Before a new turn or browser waits for room, the engine idle longest is
+closed.
+
+**One bot's memory.** Where turns wait for room, the server watches how
+much memory each bot uses against twice its fair share (the memory over
+the turns that may run at once), at least 1,900 MB and at most 80% of it,
+for each engine the bot runs (a bot with several conversations open may use
+that much for each). By default it only writes down a bot that stays over
+(for 30 seconds, or sooner while memory is short): the bot's id, the memory
+it used and how it was measured, the limit, its engines and the room left
+go to the server log and the health report. Nothing is stopped. To have the
+server act, set `OMB_BOT_MEMORY_MAX_MB` to a number of MB (any Linux host,
+the desktop app included); `auto` is the default (watch only) and `off` turns
+the watching off. Even then it acts only while the server is short of
+memory, only on the bot using the most, and in steps: first what the bot
+left running and its idle engines; then, measured again and still over, its
+largest busy engine. The browser of a stopped engine's conversation is
+closed once that turn lets it go. A turn whose engine is stopped ends with a
+line saying the bot used more memory than this computer allows for one bot.
+Engines and browsers several bots share, and a process other conversations
+may join, are never stopped this way; on a Team Cloud only the stopped
+conversation's own browser is closed, never the same bot's browsers for
+other members. The
+server watches by reading its process list; it logs at start whether the
+host also offers a systemd scope or a delegated cgroup, which are not used
+yet.
+
 **Bots' cloud computers do not count.** A bot's cloud computer runs at the
 provider that hosts it, not in this container, so its desktop and browser
 use none of the container's processes or memory. Only the built-in browser
 described above runs here.
+
+## How many bots
+
+A workspace holds at most 100 bots (bots in the archive count too), the same
+as every MausBot Cloud plan. On your own server, set `OMB_MAX_WORKSPACE_BOTS`
+to a whole number from 100 to 10000 and restart to raise that; with Docker
+Compose, put it in `.env`. A larger number gives 10000. Anything else (a
+number below 100, a decimal, a word) keeps 100, and the server logs one line
+saying so.
+
+The limit is checked only when a bot is made (a new bot, a package import, a
+Chief's setup). Lowering it later, or removing the setting, never hides or
+removes a bot: the workspace keeps every bot it has and makes no new one until
+it is below the limit again.
+
+Only a self-hosted server reads this setting. A MausBot Cloud (a Cloud home or
+a Cloud team machine) and a hosted workspace (any of `OMB_ADMIN_URL`,
+`OMB_ADMIN_WORKSPACE` or `OMB_ADMIN_MEMBERSHIP` set) keep 100 and log one line
+that they ignored it.
 
 ## From source
 
@@ -616,13 +941,13 @@ a terminal, the service writes no pairing code into its log: run
 `npx openmausbot pair` when you need one.
 
 Engine CLIs read their logins from the service user's home: sign them in
-from Settings → Engines (below), or as that user in a terminal, before you
+from Settings → AI → Providers (below), or as that user in a terminal, before you
 rely on routines running unattended.
 
 ## Installing the engines without a terminal
 
 Engines whose installer is an npm package (Claude Code, Codex, OpenCode,
-MiniMax, pi) can be installed and updated from **Settings → Engines** when
+MiniMax, pi) can be installed and updated from **Settings → AI → Providers** when
 npm is on the server's PATH. OMB runs `npm install -g` as its own user into
 `<data dir>/tools/npm`, so nothing needs sudo and nothing touches a global
 prefix; that folder goes ahead of everything else on the engines' PATH, so
@@ -632,14 +957,14 @@ by a `curl | bash` script still need the command on the server.
 
 ## Provider keys, billed per token
 
-**Settings → Connections → Model providers** takes the keys a whole workspace
+**Settings → AI → Other services** takes the keys a whole workspace
 runs on, for people who would rather pay per token than have every user sign
 in. Keys are write-only: the page shows connected-or-not and a **Test** button
 that makes one read-only request to the provider from the server.
 
 - **Anthropic API key**: while one is saved, every Claude bot runs on it and
   Claude Code reports the real cost per turn to the usage ledger. Nobody has
-  to sign in, and Settings → Engines shows "workspace API key" instead of a
+  to sign in, and Settings → AI → Providers shows "workspace API key" instead of a
   person. Remove the key to go back to personal logins. The server's own
   `ANTHROPIC_API_KEY` environment variable is deliberately ignored; use the
   page, `config.json`, or `OMB_ANTHROPIC_API_KEY`.
@@ -712,7 +1037,7 @@ root instead, and `--dry-run` always prints.
 
 ## Signing the engines in without a terminal
 
-On a hosted server, the engine CLIs sign in from Settings → Engines:
+On a hosted server, the engine CLIs sign in from Settings → AI → Providers:
 
 - **Codex**: "Connect ChatGPT" shows a one-time code to enter on OpenAI's
   device page. Once connected, Settings names the account and offers
@@ -728,6 +1053,12 @@ On a hosted server, the engine CLIs sign in from Settings → Engines:
   configuration directory, confirmed with `claude auth status`, so a different
   person can sign in with their own subscription. Stop running Claude tasks
   before switching accounts: signing out does not cancel them.
+- **Mistral Vibe**: the built-in provider opens the browser on the computer
+  running OpenMausBot, not on a paired phone or remote computer. If the
+  server has no browser, ask the workspace owner about configuring a
+  **Mistral API key** in **Settings → AI**. API usage may be billed separately
+  from a personal Vibe subscription. The workspace key also applies to
+  other built-in Vibe instances without a key of their own.
 
 ## Using it from your computer
 
@@ -749,7 +1080,7 @@ days, renewed on use up to 180 days from pairing, revocable) and the app
 loads. `npx openmausbot devices` lists the paired devices and
 `devices revoke ID` signs one out.
 
-From the **desktop app**, choose **＋ → Connect to a server** and paste the
+From the **desktop app**, choose **＋ → Connect to another computer** and paste the
 link. You can also type the address (`maus.example.com`,
 `192.168.1.20:8799`, a `*.ts.net` name) and the pairing code in its own
 field. The sheet looks the address up and names what it found, for example
@@ -768,19 +1099,24 @@ chats. A link copied elsewhere also works from the **Server** menu's **Add
 Server from Copied Pairing Link…** (on Windows and Linux, press Alt to show
 the menu bar).
 
-**Let your server use this computer.** When the desktop pairs with a code for
-everything (the server's owner), it asks once: **Let <server> use this
-computer?** with **Allow** or **Not now**. Allow lets the server's bots see and
-use the apps on this computer's screen, and run the MCP servers you keep for
-it, while the app is open. Folders and the terminal are added in **Settings →
-Servers**, where each server of yours has a **Share this computer** switch and
+**Let your server use this computer** (Windows x64, macOS 13 or later, Linux).
+When the desktop is paired with a code for everything (the server's owner), one
+switch, **Let <server>'s bots use this computer**, lets the server's bots see
+and use the apps on this computer's screen, and run the MCP servers you keep
+for it, while the app is open. It is in the add form (**Connect to another computer**),
+on the server's row in **Settings → This app → Your computers**, on its card in
+**Settings → Devices**, and in the Screen panel on the server's own page (which
+asks once more in a native window, since that page comes from the server). On
+a Mac, macOS asks for Accessibility and Screen Recording the first time; on
+Windows there is nothing more. Folders and the terminal are added with
 **Choose what it can use**; the switch turns it off at once, and the menu bar's
-OpenMausBot item pauses it with your Clouds. The server needs nothing turned on:
+or tray's MausBot item pauses it with your Clouds. See
+`apps/docs/content/docs/self-hosting/this-computer.mdx`. The server needs nothing turned on:
 it takes a computer from its owner's pairings only, and a phone code or another
 person's pairing is never asked. Set `features.sharedComputers` to `false` in the
 server's config to turn this off, or to `true` to let every paired session lend
-its computer. Nothing is shared without that Allow, unless you make the server
-your bots' home (below). In **Settings → Servers → Computer
+its computer. Nothing is shared until you turn that switch on, unless you make the server
+your bots' home (below). In **Settings → This app → Your computers → Computer
 access**, choose read-only folders and optionally allow edits. Unrestricted
 terminal and screen/app control are separate opt-ins, confirmed in a native
 dialog. They can access information outside the selected folders. Share only
@@ -799,8 +1135,11 @@ computer stops for good, the rest goes, both sides are checked, and the server
 switches on what was on here, so no routine ever runs twice. The account area
 says how it goes, and after a day of failing it says the move needs you, with
 Try again. Afterwards the server is what the window opens, and this computer
-works for it by itself as it does for My Cloud: no access dialog, only the
-menu bar's item with Pause.
+works for it by itself as it does for My Cloud: no access dialog, only Pause.
+**Pause** is in the menu bar's or tray's MausBot item, and under the server's row
+in **Settings → This app → Your computers**; it stops every server and Cloud
+until you resume. **Resume** pressed on the server's own page asks first in a
+native window.
 
 Until then, a bot that asks for a teammate living in your other place says where
 that teammate lives and how to bring them together, instead of only that it
@@ -812,6 +1151,28 @@ admin, and its sign-in list names no members and no other admin (Settings →
 People). A server other people sign in to keeps the explicit **Share this
 computer?** flow above, and its bots stay where they are. Both sides need this
 release: an older server says to update it first.
+
+**Linking the server with your other places.** The desktop app links a server
+that is yours alone beside My Cloud instead of moving bots
+([multi-device.md](multi-device.md)): their bots stay where they are
+and hand each other work, and the server links My Cloud itself so that works
+with your computer closed. The server needs this release (its
+`/.well-known/openmausbot/environment` says `capabilities.botLink` 3, and
+`botLinkDial` and `botLinkCommands`); an older one is listed but not linked,
+and Settings says **Update {server}**. The server needs no setting of its own.
+
+Work that arrives at the server from My Cloud runs confined there (no shell,
+computer use or own MCP servers; writes only in that work's own folder) until
+you turn on **Let My Cloud run commands on {server}** in the app's Settings →
+Plan & billing, in Advanced mode. The app asks first, in that row. The choice
+is kept on the server, in `bot-link-commands.json` in its data folder, and is
+read and changed only through `GET` and `PUT /api/bot-link/commands`, which
+answer the server's owner signed in from their own app or browser and refuse
+everything else: a guest's or a share link's sign-in, a Bot API key, a
+script's token, a link's own sign-in, a one-time pairing, a program on the
+server itself (an SSH tunnel's caller is one), and the owner too while someone
+else can sign in there. Work from your computer runs at the bot's own level,
+as it does today: your computer already holds the owner's sign-in there.
 
 To move by hand instead, export a backup from this computer in **Settings →
 Import & export → Export backup**, then import it on the server in **Settings → Import & export
@@ -857,8 +1218,10 @@ event stream, because `EventSource` cannot set headers:
 
 `GET /.well-known/openmausbot/environment` is public and tells a client what
 it is talking to: a stable `environmentId`, the label, the version and
-capabilities. Saved connections check the id so a reused address that now
-points at a different server is refused loudly.
+capabilities. A caller not signed in gets no host name (an unnamed server's
+label is "") and no operating system (`platform`). Saved connections check
+the id so a reused address that now points at a different server is refused
+loudly.
 
 An SSH tunnel still works, and is the right answer when the server has no
 address of its own:
@@ -945,27 +1308,33 @@ With `service` on a self-hosted server:
   the server refuses one anyway, `serve` says why and keeps running. Not in
   a terminal (a service), it prints no code and points at email sign-in.
 - `openmausbot pair` and `openmausbot devices`, run later from another
-  terminal, are refused like any other admin change and say so. Pair from
-  the server's Settings while signed in as an admin, or let people sign
-  in with their email (`openmausbot access add you@example.com`, which edits
-  the sign-in list on disk).
+  terminal, are refused like any other admin change and say so. Give them an
+  admin's token (`openmausbot pair --token-file FILE`), pair from the
+  server's Settings while signed in as an admin, or let people sign in with
+  their email (`openmausbot access add you@example.com`, which edits the
+  sign-in list on disk).
 - A browser on an SSH tunnel gets the sign-in page instead of the app.
 - The MCP server script works with `OPENMAUSBOT_TOKEN` set to a paired session.
+- It closes the server's routes to a bot's shell, not its files. Without the
+  bots' sandbox ([bot-box.md](bot-box.md)) that shell runs as the server's own
+  user, so it can still read the settings and add a sign-in of its own.
 
-**What `service` does not close yet.** Any bot's shell can still do
-everything the Slack worker does, and on a shared workspace that is a real
-gap: it can post into any bot's thread through the guarded route, including
-an existing Full-access thread (`expectedApprovalMode: "full"`), and while
-shared Full access is on it can open new Full-access threads. Either way the
-work runs with Full access and no card, so a user who can talk to a bot
-can get Full access through it. It can also stop a request and decline a
-card. It cannot approve a card, change settings, keys, people or sessions,
-or loosen a bot's permissions. The planned fix is a relay token that only
-the Slack worker holds, so these routes stop answering session-less loopback
-at all; until then, turn shared Full access on only where every user may
-have Full access. Files the server's user owns (`config.json`, the engine's
-environment) are also still readable from a bot's shell; that needs a
-second user for engines, a separate change.
+**Slack worker relay token.** The worker's five mutation routes (POST
+`/api/bots/:id/tasks`, POST `/api/bots/:id/messages/guarded`, POST
+`/api/bots/:id/requests/:id/interrupt`, DELETE `/api/bots/:id/queue/:id`,
+POST `/api/threads/:id/respond`) stay open to any session-less loopback
+caller under `service` until `OMB_SLACK_RELAY_TOKEN` is set. Set it to a
+value only the worker holds, then update the worker to send that value in
+the `x-openmausbot-relay-token` header — **the header must be sent before
+the server enables the variable**, otherwise those calls start answering
+403. The server reads the variable once at start-up and removes it from
+its own environment afterwards, so engines it starts do not inherit it.
+With no token set, nothing changes. Read-only `SERVICE_ALLOW` routes and
+`/api/internal/*` are unaffected by the token, as are real sessions
+(pairing, email sign-in), owner trust and the desktop app. Files the
+server's user owns (`config.json`, the engine's environment) are still
+readable from a bot's shell; that needs a second user for engines, a
+separate change.
 
 ## Sign in with your email
 
@@ -1083,11 +1452,13 @@ their messages, images, exports, reactions, cards, sends, routines, runs and
 attachments exactly as it answers an id that does not exist (404), and leaves
 the bot out of the bot list, search results, routines, webhooks, the team map
 and the live event stream. Every bot a user is sent, by any route, comes
-without its audience list or the ids of teammates they cannot see. When an
-admin changes a bot's audience, every user's open app reconnects and
-reloads exactly what that person may now see (a user who was away and
-resumes from an older point gets the same fresh load); admins' apps are left
-alone.
+without its audience list or the ids of teammates they cannot see. When a
+bot's audience changes, the open apps of everyone it changes something for
+reconnect and reload exactly what that person may now see: whoever gains or
+loses the bot or a room with it, or may do something else with it. Everyone
+else's app stays connected and keeps what it shows; when the server cannot
+tell, every user's app reloads. A user who was away and resumes from an older
+point gets the same fresh load, and admins' apps are left alone.
 
 - **Rooms.** A room is one shared transcript, so its bots must be visible
   to the same people: creating a room, adding a bot to one, or scheduling a
@@ -1144,16 +1515,30 @@ When someone opens the app, the server downloads the project's public announceme
 (`raw.githubusercontent.com`, at most once an hour, a plain GET with nothing of yours in it) and its pages may show one of
 its cards in the corner: product news, a tip, or a sponsor's offer, each once per person
 ([docs/announcements.md](announcements.md)). Set `OMB_DISABLE_ANNOUNCEMENTS=1` in the server's environment to never
-download it and never show those cards.
+download it and never show those cards. The same ask reads `announcements/prompts.json`, the project's switch for
+MausBot Cloud's upgrade prompts; those are only ever shown on MausBot Cloud and in the desktop app, never on a server of
+your own, and `OMB_UPGRADE_PROMPTS=off` turns them off outright.
 
 ## Attachment storage
 
 Files people attach, and pictures a bot shows inline, live in the
-`attachments` folder of the data directory. Nothing there is deleted, since
-old messages still point at it, so the server stops taking new files once the
-folder holds 512 MB. A team fills that sooner: set
-`OMB_ATTACHMENTS_MAX_BYTES` in the server's environment and restart, for
-example `OMB_ATTACHMENTS_MAX_BYTES=4294967296` for 4 GB.
+`attachments` folder of the data directory. The default limit on a self-hosted
+server is 4 GiB. If an upload would exceed the limit, the server refuses it
+and keeps the files that older messages reference.
+
+To change the limit, set `OMB_ATTACHMENTS_MAX_BYTES` in the server's
+environment to a positive whole number of bytes and restart the server.
+For example, `OMB_ATTACHMENTS_MAX_BYTES=8589934592` sets an 8 GiB limit.
+Leave disk space for the message database and other files on the same volume.
+Settings includes retained originals in storage usage, but they do not count
+toward the upload limit. Lowering the limit does not free disk space.
+
+The owner or an admin can also choose a limit, from 1 GB to 64 GB, under
+Settings → Data → Storage → Attachment storage limit. It applies to the next
+upload without a restart and is saved in `config.json` as
+`attachmentsMaxBytes` (a whole number from 268435456 to 1099511627776 bytes, or 256 MiB to 1 TiB). When
+`OMB_ATTACHMENTS_MAX_BYTES` is set it wins, and the picker shows that value
+without letting it change.
 
 One file can be up to 100 MB, whether a person sends it or a bot attaches it;
 that setting does not change it. It matches Cloudflare's upload ceiling, so a
@@ -1200,6 +1585,13 @@ using Tailscale Serve. Viewer requests require an admin session. Logging out
 or revoking that session closes open viewers. Client-only pairing does not
 grant desktop control.
 
+Managed VPS desktops stop after 480 idle minutes by default. Set
+`vpsIdle.timeoutMinutes` in `config.json` to a whole number from 5 to 1440.
+Private desktops have their own `localVm.idleTimeoutMinutes` setting. With
+`localVm.mode: "per-bot"`, a bot's own `localVm.keepDesktopRunning: true`
+keeps its desktop up through idle; it still counts toward `localVm.maxInstances`
+and the setting is cleared when the bot is deleted.
+
 An open Local VM viewer keeps that VM's idle timer active. Remote VPS viewers
 share a tunnel; it closes 30 seconds after the last viewer leaves, allowing
 reconnects during that interval. **Hand control back**, closing the panel or
@@ -1218,7 +1610,7 @@ For the proxy boundary and offline regression checks, see the
 ## Using it from your phone
 
 Signed in on a hosted server as an admin (with a pairing code or your
-email)? Settings → Remote access → **Pair a phone or another computer**
+email)? Settings → Devices → **Add a device**
 creates a one-time code with a QR right in the browser, and lists every
 paired device with a sign-out button. Nobody needs the command line.
 
@@ -1263,6 +1655,8 @@ engine reports none), and who asked: the email a person signed in with, the
 device label otherwise, a routine, another bot, or this computer. No message
 text is stored. **Settings → Usage → History** shows a period grouped by bot,
 model, person, day or engine, and **Export CSV** downloads one line per turn.
+From 0.1.218, a server that runs bots for customers through the SDK
+also shows [what each customer costs](platform-admin.md#what-each-customer-costs-you).
 Owners can read the same over the API:
 
 ```sh
@@ -1292,19 +1686,24 @@ the day or month rolls over, and cuts nothing off mid-turn.
 
 When a turn ends on a usage limit (a subscription's 5-hour or weekly limit,
 one model's own weekly window, a model's extra usage credits), the bot carries
-on by itself with another AI the person has set up until that limit resets,
-and the person hears it once for that stretch of the limit, as a notification:
-"Codex reached its limit until 14:00, so Kai is using Claude meanwhile." With
-no AI to carry on, it says the bot waits instead. Nobody is asked.
+on by itself with a backup the person chose until that limit resets, and the
+person hears it once for that stretch of the limit, as a notification: "Codex
+reached its limit until 14:00, so Kai is using Claude meanwhile." With no
+chosen backup that can carry on, the bot waits for the reset and the
+notification says so ("…no backup you chose can take over"); no other AI is
+picked for it. Nobody is asked.
 
-- **Which AI.** For one model's own limit, the same AI's default model first;
-  then the backups chosen for the bot or in Automatic recovery; then the AI a
-  new bot would get. Only an AI that can run a turn now (installed, signed in,
+- **Which AI.** The backups chosen for the bot or in Automatic recovery, in
+  that order; for one model's own limit or its credits, the same AI's default
+  model after them.
+  Only an AI that can run a turn now (installed, signed in,
   allowed by your organisation, not limited itself) with the tools and the
   working folder the current one has, and one the conversation's approval level
   can move to without asking (Auto-accept edits stays on an AI that has it).
   Never another sign-in to the same subscription, which would rotate accounts
-  around the provider's limit; a pay-per-use API key on the same AI is fine.
+  around the provider's limit; a pay-per-use API key on the same AI is fine,
+  either as the backup or as the AI that hit its limit (a key's spend limit
+  can then fall back to a subscription sign-in).
 - **What moves.** The person's message that met the limit is sent again on that
   AI, in that conversation alone; the bot's own model and its other
   conversations stay where they are. While the limit lasts, every new turn and
@@ -1356,7 +1755,7 @@ unless its status still says signed out.
 
 A saved default model (Settings, `openmausbot setup`, or the New Bot
 defaults) always wins. Without one, new bots get the first engine that can
-run, in this order: a Claude account, a ChatGPT plan, Gemini, Grok, then the
+run, in this order: a Claude account, a ChatGPT plan, Gemini, Grok (Grok Build or an xAI key), then the
 rest in the order of `instances`; OpenCode running only Zen's free no-login
 models comes last.
 
@@ -1411,8 +1810,11 @@ answers one. The safety floor is a short never-list that neither can answer:
 a recursive delete of the filesystem root, of the home directory or of a
 top-level system directory (`rm -rf /`, `rm -rf ~`, `rm -rf /etc`);
 formatting or overwriting a disk (`mkfs` on a device, `diskutil eraseDisk`,
-`dd of=/dev/sda`, a redirection into a disk device); and a fork bomb. Making
-a filesystem in an image file or on a loop device is not on it.
+`dd of=/dev/sda`, a redirection into a disk device); a fork bomb; and
+executing a downloaded script directly (`curl … | sh`, `wget -qO- … | bash`,
+`sh <(curl …)`, `irm … | iex`). Making a filesystem in an image file or on a
+loop device, or downloading a script to a file before inspecting it, is not on
+it.
 
 It is off unless you switch it on: set `safetyFloor.enabled` to `true` in
 `config.json` (or through `PUT /api/config`), or start the server with
@@ -1520,16 +1922,40 @@ tokens but no price, so the server books an **estimate** from a built-in list
 of vendor list prices (`server/model-prices.ts`, each entry with its source
 and the date it was read) and marks the row `costSource: "estimated"`. A model
 that is not in the list is unpriced and not counted; Usage says how many
-turns that was. Estimates use each vendor's standard short-context rate, so
-long prompts, cache writes and priority tiers cost more than estimated.
+turns that was, and the limit's card says it for this month. Estimates use
+each vendor's standard short-context rate, so long prompts, cache writes and
+priority tiers cost more than estimated.
+DeepSeek estimates use the standard peak rate, and DeepSeek charges half that
+rate off-peak. The DeepSeek Harness (`dsh`) ACP prompt result carries no usage.
+MausBot reads the tokens for each model call, including subagent calls, from
+dsh's session logs. To estimate the turn's cost, it looks up the model name
+after the provider, with any trailing tag removed. Only the names DeepSeek's
+own price page lists are priced; the same model through another provider
+(Ollama Cloud, CommandCode) is billed by that provider and stays unpriced.
 
 With the `billing` entitlement, **Sell prices** takes your own price per
 million tokens by model id, `driver/model`, or `default`, and History and the
-CSV export gain a **billable** column next to the provider's cost. For an
-engine that reports no cost, a price you set for that exact model also
-replaces the list price in its estimate; `default` is used only for models
-the list does not know. Both are plain settings in `config.json` (`budgets`,
-`billing`) and through `PUT /api/config`.
+CSV export gain a **billable** column next to the provider's cost. In the CSV
+that column is always called `billable_usd`, so that imports keep working; the
+last column, `billable_currency`, says which currency it is in. For an
+engine that reports no cost, the cost stays the estimate from the vendor's
+list price, so you can compare what you pay with what you charge. A price you
+set for a model at or below its list price counts as the cost instead, because
+nobody charges less than they pay: use it for a negotiated rate, or `0` for a
+model on your own server. If only its input or only its output rate is below
+the list, the list price counts. For a model the list does not know, your
+price for it, or `default`, is the cost. Both are plain settings in
+`config.json` (`budgets`, `billing`) and through `PUT /api/config`.
+`billing.currency` is a three-letter code such as `INR`; without it, your
+prices are in US dollars.
+
+Costs, the spend limit and the usage caps are in US dollars. So sell prices
+in another currency only fill the billable column: estimates keep to the list
+prices, and a model that is not in the list is unpriced and not counted. If
+you use such a model, set a [token cap](usage-caps.md) as well. The same goes
+for a `billing.currency` in `config.json` that is no such code, also a blank
+one or `null`: Settings asks for the currency, and until you save one the
+usage API and the CSV report it as `XXX`, the code for no currency.
 
 ## A bot that also runs outside the server
 
@@ -1637,6 +2063,57 @@ the bot then answered. With the loop guard on, set `loopGuard.correctiveRounds`
 that many times first; the turn counts as done only if the tools it runs after
 that succeed. A tool call that was denied is never sent back.
 
+## Tool calls in one turn
+
+A bot on an API model (xAI, Mistral, Groq, Greenference, ModelGo, Cerebras,
+Meta, MiniMax or an OpenAI-compatible endpoint) may make at most 200 tool calls
+in one turn. A turn that reaches the limit stops with "Stopped after 200 tool
+calls without a final answer", and work nobody is watching continues from where
+it stopped, as for any spent budget.
+
+Set `maxTurnToolCalls` in `config.json` to change it, from 10 to 1000:
+
+```json
+{ "maxTurnToolCalls": 60 }
+```
+
+A number outside that range is held to the nearest end, and anything that is
+not a number leaves the default of 200; either way the server logs one line
+saying so. The setting is read at the start of each turn, so a change applies
+from the next turn without a restart. The person can also ask a bot to change
+it (the bot's settings tool calls it `bots.maxTurnToolCalls`); there is no row
+for it in Settings. Engines that run their own agent (Claude Code, Codex, Pi,
+Muse Code and the ACP agents) keep their own limits, which this does not change.
+
+## Lead bots and teammates' skills
+
+A lead bot (Chief of Staff) can turn its teammates' skills on or off in one
+call. Set `teammateSkills` in `config.json` to decide how:
+
+- `"apply"` (the default): the change applies as the lead bot's approval level
+  allows, as for its own skills. In a room it always waits on a card.
+- `"ask"`: every such change waits on an approval card for the person, in a
+  chat or a room, at every approval level, Full access included.
+- `"off"`: the lead bot is refused with "Changing other bots' skills is turned
+  off on this server", which it passes on, and is not offered the action. The
+  person still changes any bot's skills in that bot's settings.
+
+```json
+{ "teammateSkills": "ask" }
+```
+
+Any other value leaves `"apply"`, with one line in the log. The refusal and
+the card apply from the lead bot's next call, without a restart; the lead bot's
+list of tools drops the action from its next conversation or engine restart.
+Approved skills from the shared Skills Library follow the same setting one at
+a time: a lead bot can turn one on or off for a teammate who has it assigned
+or opted out, without replacing the rest of the teammate's assignments. A
+later change by the person in that bot's Skills settings takes precedence.
+In Advanced mode, the owner or an admin also finds it as "Lead bot can change
+teammates' skills" under Settings → You and your bots → Limits, and can ask a
+bot to change it (`bots.teammateSkills`). On a Team Cloud the same team admin
+rules apply as for every other server setting.
+
 ## A turn that goes silent
 
 The server stops a turn that has sent it nothing for 20 minutes
@@ -1695,7 +2172,13 @@ routine's run row, or in the Chief's "Problems to look at" chat.
 | `OMB_CHIEF_INCIDENT_TURNS_PER_HOUR` | `6` | The turns a Chief of Staff is started for problems in an hour, across all the chats it hears about. Past that, the Chief is not started: you are notified of each such problem, and one line in its "Problems to look at" chat counts them, names the first five chats they came from and links the newest. From `1`. |
 | `OMB_STARTUP_ROUTINE_GAP_MS` | `1800000` (30 minutes) | On a server not started by the desktop app, how soon after the start that last ran them routines set to "Also run when OpenMausBot starts" may run again. A start within that time leaves one row per routine: "Not run at 4 starts because OpenMausBot started again soon after the start that last ran it". `0` runs them at every start. |
 | `OMB_ROUTINE_RESTART_STAGGER_MS` | `30000` (30 seconds) | The time between the runs a restart cut off as each starts again, so they do not all start at once. From `0`. |
-| `OMB_BURST_PART_MAX_RESTARTS` | `2` | The times a burst's part, or its merge, starts again after a restart cut it off. Past that the part fails with "Not started again: OpenMausBot restarted while this part ran 3 times.", and the parts are posted as they came instead of merged. From `0`. |
+| `OMB_BURST_PART_MAX_RESTARTS` | `2` | The times a swarm's part, or its merge, starts again after a restart cut it off. Past that the part fails with "Not started again: OpenMausBot restarted while this part ran 3 times.", and the parts are posted as they came instead of merged. From `0`. |
+| `OMB_ROUTINE_RUN_LIMIT_HOURS` | `3` | The hours of work a routine run may do when its routine sets no limit of its own. From `1` to `24`. |
+| `OMB_ROUTINE_GOAL_RUN_LIMIT_HOURS` | `12` | The same for a room goal's run, which stays running across every member's turn. From `1` to `24`. |
+
+A run stops when it has worked for its limit, and names it: "Stopped: this run
+ran longer than the 3-hour limit". A routine that sets a limit of its own keeps
+it, whatever the server's environment says.
 
 A routine every minute (`* * * * *`) is still accepted and is spaced out the
 same way. Identical failures are told to you and to the Chief once: two
@@ -1722,6 +2205,7 @@ its thread (and a routine's run row) gets one line saying which:
 | `OMB_UNATTENDED_TURN_MAX_DENIALS` | `5` | The permission requests of one such turn that may be denied or go unanswered (each unanswered one waits 15 minutes first). One a person denies is not counted. |
 | `loopGuard.unattendedStopAt`, or `OMB_LOOP_GUARD_UNATTENDED_STOP_AT` | `20` | The times in a row one shell command may fail the same way. For such a turn the loop guard (see "A bot stuck on a failing command") is on whatever `loopGuard.enabled` says, with its note at `loopGuard.steerAt` and its stop here, or at `loopGuard.stopAt` if that is lower. `2`-`1000`. |
 | `OMB_HANDOFF_MAX_FAILURES` | `5` | For work nobody is waiting on: work one request handed to other bots that may fail in a row, with none completing between. At that many the request is stopped with a line naming the last failure. |
+| `OMB_HANDOFF_DECIDE_WAIT_MS` | `1800000` (30 minutes) | Below Full access: how long a question a bot handed work on is to decide waits for its answer before it goes to the person. Whole milliseconds from `1`. |
 | `OMB_HANDOFF_MAX_TURNS` | `300` | For work nobody is waiting on: the turns one request may hand out in all, across every bot it hands work to. Nothing renews it. Past it no more work is handed out, and the bot that asked still gets one turn to wrap up what came back. |
 
 The three `OMB_UNATTENDED_TURN_*` settings and
@@ -1754,11 +2238,19 @@ is paused, so <bot> takes no new work. Resume every bot from any bot's menu in
 the sidebar." A message to a bot is refused with the same line. Resuming leaves
 a bot or department that was paused by itself paused.
 
-From a terminal on the server, to stop spending at once (an admin route like
-any other: see "Loopback trust: owner or service"):
+From a terminal, to stop spending at once:
 
 ```sh
-curl -X POST http://127.0.0.1:8799/api/paused \
+openmausbot bots pause --all      # openmausbot bots resume --all undoes it
+openmausbot stop --all            # or only stop the work running now, pausing nothing
+```
+
+Both are admin requests, so they need you signed in (`openmausbot login`),
+except on a server you started with `openmausbot serve` whose loopback trust is
+`owner` (see "Loopback trust: owner or service"). With a token instead:
+
+```sh
+curl -X POST http://127.0.0.1:8799/api/paused -H "Authorization: Bearer $(cat ~/omb-admin.token)" \
   -H 'content-type: application/json' -d '{"kind":"all","paused":true}'
 ```
 
@@ -1777,7 +2269,7 @@ every release instead.
 
 A server installed with the [installer](deploy-vps.md#quick-start-one-command-on-your-own-domain)
 updates with `sudo /opt/openmausbot/update.sh`, which the installer puts there.
-Its admins can also press **Update server** in **Settings → Updates**, which runs
+Its admins can also press **Update server** under **Updates** on the server's own page in Settings (the first one, named after the server), which runs
 that same script on the server; a Docker checkout gets the button with
 `sudo deploy/update-runner.sh --install`. Until the bots' sandbox is on for
 self-hosted servers, a bot can ask for the same update, so the runner allows only
@@ -1800,9 +2292,9 @@ is newer than the one it reports), and asks before it puts back data from an
 update an earlier run left unfinished.
 [Every step, the rollback and the exit codes](deploy-vps.md#update).
 
-For the npm service there is no one-command updater yet:
-[do the same steps by hand](deploy-vps.md#paths-a-and-c-npm-with-the-service-above-the-same-steps-by-hand),
-as the service user while the server is stopped. For a foreground invocation,
+For the [fixed-prefix Linux npm service](deploy-vps.md#paths-a-and-c-npm-with-the-service-above),
+run `sudo ./deploy/update-npm.sh` from a trusted checkout on the server. The
+[manual steps](deploy-vps.md#manual-update) cover custom units. For a foreground invocation,
 `npx --yes openmausbot@X.Y.Z serve --tunnel` selects a particular published
 release; replace `X.Y.Z` with that version.
 
@@ -1822,3 +2314,77 @@ engine credentials, browser state, and external workspaces. For Docker, the
 whole `/data` volume includes the CLI homes. See the
 [backup and restore instructions](deploy-vps.md#back-up) for the exact scope
 and stop/start commands.
+
+The supported way back after an update is that copy, together with the old
+version: `update.sh --rollback` on Docker and Podman, or restore the copy and
+start the old version. Do not start the older version on data the newer one
+has already written. An older version may not read it. If the server refuses
+and says the data "was written by a newer OpenMausBot", nothing was changed:
+install the version the message names, or restore the copy from before the
+update.
+
+### The doctor: checking and repairing the data
+
+The doctor checks a server's data folder and repairs what can be repaired
+without losing anything. It runs by itself on the first start of each new
+version, before the server reads its data. It writes one log line for each
+thing it found, and adds a short `doctor` summary to `/api/health` (as seen by
+the owner): the names of the checks it fixed and of those left for you, never a
+path. When the new version fails its health check, `update.sh` runs that
+version's doctor with `--fix`. If the doctor repairs something, the update
+starts the new version once more; otherwise it rolls back as before.
+
+You can run it yourself, as the server's user:
+
+```sh
+openmausbot doctor --data                 # check and report; changes nothing
+openmausbot doctor --data --fix           # also apply the safe repairs (stop the server first)
+openmausbot doctor --data --json          # the report as JSON
+docker compose exec omb openmausbot doctor --data   # Docker
+```
+
+`--data-dir DIR` points it at another folder. It exits 0 when everything is
+fine (after `--fix`, fine now) and 8 when a problem is left. `--fix` changes
+nothing when it runs as a user other than the data folder's owner (Linux and
+macOS).
+
+| Check | Looks at | Repaired by `--fix` |
+|---|---|---|
+| Data format | `data-format.json` | Never. Data from a newer version stops every repair: install that version, or roll back. |
+| Data folder lease | `openmausbot-server.lease` | A lease a dead process on this machine left is retired. A live server means nothing is changed. |
+| Folders | the data folder, `events`, `native` | Missing folders are made. |
+| Bots and rooms | `bots.json`, `groups.json` | A damaged file (not a whole list) is put back from the whole temp file of a save that was cut short. With no such copy, a copy of the damaged file is kept and you are told how to restore it. A file this user cannot read at all is reported as not checked and left alone. |
+| Unfinished saves | `<file>.<pid>.<id>.tmp` at the top of the data folder | Moved into the backup. |
+| Engine-run records | `engine-runs/` | Records with neither a server nor a process to stop are moved into the backup. |
+| Messages database | `messages.db` | SQLite's `quick_check`. A write-ahead log over 64 MB is folded back into the database. A damaged database is reported, never rewritten. One that cannot be opened (permissions, another program's lock) is reported as not checked, not as damaged. |
+| Private files | `config.json`, `sessions.json`, `bots.json`, `messages.db`, … | Made owner-only (0600). On Windows run `openmausbot doctor --data` explicitly to inspect read grants. With `--fix`, the owner, current account, SYSTEM and local administrators retain access and deny rules are preserved. Startup skips Windows ACL checks. |
+| Settings file | `config.json` | Never: it tells you `openmausbot config restore latest` when dated copies exist. |
+| Conversations database | `registry-stop.json` | Never by `--fix`. When a start stopped because the conversations database is missing, damaged or an older copy, the check says why and names the choices that can work; you pick one (below). |
+
+**When a start stops and asks for a choice.** A server whose conversations live in `registry.db` stops, with one
+line at the end of its log, rather than start without them. The line either says nothing is wrong with your data and
+to start again (the database was in use, the folder could not be written, or the disk was full; exit code 74), or it
+names the choices that can work for this folder (exit code 78, which the service unit does not restart). With the
+server stopped, run the one you choose:
+
+```sh
+openmausbot doctor --data --recover registry-keep-rows
+```
+
+It applies that one choice and nothing else, and only against the stop it answers. Whatever it replaces is moved
+aside in the data folder as `<name>.aside-<time>`, never deleted, and never tidied away by the server: remove those
+files yourself once you are sure. Then start the server. A choice can be undone: when the database is missing and an
+earlier choice moved one aside, the line offers `registry-put-back`, which puts it back. An error nobody expected is
+tried again twice; if it comes back a third time in a row the server stops with code 78 and a line that says so.
+
+Before changing anything, a repair copies it into
+`<data>/doctor-backups/<time>/`, with a `manifest.json` that lists what changed
+(for a file mode, the old mode). When a new run copies something, earlier runs
+go: any beyond the ten newest, and, oldest first, as many as it takes to bring
+the earlier runs together under 2 GB. A run that kept a copy of `bots.json` or
+`groups.json` stays for at least 30 days either way. The copies stay on that
+computer and are not part of a workspace backup.
+
+As a server starts, the doctor reads `messages.db` through and copies it before
+a checkpoint only while it and its write-ahead log come to 256 MB or less, so an update never waits on a large database;
+`openmausbot doctor --data` does both at any size.

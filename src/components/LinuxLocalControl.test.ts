@@ -38,6 +38,26 @@ describe("Linux local control on Omarchy", () => {
     expect(markup).not.toContain("Unavailable on Wayland");
   });
 
+  it("says to update the plugin and does not ask to reload Hyprland when that load would crash it", () => {
+    fixture.localComputer = {
+      available: false,
+      support: "unsupported",
+      enabled: false,
+      status: "unavailable",
+      reasonCode: "linux-hyprland-plugin-abi",
+      compositor: "hyprland",
+    } as DesktopCapabilities["localComputer"];
+    const markup = renderToStaticMarkup(createElement(LinuxLocalControl));
+    expect(markup).toContain("data-linux-hyprland-plugin-abi");
+    expect(markup).toContain("Update plugin");
+    expect(markup).toContain("still calls CWindow::getPID()");
+    expect(markup).toContain("crashes Hyprland 0.57");
+    expect(markup).toContain("cannot run without that plugin");
+    expect(markup).toContain("Try again");
+    expect(markup).not.toContain("reload Hyprland");
+    expect(markup).not.toContain("Enable local control (Beta)");
+  });
+
   it("describes Omarchy's own seat once ready, without the GNOME foreground prompt", () => {
     fixture.localComputer = {
       available: true,
@@ -47,12 +67,23 @@ describe("Linux local control on Omarchy", () => {
       compositor: "hyprland",
       driverPath: "/usr/bin/cua-driver",
       driverSource: "system-package",
-      driverVersion: "0.41.3",
+      driverVersion: "0.63.3",
     } as DesktopCapabilities["localComputer"];
     const markup = renderToStaticMarkup(createElement(LinuxLocalControl));
     expect(markup).toContain("own seat inside Hyprland");
-    expect(markup).toContain("/usr/bin/cua-driver · 0.41.3");
+    expect(markup).toContain("/usr/bin/cua-driver · 0.63.3");
     expect(markup).not.toContain("GNOME may also ask");
+  });
+
+  it("shows nothing on a page served by another server, whose bots can't use this desktop", () => {
+    fixture.localComputer = {
+      available: false,
+      support: "unsupported",
+      enabled: false,
+      status: "unavailable",
+      reasonCode: "remote-server",
+    } as DesktopCapabilities["localComputer"];
+    expect(renderToStaticMarkup(createElement(LinuxLocalControl))).toBe("");
   });
 
   it("keeps the Wayland safety block on other desktops", () => {
@@ -65,7 +96,25 @@ describe("Linux local control on Omarchy", () => {
     } as DesktopCapabilities["localComputer"];
     const markup = renderToStaticMarkup(createElement(LinuxLocalControl));
     expect(markup).toContain("Unavailable on Wayland");
+    expect(markup).toContain("Ubuntu on Xorg");
     expect(markup).not.toContain("cua-hyprland-plugin");
+    expect(markup).not.toContain("Try again");
+  });
+
+  it("points Fedora and other non-Ubuntu Wayland desktops to an Xorg session or a cloud desktop", () => {
+    fixture.localComputer = {
+      available: false,
+      support: "unsupported",
+      enabled: false,
+      status: "unavailable",
+      reasonCode: "linux-wayland-seat-safety-blocked",
+      ubuntuDesktop: false,
+    } as DesktopCapabilities["localComputer"];
+    const markup = renderToStaticMarkup(createElement(LinuxLocalControl));
+    expect(markup).toContain("Unavailable on Wayland");
+    expect(markup).toContain("such as Fedora");
+    expect(markup).toContain("Cloud desktop");
+    expect(markup).not.toContain("Ubuntu on Xorg");
     expect(markup).not.toContain("Try again");
   });
 });

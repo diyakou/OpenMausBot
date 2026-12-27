@@ -1,13 +1,15 @@
 import { useState, type FormEvent } from "react";
+import { useStoreDispatch } from "@/state/store-select";
 import { ExternalLink, KeyRound, Loader2, LockKeyhole, RefreshCw, X } from "lucide-react";
 
 import { CUSTOM_SECRET_TARGET, credentialResumeOutcome, credentialSaveRequest, desktopCredentialSlot, isConfigCredentialTarget, isProviderCredentialTarget } from "../../shared/credential-request";
 import { credentialProvider } from "@/lib/analytics-allowlist";
+import { safeHttpUrl } from "@/lib/app-links";
 import { cn } from "@/lib/cn";
 import { activeLocale, t } from "@/lib/i18n";
 import { keySaved, keySaveFailure, savedKeyResult } from "@/lib/product-events";
-import { api, useStore, type Bot, type ConfigStatus, type Message } from "@/state/store";
-import { ASK_FIELD, askPrimary, ASK_QUIET_BUTTON, AskCard, AskSettledLine, returnFocusToComposer } from "./AskCard";
+import { api, type Bot, type ConfigStatus, type Message } from "@/state/store";
+import { ASK_FIELD, useAskPrimary, ASK_QUIET_BUTTON, AskCard, AskSettledLine, returnFocusToComposer } from "./AskCard";
 import { EmailConnectForm, type EmailConnectRefusal } from "./EmailCard";
 import { EmailOutgoingRequestForm, EmailRequestSettled } from "./EmailRequestCard";
 import type { EmailConnectRequest, EmailOutgoingFields } from "../../shared/email";
@@ -23,20 +25,22 @@ export function SecretRequestCard({
   color,
   threadId,
   message,
+  onSettled,
 }: {
   botId: string;
   botName?: string;
   color?: Bot["color"];
   threadId: string;
   message: Message;
+  onSettled?: () => void;
 }) {
-  const { dispatch } = useStore();
+  const dispatch = useStoreDispatch();
   const secret = message.secret!;
   const localize = activeLocale() !== "en";
   const greenference = localize && secret.target === "greenferenceApiKey";
   const modelgo = localize && secret.target === "modelgoApiKey";
   const gemini = localize && secret.target === "geminiTtsKey";
-  const label = greenference ? t("keys.greenference.label") : modelgo ? t("keys.modelgo.label") : gemini ? t("keys.label.geminiTts") : secret.label;
+  const label = greenference ? t("keys.greenference.label") : modelgo ? t("keys.modelgo.label") : gemini ? t("keys.label.gemini") : secret.label;
   const placeholder = greenference ? t("keys.greenference.placeholder") : modelgo ? t("keys.modelgo.placeholder") : gemini ? t("voice.gemini.keyPlaceholder") : secret.placeholder;
   const parts = secret.descriptionParts;
   const suppliedDescription = localize && parts
@@ -44,12 +48,14 @@ export function SecretRequestCard({
     : secret.description;
   const [value, setValue] = useState("");
   const [saving, setSaving] = useState(false);
+  const primary = useAskPrimary(color);
   const [savedLocally, setSavedLocally] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
   const email = secret.delivery === "email";
   const endpoint = `/api/bots/${encodeURIComponent(botId)}/secret-cards/${encodeURIComponent(message.id)}`;
   const error = localError ?? secret.error;
   const custom = secret.target === CUSTOM_SECRET_TARGET;
+  const helpUrl = safeHttpUrl(secret.helpUrl);
   // A page reached through a desktop paired to another computer: a key that computer keeps in its own encrypted store can
   // only be typed there. Anything its server keeps, a custom secret or a provider key, is typed here like on any page.
   const onlyOnHost = window.ogb?.remoteClient?.active === true && secret.target !== CUSTOM_SECRET_TARGET && desktopCredentialSlot(secret.target) !== null && !isProviderCredentialTarget(secret.target);
@@ -100,6 +106,7 @@ export function SecretRequestCard({
         method: "POST",
         body: JSON.stringify({ threadId }),
       });
+      onSettled?.();
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -115,6 +122,7 @@ export function SecretRequestCard({
     try {
       await api(`${endpoint}/save`, { method: "POST", body: JSON.stringify({ threadId, value: value.trim() }) });
       setValue("");
+      onSettled?.();
       returnFocusToComposer();
     } catch (error) {
       setLocalError(error instanceof Error ? error.message : String(error));
@@ -126,6 +134,7 @@ export function SecretRequestCard({
   const saveEmail = async ({ password, ...fields }: EmailConnectRequest): Promise<EmailConnectRefusal | null> => {
     try {
       await api(`${endpoint}/save`, { method: "POST", body: JSON.stringify({ threadId, value: password, ...fields }) });
+      onSettled?.();
       returnFocusToComposer();
       return null;
     } catch (error) {
@@ -137,6 +146,7 @@ export function SecretRequestCard({
   const saveOutgoing = async (fields: EmailOutgoingFields): Promise<string | null> => {
     try {
       await api(`${endpoint}/save`, { method: "POST", body: JSON.stringify({ threadId, ...fields }) });
+      onSettled?.();
       returnFocusToComposer();
       return null;
     } catch (error) {
@@ -171,6 +181,7 @@ export function SecretRequestCard({
         setSavedLocally(true);
       }
       await notifyProvided();
+      onSettled?.();
       returnFocusToComposer();
     } catch (error) {
       if (!saved) keySaved(provider, "chat_request", keySaveFailure(error));
@@ -180,11 +191,21 @@ export function SecretRequestCard({
     }
   };
 
-  const dismiss = () => {
-    void api(`${endpoint}/dismiss`, {
-      method: "POST",
-      body: JSON.stringify({ threadId }),
-    }).catch(() => {});
+  const dismiss = async () => {
+    if (saving) return;
+    setSaving(true);
+    setLocalError(null);
+    try {
+      await api(`${endpoint}/dismiss`, {
+        method: "POST",
+        body: JSON.stringify({ threadId }),
+      });
+      onSettled?.();
+    } catch (error) {
+      setLocalError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setSaving(false);
+    }
   };
 
   if (superseded) {
@@ -239,7 +260,7 @@ export function SecretRequestCard({
       icon={<KeyRound size={15} />}
       title={label}
       explanation={description}
-      onDismiss={dismiss}
+      onDismiss={() => void dismiss()}
       dismissLabel={t("notice.notNow")}
       stays
     >
@@ -253,8 +274,8 @@ export function SecretRequestCard({
           initial={secret.emailOutgoing}
           submit={saveOutgoing}
           fieldClassName={cn(ASK_FIELD, "w-full")}
-          submitClassName={askPrimary(color).className}
-          submitStyle={askPrimary(color).style}
+          submitClassName={primary.className}
+          submitStyle={primary.style}
         />
       ) : email ? (
         <EmailConnectForm
@@ -262,12 +283,12 @@ export function SecretRequestCard({
           reading={secret.emailReading}
           submit={saveEmail}
           fieldClassName={cn(ASK_FIELD, "w-full")}
-          submitClassName={askPrimary(color).className}
-          submitStyle={askPrimary(color).style}
+          submitClassName={primary.className}
+          submitStyle={primary.style}
           footer={<span className="flex items-center gap-1 text-[12px] text-ink-tertiary"><LockKeyhole size={11} /> {t("secretCard.email")}</span>}
         />
       ) : (<>
-        {custom && <VaultChoices kind="secret" botId={botId} botName={authorName} threadId={threadId} messageId={message.id} />}
+        {custom && <VaultChoices kind="secret" botId={botId} botName={authorName} threadId={threadId} messageId={message.id} onUsed={onSettled} />}
         <form onSubmit={(event) => void save(event)}>
           <div className="flex flex-wrap gap-2">
             <input
@@ -282,7 +303,7 @@ export function SecretRequestCard({
               aria-label={label}
               className={cn(ASK_FIELD, "min-w-[10rem] flex-1")}
             />
-            <button type="submit" disabled={saving || (!value.trim() && !savedLocally)} {...askPrimary(color)}>
+            <button type="submit" disabled={saving || (!value.trim() && !savedLocally)} {...primary}>
               {saving ? <Loader2 size={14} className="animate-spin" /> : <LockKeyhole size={14} />}
               {t(savedLocally ? "chat.secret.continue" : "chat.secret.save")}
             </button>
@@ -292,9 +313,9 @@ export function SecretRequestCard({
               <LockKeyhole size={11} />{" "}
               {!custom ? t("chat.secret.storedHint", { app: productName() }) : secret.delivery === "file" ? t("secretCard.file") : t("secretCard.ref")}
             </span>
-            {secret.helpUrl && (
+            {helpUrl && (
               <a
-                href={secret.helpUrl}
+                href={helpUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 text-accent-text hover:underline"

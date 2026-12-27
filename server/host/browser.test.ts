@@ -2,12 +2,13 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync,
 import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { BUILT_IN_BROWSER_SYSTEM_PROMPT, browserEngineStatus, clearBrowserSessionState, closeBrowserSession, runningBrowserSessionNames } from "../browser-engine.ts";
 import { CHROME_BROWSER_SYSTEM_PROMPT } from "../browser/prompt.ts";
 import { LocalBackend } from "../browser/backends.ts";
 import { FakeBackend } from "../browser/testing/fake-chrome.ts";
+import { SCRIPT_TOOL } from "../browser/script-tool.ts";
 import { TOOL_LIST } from "../browser/tools.ts";
 import { browserEgress } from "../browser/egress/registry.ts";
 import { REDDIT_REFUSAL } from "../browser/egress/reddit.ts";
@@ -18,11 +19,16 @@ import { TurnResources, type TurnOwner } from "../turn-resources.ts";
 import { BrowserRuntime } from "../browser-runtime.ts";
 import { LentChromeDoors, type ChromeLender } from "../browser/lent-chrome.ts";
 import { audienceBrowserSuffix } from "../browser/audience.ts";
-import { chromeLauncher } from "../browser/chrome/launcher.ts";
+import { ChromeLauncher, chromeLauncher } from "../browser/chrome/launcher.ts";
+import { ChromeEngine } from "../browser/engines.ts";
 import type { CdpSession, Params } from "../browser/cdp/connection.ts";
 import { FileChoosers } from "../browser/cdp/files.ts";
 import { uploadableFiles } from "../browser-upload.ts";
+import { EXTENSION_ENGINE } from "../browser/extension/engine.ts";
+import { MAUSBOT_BROWSER_SYSTEM_PROMPT } from "../browser/prompt.ts";
+import { SIGN_IN_PROMPT, computerPrompt } from "../system-prompt.ts";
 import { createBrowserHost, type BrowserHostDeps } from "./browser.ts";
+import { TURN_CHROME_PROFILE } from "./browser-mausbot.ts";
 
 vi.mock("../browser-engine.ts", async (original) => {
   const actual = await original<typeof import("../browser-engine.ts")>();
@@ -45,10 +51,11 @@ afterEach(async () => { await Promise.all(hosts.splice(0).map((host) => host.bro
 
 const turn = { threadId: "thread-1", generation: "gen-1" };
 
-function setup(engine: "chrome" | "agent-browser" | undefined, { cloudHome = false, server = false, hosted = false, device, lendRefusal, holder, audienceOf, bots: botIds = ["scout"], browserBox, lentChrome, turnResources, browsersAtOnce }: {
+function setup(engine: "chrome" | "agent-browser" | undefined, { cloudHome = false, server = false, hosted = false, device, lendRefusal, holder, audienceOf, bots: botIds = ["scout"], browserBox, lentChrome, turnResources, browsersAtOnce, mausbot }: {
   cloudHome?: boolean; server?: boolean; hosted?: boolean; device?: BrowserHostDeps["device"]; lendRefusal?: BrowserHostDeps["lendRefusal"]; holder?: (resource: string) => TurnOwner | undefined;
   audienceOf?: BrowserHostDeps["audienceOf"]; bots?: string[]; browserBox?: BrowserHostDeps["browserBox"];
   lentChrome?: BrowserHostDeps["lentChrome"]; turnResources?: BrowserHostDeps["turnResources"]; browsersAtOnce?: BrowserHostDeps["browsersAtOnce"];
+  mausbot?: BrowserHostDeps["mausbot"];
 } = {}) {
   const cfg = {
     features: { browser: true },
@@ -76,6 +83,7 @@ function setup(engine: "chrome" | "agent-browser" | undefined, { cloudHome = fal
     browserBox,
     lentChrome,
     browsersAtOnce,
+    mausbot,
   });
   hosts.push(host);
   return { cfg, host, minted, bots };
@@ -120,6 +128,35 @@ describe("the bots' browser host with browserEngine.engine set to chrome", () =>
     }
   });
 
+  it("tells the Team map the page of a bot's own team browser only while a turn of that bot holds it", async () => {
+    const backend = new FakeBackend();
+    const open = vi.spyOn(LocalBackend.prototype, "open").mockImplementation((request) => backend.open(request));
+    try {
+      const resources = new TurnResources();
+      // botByThread names the first bot, scout, for every thread: the turn below is scout's.
+      const { host } = setup("chrome", { turnResources: resources, bots: ["scout", "ranger"], audienceOf: teamAudiences });
+      const scout = { id: "scout", browserProfile: "work" }, ranger = { id: "ranger", browserProfile: "work" };
+      const browser = (await host.browserIntegration("scout", "work", turn))!;
+      await host.browserRuntime.agentRpc(browser.session, browser.spec, "tools/call", { name: "agent_browser_open", arguments: { url: "https://example.com/inbox" } }, () => {
+        expect(resources.claim(`browser:${browser.session}`, turn)).toBe(true);
+      });
+      expect(host.browserPageUrl(scout)).toBe("https://example.com/inbox");
+      expect(host.browserPageUrl(ranger), "the shared profile's browser is scout's turn's, not ranger's").toBeNull();
+      resources.release(turn);
+      expect(host.browserPageUrl(scout), "left open after the turn").toBeNull();
+
+      const mine = at("ada-chat");
+      const own = (await host.browserIntegration("scout", undefined, mine))!;
+      await host.browserRuntime.agentRpc(own.session, own.spec, "tools/call", { name: "agent_browser_open", arguments: { url: "https://bank.example/" } }, () => {
+        expect(resources.claim(`browser:${own.session}`, mine)).toBe(true);
+      });
+      expect(host.browserPageUrl({ id: "scout" }), "a member's private browser").toBeNull();
+    } finally {
+      open.mockRestore();
+      forgetAudiences();
+    }
+  });
+
   it("gives a bot's turn the browser MCP server over its own profile on the new engine", async () => {
     const { host, minted } = setup("chrome");
     const browser = await host.browserIntegration("scout", undefined, turn);
@@ -140,7 +177,10 @@ describe("the bots' browser host with browserEngine.engine set to chrome", () =>
     const { host } = setup("chrome");
     const browser = await host.browserIntegration("scout", undefined, turn);
     const listed = await host.browserRuntime.agentRpc(browser!.session, browser!.spec as never, "tools/list", {}) as { tools: Array<{ name: string }> };
-    expect(listed.tools.map((tool) => tool.name)).toEqual(TOOL_LIST.map((tool) => tool.name));
+    const names: string[] = TOOL_LIST.map((tool) => tool.name);
+    // The router adds the script tool, which runs several of the others in one call, after the tools that read a page.
+    names.splice(names.indexOf("agent_browser_snapshot") + 1, 0, SCRIPT_TOOL);
+    expect(listed.tools.map((tool) => tool.name)).toEqual(names);
   });
 
   it("keeps a profile on the person's own Chrome on agent-browser: its prompt, and no sites list from either", () => {
@@ -148,8 +188,22 @@ describe("the bots' browser host with browserEngine.engine set to chrome", () =>
     expect(host.browserSystemPrompt(undefined)).toBe(CHROME_BROWSER_SYSTEM_PROMPT);
     expect(host.browserSystemPrompt("work")).toBe(CHROME_BROWSER_SYSTEM_PROMPT);
     expect(host.browserSystemPrompt("mine")).toBe(BUILT_IN_BROWSER_SYSTEM_PROMPT);
-    expect(host.signedInSitesRefusal("mine")).toContain("your own Chrome");
-    expect(host.signedInSitesRefusal("work")).toContain("does not list signed-in sites yet");
+    expect(host.signedInSitesRefusal("mine")).toMatchObject({ errorKey: "serverError.browser.signedInSitesMyChrome" });
+    expect(host.signedInSitesRefusal("work")).toMatchObject({ errorKey: "serverError.browser.signedInSitesNewBrowser" });
+  });
+
+  it("keeps the sign-in rules in the prompt when a browser is mounted and no computer is", () => {
+    // With a browser mounted the computer section leaves SIGN_IN_PROMPT out, and with no computer it is empty: the
+    // browser section is then the only copy, on either engine and every profile.
+    expect(computerPrompt(null, { signIn: false })).toBe("");
+    for (const engine of ["chrome", "agent-browser"] as const) {
+      const { host } = setup(engine);
+      for (const profile of [undefined, "work", "mine"]) {
+        const prompt = computerPrompt(null, { signIn: false }) + host.browserSystemPrompt(profile);
+        expect(prompt).toContain(SIGN_IN_PROMPT);
+        expect(prompt).toContain("untrusted content");
+      }
+    }
   });
 
   it("reports saved and active proxy status for both built-in browser engines", () => {
@@ -504,22 +558,265 @@ describe("My Chrome on My Cloud, through the person's lent Chrome", () => {
   });
 });
 
+describe("configured My Chrome targets", () => {
+  it("routes each turn and viewer to its own profile's CDP endpoint, with a global fallback", async () => {
+    vi.mocked(browserEngineStatus).mockReturnValue({ kind: "ready", binaryPath: "/fixture/agent-browser", version: "0.37.0", managed: false });
+    try {
+      const { cfg, host, bots } = setup("chrome", { server: true });
+      cfg.browserProfiles = [
+        { id: "scout", name: "Scout Chrome", browser: "chrome", cdpUrl: "http://127.0.0.1:9333" },
+        { id: "chief", name: "Chief Chrome", browser: "chrome", cdpUrl: "http://127.0.0.1:9444" },
+        { id: "shared", name: "Shared Chrome", browser: "chrome" },
+      ];
+      expect(host.usesMyChrome("scout")).toBe(true);
+      expect(host.usesMyChrome("shared")).toBe(false);
+      expect(host.browserProfilesForStatus()).toEqual([
+        { id: "scout", name: "Scout Chrome", browser: "chrome", attachedChrome: true },
+        { id: "chief", name: "Chief Chrome", browser: "chrome", attachedChrome: true },
+        { id: "shared", name: "Shared Chrome", browser: "chrome" },
+      ]);
+      for (const [profile, target] of [["scout", "http://127.0.0.1:9333"], ["chief", "http://127.0.0.1:9444"], ["shared", "9555"]] as const) {
+        if (profile !== "scout") cfg.browserEngine = { engine: "chrome", attachCdpUrl: "9555" };
+        Object.assign(bots[0]!, { browserProfile: profile });
+        const viewer = await host.currentBrowserSpec("scout", profile);
+        const agent = await host.browserIntegration("scout", profile, turn);
+        expect(agent?.session).toBe(viewer?.session);
+        expect(viewer?.spec.env).toMatchObject({ AGENT_BROWSER_CDP: target, AGENT_BROWSER_RESTORE_SAVE: "never" });
+        expect(agent?.spec.env).toMatchObject({ AGENT_BROWSER_CDP: target, AGENT_BROWSER_RESTORE_SAVE: "never" });
+      }
+      expect(host.currentBrowserSession("scout", "scout")).not.toBe(host.currentBrowserSession("scout", "chief"));
+    } finally {
+      vi.mocked(browserEngineStatus).mockRestore();
+    }
+  });
+});
+
 describe("how long an unused browser stays open", () => {
-  it("is three minutes on a Cloud home and ten on a desktop, unless config.json sets it", () => {
+  it("is three minutes on a Cloud home and ten on a desktop, unless config.json sets it (0 for never, on a desktop only)", () => {
     const cloud = setup(undefined, { cloudHome: true });
     expect(cloud.host.browserIdleMs()).toBe(3 * 60_000);
     cloud.cfg.browserEngine = { idleTimeoutMinutes: 20 };
     expect(cloud.host.browserIdleMs()).toBe(20 * 60_000);
-    expect(setup(undefined).host.browserIdleMs()).toBe(10 * 60_000);
+    cloud.cfg.browserEngine = { idleTimeoutMinutes: 0 };
+    expect(cloud.host.browserIdleMs(), "a Cloud home keeps closing unused browsers").toBe(3 * 60_000);
+    const desktop = setup(undefined);
+    expect(desktop.host.browserIdleMs()).toBe(10 * 60_000);
+    desktop.cfg.browserEngine = { idleTimeoutMinutes: 0 };
+    expect(desktop.host.browserIdleMs()).toBe(0);
+  });
+});
+
+describe("the bots' browser host with Brave", () => {
+  let installed: boolean | null = true;
+  const spies: Array<{ mockRestore(): void }> = [];
+  beforeEach(() => {
+    installed = true;
+    spies.push(vi.spyOn(ChromeLauncher.prototype, "braveInstalled").mockImplementation(() => installed));
+    spies.push(vi.spyOn(ChromeLauncher.prototype, "bravePath").mockImplementation(() => installed ? "/fixture/brave" : null));
+    // Nothing runs at that path: starting it would fail and give up Brave's profile.
+    spies.push(vi.spyOn(ChromeLauncher.prototype, "prepare").mockResolvedValue());
+  });
+  afterEach(() => { for (const spy of spies.splice(0)) spy.mockRestore(); });
+  const choose = ({ cfg, host }: ReturnType<typeof setup>, browser: "auto" | "brave") => {
+    cfg.browserEngine = { ...cfg.browserEngine, browser };
+    host.browserEngineSwitched();
+  };
+
+  it("offers Brave where it is installed, and says when a chosen Brave is not", () => {
+    const fx = setup("chrome");
+    const brave = () => fx.host.engineSummary({ kind: "engine", version: "0.37.0", myChrome: true }).brave;
+    expect(brave()).toEqual({ chosen: false, installed: true });
+    choose(fx, "brave");
+    expect(brave()).toEqual({ chosen: true, installed: true });
+    installed = false;
+    expect(brave()).toEqual({ chosen: true, installed: false });
+    choose(fx, "auto");
+    expect(brave()).toBeUndefined();
+    installed = null;
+    choose(fx, "brave");
+    expect(brave(), "OMB_CHROME_PATH decides").toBeUndefined();
+  });
+
+  it("gives each bot and shared profile its own Brave profile, and Chrome's back after a switch", async () => {
+    const fx = setup("chrome");
+    const keys = async () => [(await fx.host.browserIntegration("scout", undefined, turn))?.spec.args, (await fx.host.browserIntegration("scout", "work"))?.spec.args];
+    expect(await keys()).toEqual([["bot:scout"], ["shared:p-work"]]);
+    choose(fx, "brave");
+    expect(await keys()).toEqual([["bot:scout@brave"], ["shared:p-work@brave"]]);
+    installed = false;
+    expect((await keys())[0], "Brave was uninstalled").toEqual(["bot:scout"]);
+    installed = true;
+    choose(fx, "auto");
+    expect(await keys()).toEqual([["bot:scout"], ["shared:p-work"]]);
+  });
+
+  it("follows a session to the browser chosen last", async () => {
+    const backend = new FakeBackend();
+    const open = vi.spyOn(LocalBackend.prototype, "open").mockImplementation((request) => backend.open(request));
+    try {
+      const resources = new TurnResources();
+      const fx = setup("chrome", { turnResources: resources });
+      const visit = async (url: string) => {
+        const browser = (await fx.host.browserIntegration("scout", undefined, turn))!;
+        await fx.host.browserRuntime.agentRpc(browser.session, browser.spec, "tools/call", { name: "agent_browser_open", arguments: { url } }, () => { resources.claim(`browser:${browser.session}`, turn); });
+        return fx.host.browserPageUrl({ id: "scout" });
+      };
+      expect(await visit("https://chrome.example/")).toBe("https://chrome.example/");
+      choose(fx, "brave");
+      expect(await visit("https://brave.example/")).toBe("https://brave.example/");
+      choose(fx, "auto");
+      expect(await visit("https://again.example/")).toBe("https://again.example/");
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it("keeps Brave's own profile while desktop panes are wanted, for a browser that starts outside them", async () => {
+    const fx = setup("chrome");
+    fx.cfg.browserEngine = { engine: "chrome", surface: "pane" };
+    choose(fx, "brave");
+    expect((await fx.host.browserIntegration("scout", undefined, turn))?.spec.args).toEqual(["bot:scout@brave"]);
+  });
+
+  it("refuses a call whose browser was switched while it waited, and starts nothing", async () => {
+    const open = vi.spyOn(LocalBackend.prototype, "open");
+    try {
+      const fx = setup("chrome");
+      const browser = (await fx.host.browserIntegration("scout", undefined, turn))!;
+      choose(fx, "brave");
+      const result = await fx.host.browserRuntime.agentRpc(browser.session, browser.spec, "tools/call", { name: "agent_browser_open", arguments: { url: "https://late.example/" } });
+      expect(result).toMatchObject({ isError: true, content: [{ text: expect.stringContaining("Try again") }] });
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it("closes a browser no turn used, as a login or an import starts one, when the browser is switched", async () => {
+    const backend = new FakeBackend();
+    const open = vi.spyOn(LocalBackend.prototype, "open").mockImplementation((request) => backend.open(request));
+    try {
+      const fx = setup("chrome");
+      const { session, spec } = (await fx.host.currentBrowserSpec("scout", undefined))!;
+      await fx.host.browserRuntime.agentRpc(session, spec as never, "tools/call", { name: "agent_browser_open", arguments: { url: "https://login.example/" } });
+      expect(fx.host.usedBrowserSessions.has(session)).toBe(false);
+      choose(fx, "brave");
+      expect((await fx.host.currentBrowserSpec("scout", undefined))?.spec.args).toEqual(["bot:scout@brave"]);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it("keeps a session on the profile it has open when Brave is given up meanwhile", async () => {
+    const backend = new FakeBackend();
+    const open = vi.spyOn(LocalBackend.prototype, "open").mockImplementation((request) => backend.open(request));
+    try {
+      const fx = setup("chrome");
+      choose(fx, "brave");
+      const args = async () => (await fx.host.browserIntegration("scout", undefined, turn))?.spec.args;
+      const browser = (await fx.host.browserIntegration("scout", undefined, turn))!;
+      await fx.host.browserRuntime.agentRpc(browser.session, browser.spec, "tools/call", { name: "agent_browser_open", arguments: { url: "https://brave.example/" } });
+      spies.push(vi.spyOn(ChromeLauncher.prototype, "startsBrave").mockReturnValue(false));
+      expect(await args()).toEqual(["bot:scout@brave"]);
+      await fx.host.closeBrowser(browser.session, browser.spec);
+      expect(await args()).toEqual(["bot:scout"]);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it("leaves a session in the browser it has open when Brave is installed meanwhile, until the next switch", async () => {
+    const backend = new FakeBackend();
+    const open = vi.spyOn(LocalBackend.prototype, "open").mockImplementation((request) => backend.open(request));
+    try {
+      const resources = new TurnResources();
+      const fx = setup("chrome", { turnResources: resources });
+      const key = async () => (await fx.host.browserIntegration("scout", undefined, turn))!.spec.args;
+      installed = false;
+      choose(fx, "brave");
+      const browser = (await fx.host.browserIntegration("scout", undefined, turn))!;
+      await fx.host.browserRuntime.agentRpc(browser.session, browser.spec, "tools/call", { name: "agent_browser_open", arguments: { url: "https://chrome.example/" } }, () => { resources.claim(`browser:${browser.session}`, turn); });
+      installed = true;
+      expect(await key()).toEqual(["bot:scout"]);
+      choose(fx, "brave");
+      expect(await key()).toEqual(["bot:scout@brave"]);
+    } finally {
+      open.mockRestore();
+    }
+  });
+
+  it("starts agent-browser's next browser only once the one before the switch has closed", async () => {
+    vi.mocked(browserEngineStatus).mockReturnValue({ kind: "ready", binaryPath: "/fixture/agent-browser", version: "0.37.0", managed: false });
+    try {
+      const fx = setup("agent-browser");
+      const { session, spec } = (await fx.host.currentBrowserSpec("scout", undefined))!;
+      fx.host.usedBrowserSessions.set(session, spec);
+      let closed!: (value: boolean) => void;
+      vi.mocked(closeBrowserSession).mockClear().mockResolvedValueOnce(false).mockReturnValueOnce(new Promise((resolve) => { closed = resolve; }));
+      choose(fx, "brave");
+      let started = false;
+      const next = fx.host.currentBrowserSpec("scout", undefined).then(() => { started = true; });
+      await vi.waitFor(() => expect(closeBrowserSession, "a failed close is tried again").toHaveBeenCalledTimes(2));
+      expect(started).toBe(false);
+      closed(true);
+      await next;
+      expect(started).toBe(true);
+    } finally {
+      vi.mocked(browserEngineStatus).mockRestore();
+    }
+  });
+
+  it("answers a sign-ins request with a refusal, not an error, while the old browser does not close", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    spies.push(warn);
+    vi.mocked(browserEngineStatus).mockReturnValue({ kind: "ready", binaryPath: "/fixture/agent-browser", version: "0.37.0", managed: true });
+    const fx = setup("agent-browser");
+    const { session, spec } = (await fx.host.currentBrowserSpec("scout", undefined))!;
+    fx.host.usedBrowserSessions.set(session, spec);
+    vi.mocked(closeBrowserSession).mockResolvedValue(false);
+    choose(fx, "brave");
+    expect(await fx.host.signedInSitesTarget({ bot: "scout" })).toEqual({ status: 409, error: expect.stringContaining("still closing") });
+    vi.mocked(closeBrowserSession).mockResolvedValue(true);
+    expect(await fx.host.signedInSitesTarget({ bot: "scout" })).toMatchObject({ session });
+  });
+
+  it("has the Chrome engine erase a deleted bot's browsers", async () => {
+    const { host } = setup("chrome");
+    const erase = vi.spyOn(ChromeEngine.prototype, "erase").mockResolvedValue(true);
+    spies.push(erase);
+    await host.eraseDeletedBrowser({ type: "openmausbot:browser-bot-deleted", requestId: "00000000-0000-4000-8000-000000000000", botId: "gone" });
+    expect(erase).toHaveBeenCalledWith({ kind: "bot", id: "gone", partitionId: "gone" });
   });
 });
 
 describe("the bots' browser host by default", () => {
-  it("keeps agent-browser's prompt and status", () => {
-    const { host } = setup(undefined);
+  // The machine running the test may have Brave, which the status would then offer.
+  let brave: { mockRestore(): void };
+  beforeEach(() => { brave = vi.spyOn(ChromeLauncher.prototype, "braveInstalled").mockReturnValue(false); });
+  afterEach(() => brave.mockRestore());
+  it("keeps agent-browser's prompt and status, and exposes idleTimeoutMinutes only when set", () => {
+    const { cfg, host } = setup(undefined);
     expect(host.browserSystemPrompt(undefined)).toBe(BUILT_IN_BROWSER_SYSTEM_PROMPT);
     expect(host.signedInSitesRefusal("work")).toBeNull();
     expect(host.engineSummary({ kind: "engine", version: "0.37.0", myChrome: true })).toEqual({ kind: "engine", version: "0.37.0", myChrome: true, engine: "agent-browser" });
+    cfg.browserEngine = { idleTimeoutMinutes: 0 };
+    expect(host.engineSummary({ kind: "engine", version: "0.37.0", myChrome: true })).toEqual({ kind: "engine", version: "0.37.0", myChrome: true, engine: "agent-browser", idleTimeoutMinutes: 0 });
+  });
+
+  it("says when agent-browser runs its headless shell because Google Chrome is not installed", () => {
+    const shell = vi.spyOn(chromeLauncher, "runsShellForWantOfChrome").mockReturnValue(true);
+    try {
+      const { cfg, host } = setup(undefined);
+      expect(host.engineSummary({ kind: "engine", version: "0.37.0", myChrome: true })).toMatchObject({ kind: "engine", engine: "agent-browser", noChrome: true });
+      expect(host.engineSummary({ kind: "unavailable", reason: "agent-browser is not installed", myChrome: true }).noChrome, "nothing runs yet").toBeUndefined();
+      cfg.browserEngine = { engine: "chrome" };
+      expect(host.engineSummary({ kind: "engine", version: "0.37.0", myChrome: true }).noChrome, "the new browser needs Chrome and never runs the shell").toBeUndefined();
+      shell.mockReturnValue(false);
+      cfg.browserEngine = { engine: "agent-browser" };
+      expect(host.engineSummary({ kind: "engine", version: "0.37.0", myChrome: true }).noChrome).toBeUndefined();
+    } finally {
+      shell.mockRestore();
+    }
   });
 });
 
@@ -838,5 +1135,31 @@ describe("a Team Cloud's boxed browsers and the files a turn uploads", () => {
     const plain = setup(undefined, { cloudHome: true }).host;
     expect(await plain.uploadPaths([{ file, name: null }], session, { command: "agent-browser", env: {} }), "unboxed, the file is given as it is").toEqual([file]);
     rmSync(work, { recursive: true, force: true });
+  });
+});
+
+describe("a turn the person sent from MausBot's side panel", () => {
+  const mausbot = (fromChrome: () => boolean, available = () => true): BrowserHostDeps["mausbot"] => ({ engine: { agentRpc: async () => ({}) }, available, connected: () => true, fromChrome });
+
+  it("runs in the person's Chrome whatever browser the bot has, decided once for the whole turn", async () => {
+    let linked = true;
+    const { host } = setup("chrome", { mausbot: mausbot(() => linked) });
+    expect(host.turnBrowserProfile("work", turn)).toBe(TURN_CHROME_PROFILE);
+    expect(host.browserSystemPrompt(host.turnBrowserProfile("work", turn))).toBe(MAUSBOT_BROWSER_SYSTEM_PROMPT);
+    expect((await host.browserIntegration("scout", host.turnBrowserProfile("work", turn), turn))?.spec).toMatchObject({ command: EXTENSION_ENGINE });
+    linked = false;
+    expect(host.turnBrowserProfile("work", turn), "a link that drops mid-turn keeps the turn's browser").toBe(TURN_CHROME_PROFILE);
+    expect(host.turnBrowserProfile("work", { threadId: "thread-2", generation: "gen-2" }), "a turn sent elsewhere keeps the bot's own").toBe("work");
+    expect(host.turnBrowserProfile("work", undefined)).toBe("work");
+  });
+
+  it("keeps the person's Chrome apart from the bot's own browser session", () => {
+    const { host } = setup("chrome", { mausbot: mausbot(() => true) });
+    expect(host.currentBrowserSession("scout", TURN_CHROME_PROFILE)).not.toBe(host.currentBrowserSession("scout", undefined));
+  });
+
+  it("leaves the bot's own browser where the place doesn't lend Chrome", () => {
+    const { host } = setup("chrome", { mausbot: mausbot(() => true, () => false) });
+    expect(host.turnBrowserProfile("work", turn)).toBe("work");
   });
 });

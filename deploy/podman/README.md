@@ -1,5 +1,10 @@
 # Self-host the full stack with rootless Podman
 
+For the server alone as your user's systemd service, with updates and a way
+back, one command is enough: `install.sh` here
+([Podman (rootless, as a service)](../../docs/self-hosting.md#podman-rootless-as-a-service)).
+The recipe below builds from a checkout and adds Caddy and per-bot desktops.
+
 Run the OpenMausBot server, Caddy, and per-bot Linux desktops with one Podman
 engine. Docker Engine, Docker Desktop, and Docker Compose are not required;
 `podman-compose` provides the Compose commands. The existing
@@ -76,7 +81,7 @@ and set the maximum number of desktops. Give each bot **Local VM** as its comput
 then create its desktop. The first image preparation needs a large download.
 Each desktop gets 4 GiB / 2 CPUs unless `localVm.memoryGb` and `localVm.cpus` say otherwise; allow capacity for the server
 and build as well as all concurrent desktops. See the
-[Local VM guide](../../apps/docs/content/docs/computers/local-vm.mdx).
+[Private desktop guide](../../apps/docs/content/docs/computers/private-desktop.mdx).
 
 The server's `maus` user (1001) and each desktop's `cua` user (1000) map to the same
 rootless host user through separate `keep-id` namespaces. The server mounts the

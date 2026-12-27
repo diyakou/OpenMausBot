@@ -1,5 +1,6 @@
 import { useEffect, useRef, type RefObject } from "react";
 import type { AppState, Bot, InstanceInfo, ModelSelection } from "@/state/store";
+import { offeredEffortLevels } from "../../shared/wire";
 import type { ModelVariantOption } from "../../shared/runtime-events";
 import { t } from "@/lib/i18n";
 import type { LocaleKey } from "@/locales";
@@ -26,11 +27,31 @@ export function variantChoices(state: Pick<AppState, "instances" | "modelVariant
   return { instance, reported, options };
 }
 
+/** Simple mode's variant pills: the session's choices, what is picked, and a hint when nothing valid is. */
+export function variantPills(state: Pick<AppState, "instances" | "modelVariantSessions">, selection: ModelSelection, threadId: string | undefined) {
+  const session = variantChoices(state, selection, threadId);
+  if (!session) return null;
+  const missing = selection.variant !== undefined && !session.options.some((option) => option.id === selection.variant);
+  const current = session.reported?.currentValue;
+  const hint = missing
+    ? t(session.reported !== undefined ? "model.variant.unavailableHelp" : "model.variant.unverifiedHelp")
+    : selection.variant === undefined
+      ? current !== undefined
+        ? t("model.variant.sessionValue", { variant: variantLabel(session.options.find((option) => option.id === current) ?? { id: current, label: current }, session.instance.driverKind) })
+        : t("model.variant.none")
+      : undefined;
+  return {
+    variants: session.options.map((option) => ({ id: option.id, label: variantLabel(option, session.instance.driverKind) })),
+    current: selection.variant,
+    hint,
+  };
+}
+
 /** Whether the full menu shows a reasoning row (effort levels or model variants) for `next` on `instance`. */
 export function offersReasoning(state: Pick<AppState, "instances" | "modelVariantSessions">, instance: InstanceInfo, next: ModelSelection, threadId: string | undefined): boolean {
   return instance.capabilities?.modelVariants
     ? Boolean(variantChoices(state, next, threadId))
-    : Boolean(instance.capabilities?.effortLevels?.length);
+    : Boolean(offeredEffortLevels(instance, next.model).length);
 }
 
 /**

@@ -1,10 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const sent = vi.hoisted(() => ({ api: vi.fn() }));
+const sent = vi.hoisted(() => ({ api: vi.fn(), encode: vi.fn() }));
+vi.mock("./opus-recording", () => ({ encodeOggOpus: sent.encode }));
 vi.mock("@/state/api", async (importOriginal) => ({ ...(await importOriginal<typeof import("@/state/api")>()), api: sent.api }));
 
 import { ApiError } from "@/state/api";
 import { t } from "./i18n";
+import { chooseMicrophone } from "./microphone";
 import { createClip, createEndpointer, encodeWav, fishSpeech, rms } from "./fish-speech";
 
 const FRAME_MS = 64;
@@ -35,7 +37,7 @@ describe("endpointer", () => {
   it("never ends on quiet alone before speech, and stops a call turn at 60 s", () => {
     const feed = createEndpointer(850);
     expect(heardFor(feed, 0, Math.floor(60_000 / FRAME_MS) - 1)).toBe("waiting");
-    expect(heardFor(feed, 0, 2)).toBe("done");
+    expect(heardFor(feed, 0, 2)).toBe("empty");
   });
 
   it("keeps a manual capture going through quiet and stops it at 5 minutes", () => {
@@ -90,6 +92,11 @@ describe("Fish Audio listener", () => {
   let tracksStopped: number;
   let contextsClosed: number;
   let getUserMedia: ReturnType<typeof vi.fn>;
+  let wakeRequest: ReturnType<typeof vi.fn>;
+  let wakeRelease: ReturnType<typeof vi.fn>;
+  let wakeReleaseHandlers: Array<() => void>;
+  let visibilityState: string;
+  let visibilityHandlers: Array<() => void>;
   const lines: unknown[] = [];
   const ends: unknown[] = [];
   const offs: Array<() => void> = [];
@@ -121,8 +128,28 @@ describe("Fish Audio listener", () => {
     ends.length = 0;
     sent.api.mockReset();
     sent.api.mockResolvedValue({ text: "hello bot" });
+    sent.encode.mockReset();
+    sent.encode.mockResolvedValue(null);
     getUserMedia = vi.fn(async () => stream());
-    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
+    wakeReleaseHandlers = [];
+    wakeRelease = vi.fn(async () => {
+      wakeReleaseHandlers.forEach((fn) => fn());
+    });
+    wakeRequest = vi.fn(async () => {
+      if (visibilityState === "hidden") throw new DOMException("The page is hidden.", "NotAllowedError");
+      return { release: wakeRelease, addEventListener: (_type: string, fn: () => void) => { wakeReleaseHandlers.push(fn); } };
+    });
+    visibilityState = "visible";
+    visibilityHandlers = [];
+    const document = {
+      get visibilityState() { return visibilityState; },
+      addEventListener: (type: string, fn: () => void) => { if (type === "visibilitychange") visibilityHandlers.push(fn); },
+      removeEventListener: (type: string, fn: () => void) => {
+        if (type === "visibilitychange") visibilityHandlers = visibilityHandlers.filter((handler) => handler !== fn);
+      },
+    };
+    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia }, wakeLock: { request: wakeRequest } });
+    vi.stubGlobal("document", document);
     vi.stubGlobal("AudioContext", FakeContext);
     offs.push(fishSpeech.onSpeechTranscript((line) => lines.push(line)), fishSpeech.onSpeechEnd((info) => ends.push(info)));
   });
@@ -135,6 +162,14 @@ describe("Fish Audio listener", () => {
 
   const feed = (frame: () => Float32Array, count: number) => { for (let i = 0; i < count; i += 1) process!(frame()); };
   const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+  const hidePage = () => {
+    visibilityState = "hidden";
+    [...visibilityHandlers].forEach((fn) => fn());
+  };
+  const showPage = () => {
+    visibilityState = "visible";
+    [...visibilityHandlers].forEach((fn) => fn());
+  };
 
   it("hears a call turn: one 'hearing you' line, the clip uploaded as WAV, then the text and a completed end", async () => {
     await fishSpeech.speechStart({ endpointMs: 850 });
@@ -150,6 +185,19 @@ describe("Fish Audio listener", () => {
     expect(init.headers).toEqual({ "content-type": "audio/wav" });
     expect(new TextDecoder().decode(init.body.slice(0, 4))).toBe("RIFF");
     expect(lines).toEqual([{ partial: true, text: "…" }, { partial: false, text: "hello bot" }]);
+    expect(ends).toEqual([{ code: 0, reason: "completed" }]);
+    expect(tracksStopped).toBe(1);
+    expect(contextsClosed).toBe(1);
+  });
+
+  it.each([
+    ["Take turns", { endpointMs: 850 }, 60_000],
+    ["dictation", {}, 300_000],
+  ] as const)("finishes silent %s at the recording limit without transcribing", async (_mode, options, limit) => {
+    await fishSpeech.speechStart(options);
+    feed(quiet, Math.ceil(limit / FRAME_MS));
+    expect(sent.api).not.toHaveBeenCalled();
+    expect(lines).toEqual([]);
     expect(ends).toEqual([{ code: 0, reason: "completed" }]);
     expect(tracksStopped).toBe(1);
     expect(contextsClosed).toBe(1);
@@ -253,6 +301,18 @@ describe("Fish Audio listener", () => {
     expect(ends).toEqual([end]);
   });
 
+  it("records exactly the chosen microphone and says when it is not connected", async () => {
+    chooseMicrophone("usb-mic");
+    try {
+      getUserMedia.mockRejectedValueOnce(Object.assign(new Error("deviceId"), { name: "OverconstrainedError" }));
+      await fishSpeech.speechStart({ endpointMs: 850 });
+      expect(getUserMedia).toHaveBeenCalledWith({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, deviceId: { exact: "usb-mic" } } });
+      expect(ends).toEqual([{ code: 1, reason: "microphone-missing", message: t("voice.microphone.missing") }]);
+    } finally {
+      chooseMicrophone("");
+    }
+  });
+
   it("reports the server's message when the upload fails", async () => {
     sent.api.mockRejectedValue(new ApiError("Fish Audio rejected that API key.", 502));
     await fishSpeech.speechStart();
@@ -260,5 +320,89 @@ describe("Fish Audio listener", () => {
     await fishSpeech.speechFinish();
     await settle();
     expect(ends).toEqual([{ code: 1, reason: "transcribe-failed", message: "Fish Audio rejected that API key." }]);
+  });
+
+  const types = () => sent.api.mock.calls.map(([, init]) => init.headers["content-type"]);
+  const dictate = async () => {
+    await fishSpeech.speechStart();
+    feed(loud, 5);
+    await fishSpeech.speechFinish();
+    await settle();
+  };
+
+  it("sends the recording compressed where the browser can", async () => {
+    const ogg = new Uint8Array([1, 2, 3]);
+    sent.encode.mockResolvedValue(ogg);
+    await dictate();
+    expect(types()).toEqual(["audio/ogg"]);
+    expect(sent.api.mock.calls[0]![1].body).toBe(ogg);
+    expect(lines).toEqual([{ partial: false, text: "hello bot" }]);
+  });
+
+  it.each(["content-type must be audio/wav", "invalid_ogg_opus"])("sends WAV to a server that answers %s to the compressed one", async (answer) => {
+    sent.encode.mockResolvedValue(new Uint8Array(3));
+    sent.api.mockRejectedValueOnce(new ApiError(answer, 400, { error: answer }));
+    await dictate();
+    expect(types()).toEqual(["audio/ogg", "audio/wav"]);
+    expect(new TextDecoder().decode(sent.api.mock.calls[1]![1].body.slice(0, 4))).toBe("RIFF");
+    expect(lines).toEqual([{ partial: false, text: "hello bot" }]);
+    expect(ends).toEqual([{ code: 0, reason: "completed" }]);
+  });
+
+  it.each([400, 401, 402, 409, 413, 429, 502])("does not send again after a %s", async (status) => {
+    sent.encode.mockResolvedValue(new Uint8Array(3));
+    sent.api.mockRejectedValue(new ApiError("no", status, { error: "no" }));
+    await dictate();
+    expect(types()).toEqual(["audio/ogg"]);
+    expect(ends).toEqual([{ code: 1, reason: "transcribe-failed", message: "no" }]);
+  });
+
+  it("sends nothing when stopped while the recording is being compressed", async () => {
+    let encoded!: (value: Uint8Array) => void;
+    sent.encode.mockImplementationOnce(() => new Promise((resolve) => { encoded = resolve; }));
+    await fishSpeech.speechStart();
+    feed(loud, 5);
+    await fishSpeech.speechFinish();
+    await fishSpeech.speechStop();
+    encoded(new Uint8Array(3));
+    await settle();
+    expect(sent.api).not.toHaveBeenCalled();
+    expect({ lines, ends }).toEqual({ lines: [], ends: [] });
+  });
+
+  it("holds a wake lock while listening and releases it when the turn ends", async () => {
+    await fishSpeech.speechStart();
+    await vi.waitFor(() => expect(wakeRequest).toHaveBeenCalledWith("screen"));
+    feed(loud, 5);
+    await fishSpeech.speechFinish();
+    await settle();
+    expect(wakeRelease).toHaveBeenCalledOnce();
+    expect(ends).toEqual([{ code: 0, reason: "completed" }]);
+  });
+
+  it("releases the wake lock when stopped", async () => {
+    await fishSpeech.speechStart();
+    await vi.waitFor(() => expect(wakeRequest).toHaveBeenCalledOnce());
+    await fishSpeech.speechStop();
+    expect(wakeRelease).toHaveBeenCalledOnce();
+  });
+
+  it("keeps the wake lock out of a session that never reaches the microphone", async () => {
+    getUserMedia.mockRejectedValueOnce(Object.assign(new Error("NotAllowedError"), { name: "NotAllowedError" }));
+    await fishSpeech.speechStart();
+    expect(wakeRequest).not.toHaveBeenCalled();
+  });
+
+  it("re-acquires the wake lock when the page returns while still listening", async () => {
+    let grant!: (value: ReturnType<typeof stream>) => void;
+    getUserMedia.mockImplementationOnce(() => new Promise((resolve) => { grant = resolve; }));
+    const started = fishSpeech.speechStart();
+    hidePage();
+    grant(stream());
+    await started;
+    expect(wakeRequest).toHaveBeenCalledOnce();
+    showPage();
+    await vi.waitFor(() => expect(wakeRequest).toHaveBeenCalledTimes(2));
+    expect(ends).toEqual([]);
   });
 });

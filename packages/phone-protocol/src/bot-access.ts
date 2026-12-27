@@ -15,6 +15,21 @@ export interface BotAccess {
   people: Record<string, GrantedLevel>;
 }
 
+/** One change to a bot's sharing: what it names is set, a person given null is taken out, and the rest stays. */
+export interface BotAccessChange {
+  everyone?: BotAccessLevel;
+  people?: Record<string, GrantedLevel | null>;
+}
+
+export function changedAccess(access: BotAccess, change: BotAccessChange): BotAccess {
+  const people = { ...access.people };
+  for (const [entry, level] of Object.entries(change.people ?? {})) {
+    if (level) people[entry] = level;
+    else delete people[entry];
+  }
+  return { everyone: change.everyone ?? access.everyone, people };
+}
+
 export interface BotAccessFields {
   /** Team Cloud only, and only on the copy sent to someone who can edit the bot: who may see, chat with and change it. */
   access?: BotAccess;
@@ -23,6 +38,15 @@ export interface BotAccessFields {
   /** Team Cloud only, on everyone's copy: only the people added, whoever looks after the bot and the admins see it, so
    * its shared chats reach no further. */
   onlyPeopleAdded?: true;
+  /** Team Cloud only, on everyone's copy: the people of the bot's department see it and its shared chats, though its
+   * own sharing names nobody (server/department-access.ts). */
+  departmentShared?: true;
+  /** Team Cloud only, on everyone's copy: besides the bot's department, individual people outside that department were
+   * also added to the bot. */
+  departmentPlusPeople?: true;
+  /** Team Cloud only, on the copy of someone who may only view the bot: the names of who they asked to let them use it,
+   * while nobody answered. */
+  accessAsked?: readonly string[];
 }
 
 export const levelRank = (level: BotAccessLevel | undefined): number => BOT_ACCESS_LEVELS.indexOf(level ?? "none");

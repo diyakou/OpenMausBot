@@ -1,7 +1,46 @@
 # In-chat team coordination
 
+## Shared room plan pages
+
+Room turns receive a bounded shared summary and page index, and can read or
+update pages through `room_plan`. Direct chats and DMs do not mount this tool,
+and a guest-driven turn gets neither the section nor the tool. An empty plan
+contributes no prompt unless a handoff is due. Page writes use the revision
+read as `base_revision`; a stale write returns the current text for merging.
+Appends need no revision. Plan pages cap at 4,096 UTF-8 bytes, handoffs at
+2,048, with linked continuations and a separately versioned summary.
+
+The store commits revision-specific page content before publishing its
+manifest, so a failed manifest write leaves the previous content readable and
+removes the revision it never published. Titles and content are redacted, a
+slug that redaction would change is refused rather than rewritten, and a
+deleted room's files are removed. A room at its 24 plan pages still takes a
+handoff: it replaces the least recently updated handoff page, or takes the one
+reserved slot when there is none. An explicitly requested room reset waits for
+one turn's handoff write when the turn has the agents tool, then resets whether
+or not that handoff was written. Automatic threshold resets retain their
+existing behavior, and their handoff instruction follows the configured
+`roomCompactAt`. This server-side feature adds no room-header interface.
+
+```sh
+pnpm exec vitest run server/room-plan-store.test.ts server/routes/room-plan.test.ts server/drivers/agents-room-plan-tool.test.ts
+pnpm exec vitest run server/room-plan.e2e.test.ts server/room-context.e2e.test.ts
+pnpm exec vitest run server/drivers/agents-catalog-wire.test.ts server/drivers/agents-bridge-wire.test.ts
+pnpm exec vitest run server/index-webhook-port.e2e.test.ts server/index-14.test.ts
+```
+
+The room-plan fixture uses `launchVerificationServer` and the mapped
+`runControlOmb` commands to create a room on a fake engine, write through its
+mounted agents MCP, and inspect the next turn's prompt. The compaction fixture
+checks that a handoff precedes a requested reset. The HTTP fixture probes the
+harness and webhook ports together, checks its own child PID and receiver
+availability, and restarts on a receiver port collision without contacting
+the user's app.
+
+## Coordination and restart recovery
+
 Independent bot conversations now dispatch as soon as a handoff is accepted;
-speakers in the same group chat still serialize (and say so; with parallel room jobs on, several room jobs run side by side, see below). A Chief waiting for returned
+speakers in the same group chat still serialize (and say so); room jobs sent to several members run side by side by default, see below. A Chief waiting for returned
 results exposes `waitingForTeammates: true`, not a fake active `busy` turn.
 The chat header shows **Teammates working**, leaves the composer usable and
 retains Stop. Explicit command-line `wait` still waits for the whole result.
@@ -135,7 +174,9 @@ rows for every hand-off it checks (a refused call leaves no hand-off row; a
 restart leaves the sender's root resumed once, never rerun).
 
 Outside a room, a conversation has one thread with each recipient, titled
-“@Clive · work”. The first request opens it; every later request from that
+“@Clive · work” until the recipient's model names it from the first request
+(“@Clive · CSV export build”; a new thread the sender did not name gets the
+title alone). The first request opens it; every later request from that
 conversation — a follow-up, a change of plan, rework — goes into it, so the
 recipient has the earlier work in its own history. If the recipient is still
 working there on what the sender handed it before, the request goes into that
@@ -169,12 +210,22 @@ starts; the turn's text lists the copies under a note that says they are data
 from another bot, as `inbox/...` paths where the receiver works in that folder.
 Files the teammate attaches with `attach_file` while it works come back the
 same way with its result, under `inbox/<teammate>/<assignment>-returned/`,
-unless the result itself is withheld. A bot may attach or pass on a file from
+unless the result itself is withheld. Image-capable receivers also get up to
+five handoff pictures totaling 20 MB as native input in rooms; receivers without
+native image input keep the inbox path. A bot may attach or pass on a file from
 its own inbox; that read follows no link. One assignment carries at most 20
-files and 200 MB in all, one bot passes or returns at most 100 files and 500 MB
+files and 200 MB in all, one bot passes or returns at most 1,000 files and 500 MB
 a day, and `files` does not travel with `answers`. Inbox copies are removed
 when their record ages out (30 days) and when the conversation or the bot is
 deleted; the rest of a conversation's folder stays, as before.
+
+The fake-engine handoff checks exercise native room images for a capable
+receiver and path-only delivery to an ACP receiver without native image input:
+
+```sh
+pnpm exec vitest run server/host/handoff-files.test.ts server/handoff-files.e2e.test.ts
+```
+
 Returned reports stay available to subsequent model turns behind the compact
 receipt, subject to the bounded retention and a fresh reach check (archived
 bots, audiences).
@@ -186,7 +237,9 @@ runs straight away — it is not queued behind them — and the assignments stay
 out: they keep running and each result still returns to this conversation and
 resumes it. That turn's context names what is still outstanding, so the bot
 answers the new instruction without assuming its fan-out died or sending the
-same work again.
+same work again. A resumed report is anchored to the original person message,
+not to an intervening message in the same conversation. Check that the
+intervening reply and the original report are each attributed to their own request.
 
 Direct-chat parking is a per-bot opt-in. When it is on, a message that arrives
 while teammates are still working waits in the composer queue — the same
@@ -210,10 +263,11 @@ conversation.
 
 ## Repeatable checks
 
-### Same-room jobs take turns, and say so
+### Same-room jobs take turns when parallel room jobs are off, and say so
 
-Work handed to several members of one room runs in that room's thread one
-member at a time. Nothing hides that any more:
+With `features.parallelRoomJobs` set to `false`, work handed to several
+members of one room runs in that room's thread one member at a time. Nothing
+hides that any more:
 
 - Each `coordinate_bots` receipt that has to wait carries
   `queue: { position, of, waitingFor }` and a detail such as "queued 2 of 3
@@ -233,17 +287,26 @@ pnpm exec vitest run server/room-queue.test.ts src/lib/room-threads.test.ts src/
 pnpm exec vitest run server/room-queue.e2e.test.ts -t "run in turn"
 ```
 
-The e2e test launches the isolated scripted fixture, has a Lead hand three
-members work in one room, holds the first on a gate, and checks the Lead's
-receipts and the room's `group` frames (2 of 3 and 3 of 3, both waiting on
+The e2e test launches the isolated scripted fixture with the flag set to
+`false`, has a Lead hand three members work in one room, holds the first on
+a gate, and checks the Lead's receipts and the room's `group` frames (2 of 3 and 3 of 3, both waiting on
 the first), then that the line clears once all three settle.
 
-### Parallel room jobs (opt-in)
+A member already running elsewhere is named: while it speaks in another
+room (or works in a busy thread of its own), its queued job here carries
+`busyIn` and the room shows "Busy in <room> · queued …" ("another
+conversation" when the viewer can't see that room).
 
-With `features.parallelRoomJobs` on (`PATCH /api/config` with
-`{"features": {"parallelRoomJobs": true}}`, or `config.json`), a
-`coordinate_bots` call that sends work to two or more members of a room, or
-into a room whose members already have jobs out, does not queue them in the
+```sh
+pnpm exec vitest run server/room-queue.e2e.test.ts -t "names the other room"
+```
+
+### Parallel room jobs (on by default)
+
+Unless `features.parallelRoomJobs` is `false` (`PATCH /api/config` with
+`{"features": {"parallelRoomJobs": false}}`, or `config.json`), a
+`coordinate_bots` call from inside a room that sends work to two or more of
+its members, or more work while they already have jobs out, does not queue them in the
 room's thread. Each job runs in a thread of its own on its member, opened by
 the requester from the room (titled "<room> · <brief>", in the room's
 working folder), so the members work side by side:
@@ -258,22 +321,27 @@ working folder), so the members work side by side:
 - A member who leaves the room stops its job ("no longer a member of this
   room"). Stop in the room drops the jobs that have not started; one already
   running keeps its process and reports, as any teammate's thread does.
+- Each job's turn carries the room's bulletin, as a turn in the room would.
 - Receipts say "runs in its own thread … in parallel with the other room
   jobs", and the message says the results post back into the room.
 
-A single job into a quiet room, a one-way notice, and every room with the
-flag off keep running in the room's thread, in turn.
+A single job into a quiet room, a one-way notice, work sent into another
+room, and every room with the flag set to `false` keep running in the room's
+thread, in turn, so the destination room shows them.
 
 ```sh
-pnpm exec vitest run server/room-queue.e2e.test.ts -t "parallel room jobs"
+pnpm exec vitest run server/room-queue.e2e.test.ts -t "by default"
+pnpm exec vitest run server/room-coordination.e2e.test.ts -t "another room"
 ```
 
-The e2e test turns the flag on in the isolated fixture, has a Lead send two
-members a job and then a second job to the first, holds both first jobs on
-gates and checks they are running at the same moment, each in its own thread,
+The e2e test checks the flag is on by default in the isolated fixture, has a
+Lead send two members a job and then a second job to the first, holds both
+first jobs on gates and checks they are running at the same moment, each in its own thread,
 with the second job queued in the first member's thread. After release it
 checks three result cards and three "Sent to" lines in the room, the
-first member's two turns in one thread, and one resume of the Lead.
+first member's two turns in one thread, and one resume of the Lead. Every
+member turn must see the room's bulletin. The second test sends work to two
+members of another room and checks both jobs ran in that room's thread.
 
 ### Rooms that mix departments
 

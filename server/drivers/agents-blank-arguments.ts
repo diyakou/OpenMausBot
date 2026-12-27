@@ -11,8 +11,8 @@ const BLANK_MEANS_LEFT_OUT: Readonly<Record<string, readonly string[]>> = {
   coordinate_bots: ["group_id", "reason", "thread", "title", "reply", "done_when", "answers", "files"],
   session_search: ["thread_id", "message_id", "query", "since", "until", "scope"],
   show_html: ["html", "jsx", "path"],
-  // A blank text or old_text is a mistake the schema names, not "not given".
-  memory_update: ["until"],
+  // A blank text, or a blank old_text where the action needs one, is a mistake the schema names, not "not given".
+  memory_update: ["until", "scope"],
 };
 
 const blankText = (value: unknown) => typeof value === "string" && !value.trim();
@@ -35,10 +35,11 @@ function withoutBlankModelChoice(selection: unknown): unknown {
  * unrecognized keys, and optional fields arrive as null. A non-blank one is kept, so a real mistake is still named; an
  * empty string field (a cleared description) is kept too. */
 function withoutBlankTeamSetupFields(input: Json): Json {
-  if (!Array.isArray(input.operations)) return input;
+  const top = withoutBlank(input, ["newTeams", "renameTeams", "deleteEmptyTeams", "sectionOrder", "operations"], (value) => value === null);
+  if (!Array.isArray(top.operations)) return top;
   return {
-    ...input,
-    operations: input.operations.map((operation) => {
+    ...top,
+    operations: top.operations.map((operation) => {
       if (!jsonRecord(operation)) return operation;
       const out = withoutBlank(operation, operation.action === "create" ? ["botId"] : operation.action === "update" ? ["key"] : []);
       if (jsonRecord(out.fields)) {
@@ -60,5 +61,7 @@ export function dropBlankArguments(name: string, input: Json): Json {
   const selectionKey = Object.hasOwn(MODEL_CHOICE_ARGUMENT, name) ? MODEL_CHOICE_ARGUMENT[name] : undefined;
   if (selectionKey && input[selectionKey] !== undefined) return { ...input, [selectionKey]: withoutBlankModelChoice(input[selectionKey]) };
   const keys = Object.hasOwn(BLANK_MEANS_LEFT_OUT, name) ? BLANK_MEANS_LEFT_OUT[name] : undefined;
-  return keys ? withoutBlank(input, keys, blankText) : input;
+  const given = keys ? withoutBlank(input, keys, blankText) : input;
+  // append and prefer never use old_text, so a blank or null one there is only "not given".
+  return name === "memory_update" && (input.action === "append" || input.action === "prefer") ? withoutBlank(given, ["old_text"]) : given;
 }

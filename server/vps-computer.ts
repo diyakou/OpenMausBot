@@ -1,7 +1,7 @@
 // BYO Linux VPS: Docker's SSH transport reaches the user's daemon; one Cua MCP container per bot.
 import { createHash, randomBytes } from "node:crypto";
 import { spawn } from "node:child_process";
-import { createConnection, createServer, type AddressInfo } from "node:net";
+import { loopbackAnswers, loopbackHttpAnswers, unusedLoopbackPort } from "./vps-loopback.ts";
 import { OWN_GROUP, stopGroup } from "./group-exec.ts";
 import {
   BASE_IMAGE,
@@ -20,15 +20,17 @@ import {
   MANAGED_LABEL,
 } from "./container-computer.ts";
 import { desktopCapArgs, dockerSecurityIsHardened, type DockerHardeningConfig } from "./container-isolation.ts";
-import { PIDS_LIMIT, raisePidsLimit } from "./container-limits.ts";
-import { DATA_DIR, isValidSshAlias, vpsSshAlias, type AppConfig } from "./config.ts";
+import { applyResourcesBeforeStart, DEFAULT_DESKTOP_RESOURCES, PIDS_LIMIT, raisePidsLimit, resourceArgs, type DesktopResources } from "./container-limits.ts";
+import { DATA_DIR, isValidSshAlias, vpsResources, vpsSshAlias, type AppConfig } from "./config.ts";
 import { augmentedPath } from "./env-path.ts";
-import { COMMAND_TIMEOUT_KILL_GRACE_MS, defaultRunner, type VpsCommandRunner } from "./vps-command.ts";
-export { defaultRunner, type VpsCommandOptions, type VpsCommandRunner } from "./vps-command.ts";
+import { COMMAND_TIMEOUT_KILL_GRACE_MS, defaultRunner, VpsHostUnreachableError, type VpsCommandRunner } from "./vps-command.ts";
+export { defaultRunner, VpsHostUnreachableError, type VpsCommandOptions, type VpsCommandRunner } from "./vps-command.ts";
 import { prepareVpsSsh } from "./vps-ssh.ts";
 import { loadEnvironmentId } from "./environment.ts";
 import { SPAWNED_PROXIES } from "./proxy-paths.ts";
 import { dockerCliMissing, dockerCliMissingProblem } from "./vps-hints.ts";
+import { hasOnlyLoopbackViewerPort, loopbackPortsStayLocal, vpsSshTunnelArgs, vpsViewerConnection, VPS_VIEWER_PORT, type VpsViewerConnection, type VpsViewerDetail } from "./vps-viewer.ts";
+import { assertHealthyDesktop, DESKTOP_CHECK_TIMEOUT_MS, desktopCheckArgs } from "./vps-desktop-check.ts";
 
 export const VPS_IMAGE = CUA_IMAGE;
 export const VPS_MANAGED_LABEL = "com.openmausbot.vps";
@@ -39,7 +41,7 @@ export const VPS_CONTAINER_PREFIX = "openmausbot-vps";
 export { dockerCliInstallCommand, vpsStartsForTurn, vpsUnavailableHint } from "./vps-hints.ts";
 // Lazy: index must finish data migration and take the writer lease before this may create the data directory.
 let vpsEnvironmentIdCache: string | null = null;
-function vpsEnvironmentId(): string {
+export function vpsEnvironmentId(): string {
   if (!vpsEnvironmentIdCache) vpsEnvironmentIdCache = loadEnvironmentId(DATA_DIR);
   return vpsEnvironmentIdCache;
 }
@@ -58,14 +60,13 @@ with Image.open(sys.argv[1]) as image:
     output = io.BytesIO()
     image.convert("RGB").save(output, format="JPEG", quality=70)
 sys.stdout.write(base64.b64encode(output.getvalue()).decode("ascii"))' "$1" 2>/dev/null || { base64 < "$1" | tr -d "\\n"; }`;
-const INTERNAL_VIEWER_PORT = 6901;
 const VIEWER_VERSION = "1";
 const lifecycleLocks = new Map<string, Promise<void>>();
 
 /** The app config reloads in place: across awaits it could inspect one host and mutate another. */
 function snapshotVpsConfig(cfg: AppConfig): AppConfig {
   const sshAlias = vpsSshAlias(cfg);
-  return sshAlias ? { vps: { sshAlias } } : {};
+  return sshAlias ? { vps: { ...cfg.vps, sshAlias } } : {};
 }
 
 export function vpsLifecycleBusy(): boolean {
@@ -73,7 +74,7 @@ export function vpsLifecycleBusy(): boolean {
 }
 const LOCK_ACQUIRE_TIMEOUT_MS = 5_000;
 const STATUS_CACHE_TTL_MS = 10_000;
-const statusCache = new Map<string, { status: VpsComputerStatus; expiresAt: number }>();
+const statusCache = new Map<string, { status: VpsComputerStatus; expiresAt: number }>(); /** The last inspection of a bot's VPS computer, however old, and when it ran: never a new one. */ export function lastVpsStatus(cfg: AppConfig, botId: string): { status: VpsComputerStatus; at: number } | null { const key = vpsLockKey(snapshotVpsConfig(cfg), botId), hit = key ? statusCache.get(key) : undefined; return hit ? { status: hit.status, at: hit.expiresAt - STATUS_CACHE_TTL_MS } : null; }
 const pendingStatuses = new Map<string, Promise<VpsComputerStatus>>();
 const pendingProvisions = new Map<string, Promise<VpsComputerStatus>>();
 const SCREENSHOT_BUDGET_MS = 45_000;
@@ -81,10 +82,10 @@ const SCREENSHOT_CLEANUP_BUDGET_MS = 10_000;
 const PREPARATION_LOCK_TIMEOUT_MS = SCREENSHOT_BUDGET_MS + LOCK_ACQUIRE_TIMEOUT_MS;
 type VpsScreenshot = { png: string; format: "png" | "jpeg" };
 const pendingScreenshots = new Map<string, Promise<VpsScreenshot>>();
-const viewerConnections = new Map<string, { privateIp: string; password: string }>();
+const viewerConnections = new Map<string, VpsViewerConnection>();
 const REMOTE_VIEWER_GRACE_MS = 30_000;
 const NATIVE_VIEWER_LIFETIME_MS = 8 * 60 * 60_000;
-type DesktopTunnel = { child: ReturnType<typeof spawn>; joinUrl: string; expiry: ReturnType<typeof setTimeout>; viewers: number; localViewer: boolean };
+type DesktopTunnel = { onViewerClosed?: () => void; child: ReturnType<typeof spawn>; joinUrl: string; expiry: ReturnType<typeof setTimeout>; viewers: number; localViewer: boolean };
 type TunnelStart = { cancelled: boolean; child?: ReturnType<typeof spawn> };
 const desktopTunnels = new Map<string, DesktopTunnel>();
 const pendingDesktopTunnels = new Map<string, { promise: Promise<DesktopTunnel>; start: TunnelStart }>();
@@ -144,6 +145,8 @@ export interface ManagedVpsInventory {
   vpsAliases: string[];
   problem: string | null;
   instances: ManagedVpsInventoryInstance[];
+  /** Set when every host that failed could not be reached over SSH or timed out, rather than one that answered with a refusal or a list that can't be verified. */
+  unreachable?: true;
 }
 
 function containerNamePart(botId: string): string {
@@ -160,64 +163,6 @@ export function vpsDockerArgs(alias: string, args: string[]): string[] {
     throw new Error("invalid VPS SSH config alias");
   }
   return ["-H", `ssh://${alias}`, ...args];
-}
-
-/** Never published by Docker: SSH forwards one loopback port to noVNC, and every caller-controlled part is validated before argv. */
-export function vpsSshTunnelArgs(alias: string, localPort: number, privateIp: string, configPath: string | null = null): string[] {
-  if (!isValidSshAlias(alias)) throw new Error("invalid VPS SSH config alias");
-  if (!Number.isInteger(localPort) || localPort < 1024 || localPort > 65535) throw new Error("invalid VPS viewer port");
-  if (!privateDockerIpv4(privateIp)) throw new Error("invalid VPS private container address");
-  return [
-    ...(configPath ? ["-F", configPath] : []),
-    "-N",
-    "-o",
-    "BatchMode=yes",
-    "-o",
-    "ExitOnForwardFailure=yes",
-    "-o",
-    "PermitLocalCommand=no",
-    "-o",
-    "ControlPath=none",
-    "-o",
-    "ServerAliveInterval=30",
-    "-o",
-    "ServerAliveCountMax=3",
-    "-L",
-    `127.0.0.1:${localPort}:${privateIp}:${INTERNAL_VIEWER_PORT}`,
-    alias,
-  ];
-}
-
-function unusedLoopbackPort(): Promise<number> {
-  return new Promise((resolve, reject) => {
-    const probe = createServer();
-    probe.once("error", reject);
-    probe.listen(0, "127.0.0.1", () => {
-      // SAFETY: bound to an IPv4 TCP address above, so Node returns AddressInfo, not a socket path.
-      const port = (probe.address() as AddressInfo).port;
-      probe.close((error) => {
-        if (error) reject(error);
-        else if (port >= 1024) resolve(port);
-        else reject(new Error("could not reserve a VPS viewer port"));
-      });
-    });
-  });
-}
-
-function loopbackAnswers(port: number): Promise<boolean> {
-  return new Promise((resolve) => {
-    const socket = createConnection({ host: "127.0.0.1", port });
-    let settled = false;
-    const finish = (answer: boolean) => {
-      if (settled) return;
-      settled = true;
-      socket.destroy();
-      resolve(answer);
-    };
-    socket.once("connect", () => finish(true));
-    socket.once("error", () => finish(false));
-    socket.setTimeout(250, () => finish(false));
-  });
 }
 
 function stopDesktopTunnel(botId: string, expected?: DesktopTunnel): boolean {
@@ -238,6 +183,12 @@ function stopDesktopTunnel(botId: string, expected?: DesktopTunnel): boolean {
   return true;
 }
 
+function endViewerTunnel(botId: string, tunnel: DesktopTunnel): boolean {
+  if (!stopDesktopTunnel(botId, tunnel)) return false;
+  tunnel.onViewerClosed?.();
+  return true;
+}
+
 export function closeVpsDesktopTunnel(botId: string) {
   const tunnel = desktopTunnels.get(botId);
   if (tunnel?.viewers) {
@@ -245,7 +196,11 @@ export function closeVpsDesktopTunnel(botId: string) {
     clearTimeout(tunnel.expiry);
     return { closed: false };
   }
-  return { closed: stopDesktopTunnel(botId) };
+  return { closed: tunnel ? endViewerTunnel(botId, tunnel) : stopDesktopTunnel(botId) };
+}
+
+export function stopVpsDesktopTunnel(botId: string): boolean {
+  return stopDesktopTunnel(botId);
 }
 
 export function closeAllVpsDesktopTunnels(): void {
@@ -270,7 +225,7 @@ export function vpsDesktopConnection(botId: string) {
         tunnel.viewers--;
         if (!tunnel.viewers && !tunnel.localViewer && desktopTunnels.get(botId) === tunnel) {
           tunnel.expiry = setTimeout(() => {
-            stopDesktopTunnel(botId, tunnel);
+            endViewerTunnel(botId, tunnel);
           }, REMOTE_VIEWER_GRACE_MS);
           tunnel.expiry.unref();
         }
@@ -317,22 +272,6 @@ function transportFailure(message: string): string {
   return `Docker over SSH failed while checking the VPS: ${message.trim().slice(0, 200) || "unknown transport error"}`;
 }
 
-function privateDockerIpv4(value: string | undefined): boolean {
-  if (!value) return false;
-  const parts = value.split(".").map(Number);
-  if (parts.length !== 4 || parts.some((part) => !Number.isInteger(part) || part < 0 || part > 255)) return false;
-  return (
-    parts[0] === 10 ||
-    (parts[0] === 172 && parts[1]! >= 16 && parts[1]! <= 31) ||
-    (parts[0] === 192 && parts[1] === 168)
-  );
-}
-
-function viewerPassword(env: string[] | undefined): string | null {
-  const value = env?.find((entry) => entry.startsWith("VNC_PW="))?.slice("VNC_PW=".length);
-  return value && /^[A-Za-z0-9_-]{8,128}$/.test(value) ? value : null;
-}
-
 function hasNoHostMounts(detail: {
   Mounts?: unknown;
   HostConfig?: { Binds?: string[] | null; VolumesFrom?: string[] | null };
@@ -342,22 +281,6 @@ function hasNoHostMounts(detail: {
     detail.Mounts.length === 0 &&
     (!detail.HostConfig?.Binds || detail.HostConfig.Binds.length === 0) &&
     (!detail.HostConfig?.VolumesFrom || detail.HostConfig.VolumesFrom.length === 0)
-  );
-}
-
-function hasNoPublishedPorts(config: {
-  NetworkMode?: string;
-  PortBindings?: Record<string, unknown> | null;
-  PublishAllPorts?: boolean;
-} | undefined, networks?: Record<string, unknown> | null): boolean {
-  if (!config) return false;
-  const networkMode = (config.NetworkMode ?? "").toLowerCase();
-  if (!["default", "bridge"].includes(networkMode)) return false;
-  const attached = Object.keys(networks ?? {}).map((name) => name.toLowerCase());
-  if (attached.length !== 1 || !["default", "bridge"].includes(attached[0]!)) return false;
-  return (
-    config.PublishAllPorts !== true &&
-    !Object.values(config.PortBindings ?? {}).some((value) => Array.isArray(value) && value.length > 0)
   );
 }
 
@@ -381,6 +304,7 @@ async function computeVpsComputerStatus(
   cfg: AppConfig,
   botId: string,
   runner: VpsCommandRunner,
+  requireEnvironmentLabel = false,
 ): Promise<VpsComputerStatus> {
   const alias = vpsSshAlias(cfg);
   const status = emptyStatus(botId, alias);
@@ -398,9 +322,13 @@ async function computeVpsComputerStatus(
     }
   };
 
+  const imageInspection = inspect(["image", "inspect", VPS_IMAGE]);
+  const containerInspection = inspect(["inspect", status.container_name]);
+  containerInspection.catch(() => {});
+
   let inspectedImageId: string | null = null;
   try {
-    const inspected = JSON.parse((await inspect(["image", "inspect", VPS_IMAGE])).stdout) as Array<{
+    const inspected = JSON.parse((await imageInspection).stdout) as Array<{
       Id?: string;
       id?: string;
       Config?: { Labels?: Record<string, string> };
@@ -424,19 +352,15 @@ async function computeVpsComputerStatus(
   }
 
   try {
-    const inspected = JSON.parse((await inspect(["inspect", status.container_name])).stdout) as Array<{
-      Config?: { Image?: string; Labels?: Record<string, string>; Env?: string[] };
+    const inspected = JSON.parse((await containerInspection).stdout) as Array<VpsViewerDetail & {
+      Config?: { Image?: string; Labels?: Record<string, string> };
       HostConfig?: DockerHardeningConfig & {
         Binds?: string[] | null;
         VolumesFrom?: string[] | null;
-        NetworkMode?: string;
-        PortBindings?: Record<string, unknown> | null;
-        PublishAllPorts?: boolean;
       };
       Id?: string;
       id?: string;
       Image?: string;
-      NetworkSettings?: { Networks?: Record<string, { IPAddress?: string }> | null };
       Mounts?: unknown;
       State?: { Running?: boolean };
     }>;
@@ -457,22 +381,18 @@ async function computeVpsComputerStatus(
     status.managed =
       labels?.[VPS_MANAGED_LABEL] === "1" &&
       labels?.[VPS_CONTAINER_LABEL] === status.container_name &&
-      (environmentLabel === undefined || environmentLabel === vpsEnvironmentId());
+      ((!requireEnvironmentLabel && environmentLabel === undefined) || environmentLabel === vpsEnvironmentId());
     if (status.managed && status.container_id) raisePidsLimit(status.container_id, detail?.HostConfig?.PidsLimit, run);
-    status.network = hasNoPublishedPorts(detail?.HostConfig, detail?.NetworkSettings?.Networks) ? "private" : "unsafe";
+    status.network = hasOnlyLoopbackViewerPort(detail) ? "private" : "unsafe";
     status.mounts = hasNoHostMounts(detail ?? {}) ? "none" : "unsafe";
     status.security = dockerSecurityIsHardened(detail?.HostConfig, { restartPolicy: "any" })
       ? "hardened"
       : "unsafe";
 
     const connectionKey = `${alias}:${status.container_name}`;
-    const privateIp = Object.values(detail?.NetworkSettings?.Networks ?? {})[0]?.IPAddress;
-    const password = viewerPassword(detail?.Config?.Env);
-    if (status.managed && privateIp && privateDockerIpv4(privateIp) && password) {
-      viewerConnections.set(connectionKey, { privateIp, password });
-    } else {
-      viewerConnections.delete(connectionKey);
-    }
+    const connection = status.managed ? vpsViewerConnection(detail) : null;
+    if (connection) viewerConnections.set(connectionKey, connection);
+    else viewerConnections.delete(connectionKey);
 
     const containerRef = status.container_id;
     const canProbe =
@@ -485,29 +405,7 @@ async function computeVpsComputerStatus(
       status.security === "hardened";
     if (canProbe && containerRef) {
       try {
-        const version = await run(cuaExecArgs(["--version"], { container: containerRef }));
-        if (version.stdout.trim() !== `cua-driver ${CUA_DRIVER_VERSION}`) throw new Error("unexpected Cua Driver version");
-        await run(cuaExecArgs(["status", "--socket", CUA_SOCKET], { container: containerRef }));
-        const health = await run(
-          cuaExecArgs(["call", "health_report", "{}", "--socket", CUA_SOCKET], { container: containerRef }),
-          15_000,
-        );
-        const report = JSON.parse(health.stdout) as {
-          schema_version?: string;
-          overall?: string;
-          checks?: unknown[];
-        };
-        if (
-          report.schema_version !== "1" ||
-          !Array.isArray(report.checks) ||
-          (report.overall !== "ok" && report.overall !== "degraded")
-        ) {
-          throw new Error(`Cua health report is ${report.overall ?? "invalid"}`);
-        }
-        await run(
-          cuaExecArgs(["call", "get_desktop_state", "{}", "--socket", CUA_SOCKET], { container: containerRef }),
-          20_000,
-        );
+        assertHealthyDesktop((await run(desktopCheckArgs(containerRef), DESKTOP_CHECK_TIMEOUT_MS)).stdout);
         status.desktopReady = true;
       } catch (error) {
         status.desktopReady = false;
@@ -537,6 +435,18 @@ async function computeVpsComputerStatus(
   status.problem = statusProblem(status);
   status.ready = status.problem === null;
   return status;
+}
+
+export async function vpsComputerRunning(cfg: AppConfig, botId: string, runner: VpsCommandRunner = defaultRunner): Promise<boolean> {
+  const alias = vpsSshAlias(snapshotVpsConfig(cfg));
+  if (!alias) return false;
+  const name = vpsContainerName(botId);
+  try {
+    const detail = (JSON.parse((await runner(vpsDockerArgs(alias, ["inspect", name]), { timeoutMs: 10_000 })).stdout) as Array<{ Config?: { Labels?: Record<string, string> }; State?: { Running?: boolean } }>)[0];
+    const labels = detail?.Config?.Labels;
+    const environmentLabel = labels?.[VPS_ENVIRONMENT_LABEL];
+    return Boolean(detail?.State?.Running && labels?.[VPS_MANAGED_LABEL] === "1" && labels?.[VPS_CONTAINER_LABEL] === name && (environmentLabel === undefined || environmentLabel === vpsEnvironmentId()));
+  } catch { return false; }
 }
 
 export async function vpsComputerStatus(
@@ -579,7 +489,7 @@ const VPS_INVENTORY_STATES = new Set<ManagedVpsInventoryInstance["state"]>([
   "dead",
 ]);
 
-type ManagedVpsAliasScan = Pick<ManagedVpsInventory, "available" | "problem" | "instances"> & { containerIds: Map<string, string> };
+type ManagedVpsAliasScan = Pick<ManagedVpsInventory, "available" | "problem" | "instances" | "unreachable"> & { containerIds: Map<string, string> };
 
 function inventoryFailure(alias: string, error: unknown): ManagedVpsAliasScan {
   if (dockerCliMissing(error)) return { available: false, problem: `${dockerCliMissingProblem()} (VPS host: ${alias})`, instances: [], containerIds: new Map() };
@@ -610,16 +520,13 @@ async function scanManagedVpsAlias(
   owners: ManagedVpsOwner[],
   runner: VpsCommandRunner,
 ): Promise<ManagedVpsAliasScan> {
+  let listed: { stdout: string };
   try {
-    const listed = await runner(vpsDockerArgs(alias, [
-      "container",
-      "ls",
-      "--all",
-      "--filter",
-      `label=${VPS_MANAGED_LABEL}=1`,
-      "--format",
-      "{{.ID}}",
-    ]), { timeoutMs: 20_000 });
+    listed = await runner(vpsDockerArgs(alias, ["container", "ls", "--all", "--filter", `label=${VPS_MANAGED_LABEL}=1`, "--format", "{{.ID}}"]), { timeoutMs: 20_000 });
+  } catch (error) {
+    return { ...inventoryFailure(alias, error), ...(error instanceof VpsHostUnreachableError ? { unreachable: true as const } : {}) };
+  }
+  try {
     const ids = [...new Set(listed.stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
     if (ids.length > VPS_INVENTORY_LIMIT || ids.some((id) => !CONTAINER_ID.test(id))) {
       throw new Error("the VPS returned an invalid or unexpectedly large managed-container list");
@@ -715,13 +622,16 @@ export async function listManagedVpsComputers(
     (left.ownerName ?? left.name).localeCompare(right.ownerName ?? right.name) ||
     left.vpsAlias.localeCompare(right.vpsAlias),
   );
-  return { configured: true, available: scans.every((scan) => scan.available), vpsAliases: scanning, problem, instances };
+  const unreachable = scans.some((scan) => scan.unreachable) && scans.every((scan) => scan.available || scan.unreachable);
+  return { configured: true, available: scans.every((scan) => scan.available), vpsAliases: scanning, problem, instances, ...(unreachable ? { unreachable } : {}) };
 }
 
 export function vpsContainerRunArgs(
   containerName: string,
   imageRef = VPS_IMAGE,
   viewerSecret = randomBytes(18).toString("base64url"),
+  resources: DesktopResources = DEFAULT_DESKTOP_RESOURCES,
+  publishViewer = false,
 ): string[] {
   if (!CONTAINER_NAME.test(containerName) || (imageRef !== VPS_IMAGE && !IMAGE_ID.test(imageRef))) {
     throw new Error("invalid managed VPS container or image reference");
@@ -748,15 +658,11 @@ export function vpsContainerRunArgs(
     `${BASE_IMAGE_LABEL}=${BASE_IMAGE_DIGEST}`,
     "--label",
     `${IMAGE_LAYER_LABEL}=${IMAGE_LAYER_VERSION}`,
-    "--memory",
-    "4g",
-    "--memory-swap",
-    "4g",
-    "--cpus",
-    "2",
+    ...resourceArgs(resources, { swap: true }),
     "--pids-limit", String(PIDS_LIMIT),
     "--network",
     "bridge",
+    ...(publishViewer ? ["-p", `127.0.0.1::${VPS_VIEWER_PORT}`] : []),
     "--ipc",
     "private",
     "--cgroupns",
@@ -961,6 +867,7 @@ export async function vpsComputerAction(
   cfg: AppConfig,
   botId: string,
   runner: VpsCommandRunner = defaultRunner,
+  shouldStop?: () => boolean,
 ): Promise<VpsComputerStatus> {
   cfg = snapshotVpsConfig(cfg);
   const alias = vpsSshAlias(cfg);
@@ -971,8 +878,9 @@ export async function vpsComputerAction(
   const operation = async () => {
     invalidateVpsStatus(key);
     try {
-      const before = await computeVpsComputerStatus(cfg, botId, runner);
+      const before = await computeVpsComputerStatus(cfg, botId, runner, Boolean(shouldStop));
       if (!before.daemonUp) throw Object.assign(new Error(before.problem ?? "Docker over SSH is not reachable"), { status: 409 });
+      if (action === "stop" && shouldStop && (before.container !== "running" || !before.managed || !shouldStop())) return before;
       if (action === "provision" && before.ready) return before;
       if (action !== "provision" || before.container !== "running") stopDesktopTunnel(botId);
       const run = (args: string[], timeoutMs = 2 * 60_000) => runner(vpsDockerArgs(alias, args), { timeoutMs });
@@ -986,33 +894,34 @@ export async function vpsComputerAction(
             imageRef = (await computeVpsComputerStatus(cfg, botId, runner)).image_id;
           }
           if (!imageRef) throw Object.assign(new Error("The prepared VPS image could not be identified"), { status: 409 });
-          await run(vpsContainerRunArgs(before.container_name, imageRef));
+          await run(vpsContainerRunArgs(before.container_name, imageRef, undefined, vpsResources(cfg), await loopbackPortsStayLocal(run)));
         } else {
           assertUsableContainer(before);
-          if (before.container === "stopped") await run(["start", containerRef]);
+          if (before.container === "stopped") {
+            await applyResourcesBeforeStart(containerRef, vpsResources(cfg), run);
+            await run(["start", containerRef]);
+          }
         }
       } else if (action === "start") {
         if (before.container === "missing") throw Object.assign(new Error("No VPS container exists for this bot"), { status: 409 });
         if (before.container === "running") throw Object.assign(new Error("The VPS container is already running"), { status: 409 });
         assertUsableContainer(before);
+        await applyResourcesBeforeStart(containerRef, vpsResources(cfg), run);
         await run(["start", containerRef]);
-      } else if (action === "remove") {
-        // Skips the usability check (remove escapes a broken container); the ownership labels are the only gate.
-        if (before.container === "missing") return before;
+      } else {
+        // Skips the usability check (stop and remove shut down a broken or outdated container); ownership labels are the only gate.
+        if (action === "remove" && before.container === "missing") return before;
+        if (action === "stop" && before.container !== "running") throw Object.assign(new Error("The VPS container is not running"), { status: 409 });
         if (!before.managed) {
           throw Object.assign(
             new Error("The VPS container name is occupied by a container OpenMausBot did not create — remove it on the VPS yourself"),
             { status: 409 },
           );
         }
-        await run(["rm", "-f", containerRef]);
+        await run(action === "remove" ? ["rm", "-f", containerRef] : ["stop", containerRef]);
         return await computeVpsComputerStatus(cfg, botId, runner);
-      } else {
-        if (before.container !== "running") throw Object.assign(new Error("The VPS container is not running"), { status: 409 });
-        assertUsableContainer(before);
-        await run(["stop", containerRef]);
       }
-      return await (action === "stop" ? computeVpsComputerStatus(cfg, botId, runner) : waitForVpsReady(cfg, botId, runner));
+      return await waitForVpsReady(cfg, botId, runner);
     } finally {
       invalidateVpsStatus(key);
     }
@@ -1059,6 +968,7 @@ export async function vpsComputerJoin(
   botId: string,
   runner: VpsCommandRunner = defaultRunner,
   remoteViewer = false,
+  onViewerClosed?: () => void,
 ): Promise<{ joinUrl: string; state: "running" }> {
   cfg = snapshotVpsConfig(cfg);
   const alias = vpsSshAlias(cfg);
@@ -1066,7 +976,7 @@ export async function vpsComputerJoin(
 
   let tunnel = desktopTunnels.get(botId);
   if (tunnel && (tunnel.child.exitCode !== null || tunnel.child.killed)) {
-    stopDesktopTunnel(botId, tunnel);
+    endViewerTunnel(botId, tunnel);
     tunnel = undefined;
   }
   if (!tunnel) {
@@ -1079,11 +989,12 @@ export async function vpsComputerJoin(
     try { tunnel = await pending.promise; }
     finally { if (pendingDesktopTunnels.get(botId) === pending) pendingDesktopTunnels.delete(botId); }
   }
+  if (onViewerClosed) tunnel.onViewerClosed = onViewerClosed;
   if (!remoteViewer) tunnel.localViewer = true;
   if (!tunnel.viewers || tunnel.localViewer) {
     clearTimeout(tunnel.expiry);
     const current = tunnel;
-    tunnel.expiry = setTimeout(() => stopDesktopTunnel(botId, current), tunnel.localViewer ? NATIVE_VIEWER_LIFETIME_MS : REMOTE_VIEWER_GRACE_MS);
+    tunnel.expiry = setTimeout(() => endViewerTunnel(botId, current), tunnel.localViewer ? NATIVE_VIEWER_LIFETIME_MS : REMOTE_VIEWER_GRACE_MS);
     tunnel.expiry.unref();
   }
   return { joinUrl: tunnel.joinUrl, state: "running" };
@@ -1108,18 +1019,31 @@ async function startDesktopTunnel(cfg: AppConfig, botId: string, alias: string, 
   const localPort = await unusedLoopbackPort();
   assertOpen();
   const ssh = prepareVpsSsh(DATA_DIR, augmentedPath());
-  const child = spawn("ssh", vpsSshTunnelArgs(alias, localPort, connection.privateIp, ssh.configPath), {
-    shell: false,
-    env: { ...process.env, PATH: ssh.path },
-    stdio: ["ignore", "ignore", "pipe"],
-    ...OWN_GROUP, // with ssh's ProxyCommand, if any, so a stop reaches it
-  });
+  const child = spawn(
+    "ssh",
+    vpsSshTunnelArgs(alias, localPort, connection.targetHost, ssh.configPath, connection.targetPort),
+    {
+      shell: false,
+      env: { ...process.env, PATH: ssh.path },
+      stdio: ["ignore", "ignore", "pipe"],
+      ...OWN_GROUP, // with ssh's ProxyCommand, if any, so a stop reaches it
+    },
+  );
   start.child = child;
   let failure: string | null = null;
+  let started = false;
   let stderr = "";
+  const isForwardRefusal = (text: string) =>
+    /administratively prohibited|port forwarding is not permitted/i.test(text);
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (chunk: string) => {
     stderr = `${stderr}${chunk}`.slice(-1000);
+    if (!started && !failure && isForwardRefusal(stderr)) {
+      failure = connection.targetHost !== "127.0.0.1"
+        ? `${stderr.trim()}. This VPS only lets SSH forward to 127.0.0.1. With Docker 28 or newer on it, remove this desktop and create it again (this deletes the files in it) to watch it live.`
+        : stderr.trim();
+      stopGroup(child);
+    }
   });
   child.once("error", (error) => {
     failure = error.message;
@@ -1129,27 +1053,36 @@ async function startDesktopTunnel(cfg: AppConfig, botId: string, alias: string, 
     if (active?.child === child) {
       clearTimeout(active.expiry);
       desktopTunnels.delete(botId);
+      active.onViewerClosed?.();
     }
     if (!failure) failure = stderr.trim() || `SSH viewer tunnel exited ${code ?? "without a status"}`;
   });
 
   const deadline = Date.now() + 10_000;
+  let ready = false;
   while (Date.now() < deadline && !failure) {
-    if (await loopbackAnswers(localPort)) break;
+    if (await loopbackAnswers(localPort)) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      if (await loopbackHttpAnswers(localPort, remaining)) {
+        ready = !failure;
+        break;
+      }
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
-  const ready = !failure && await loopbackAnswers(localPort);
   if (start.cancelled || failure || !ready) {
     stopGroup(child);
     assertOpen();
     const detail = failure || stderr.trim() || "the SSH port forward did not become ready";
     throw Object.assign(new Error(`Could not open the VPS live desktop: ${detail}`), { status: 502 });
   }
+  started = true;
 
   const joinUrl = `http://127.0.0.1:${localPort}/vnc.html#autoconnect=true&resize=scale&password=${encodeURIComponent(connection.password)}`;
   const tunnel: DesktopTunnel = {
     child, joinUrl, viewers: 0, localViewer: false,
-    expiry: setTimeout(() => stopDesktopTunnel(botId, tunnel), REMOTE_VIEWER_GRACE_MS),
+    expiry: setTimeout(() => endViewerTunnel(botId, tunnel), REMOTE_VIEWER_GRACE_MS),
   };
   tunnel.expiry.unref();
   desktopTunnels.set(botId, tunnel);

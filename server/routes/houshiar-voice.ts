@@ -1,5 +1,8 @@
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { HoushiarVoice } from "../houshiar-voice.ts";
+import type { InstanceConfigMap } from "../contracts.ts";
+import { operatorEnvKey } from "../credential-env.ts";
+import { azureLiveCallRefusal } from "../live-access.ts";
 import { isSameOrigin, type RequestAuth } from "../request-auth.ts";
 import type { Upgrades } from "./upgrades.ts";
 import { PASS, type RouteHandler } from "./table.ts";
@@ -11,10 +14,12 @@ const MAX_CALL_MS = 30 * 60_000;
 
 export function createHoushiarVoiceRoutes(deps: {
   upgrades: Upgrades;
-  key(): string;
-  authorized(auth: RequestAuth): boolean;
+  providerConfigs(): InstanceConfigMap;
+  othersOnLoopback(): boolean;
+  sessions: { onSessionRevoked(callback: (sessionId: string) => void): void };
   signedIn(auth: RequestAuth): boolean;
-}): { route: RouteHandler; close(): void; revoke(sessionId: string): void } {
+}): { route: RouteHandler; close(): void } {
+  const authorized = (auth: RequestAuth) => !azureLiveCallRefusal(auth, { othersOnLoopback: deps.othersOnLoopback() });
   const server = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: MAX_AUDIO });
   const clients = new Map<WebSocket, RequestAuth>();
   deps.upgrades.route((path) => path === PATH);
@@ -24,9 +29,11 @@ export function createHoushiarVoiceRoutes(deps: {
     if (method !== "GET") return json(res, 405, { error: "method not allowed" });
     const pending = deps.upgrades.pending(req);
     if (!pending) return json(res, 426, { error: "WebSocket upgrade required" });
-    if (!isSameOrigin(req) || !deps.authorized(auth) || !deps.signedIn(auth)) return json(res, 403, { error: "forbidden" });
+    if (!isSameOrigin(req) || !authorized(auth) || !deps.signedIn(auth)) return json(res, 403, { error: "forbidden" });
     if (clients.size) return json(res, 409, { error: "A voice call is already running." });
-    const key = deps.key().trim();
+    const entry = deps.providerConfigs().houshiar;
+    const config = entry?.config as { key?: unknown } | undefined;
+    const key = ((typeof config?.key === "string" && config.key) || entry?.environment?.HOUSHIAR_API_KEY || operatorEnvKey("HOUSHIAR_API_KEY") || "").trim();
     if (!key || /[\r\n]/.test(key)) return json(res, 409, { error: "Houshiar API key is not configured.", needsKey: true });
     if (pending.socket.destroyed) return;
     pending.release();
@@ -34,7 +41,7 @@ export function createHoushiarVoiceRoutes(deps: {
       clients.set(ws, auth);
       let voice: HoushiarVoice;
       const stop = () => { voice?.close(); clients.delete(ws); clearInterval(check); clearTimeout(deadline); };
-      const check = setInterval(() => { if (!deps.signedIn(auth) || !deps.authorized(auth)) ws.close(1008, "authorization expired"); }, 15_000);
+      const check = setInterval(() => { if (!deps.signedIn(auth) || !authorized(auth)) ws.close(1008, "authorization expired"); }, 15_000);
       check.unref();
       const deadline = setTimeout(() => ws.close(1000, "call time limit"), MAX_CALL_MS);
       deadline.unref();
@@ -71,9 +78,11 @@ export function createHoushiarVoiceRoutes(deps: {
     });
     res.detachSocket(pending.socket);
   };
+  deps.sessions.onSessionRevoked((sessionId) => {
+    for (const [ws, auth] of clients) if (auth.kind === "session" && auth.session.id === sessionId) ws.terminate();
+  });
   return {
     route,
     close: () => { for (const ws of clients.keys()) ws.terminate(); server.close(); },
-    revoke: (sessionId) => { for (const [ws, auth] of clients) if (auth.kind === "session" && auth.session.id === sessionId) ws.terminate(); },
   };
 }

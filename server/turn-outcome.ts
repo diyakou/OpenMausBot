@@ -2,7 +2,8 @@ import { errorTranscript } from "../shared/client-cancel.ts";
 import { isOutboundTool } from "../shared/outbound.ts";
 import type { RuntimeEvent } from "./contracts.ts";
 import { buildTurnDigest, digestTools } from "./digest.ts";
-import { stopCause } from "./drivers/engine-errors.ts";
+import { httpStatusOf, stopCause } from "./drivers/engine-errors.ts";
+import { classifyError } from "./drivers/retry.ts";
 import type { TurnEvidence } from "./runtime/types.ts";
 import type { Message } from "./store.ts";
 
@@ -112,6 +113,12 @@ export function outwardActions(rows: readonly Message[]): string[] {
   return labels;
 }
 
+export function noRecordedWork(rows: readonly Message[], since: number, stallNoticeId: string | undefined): boolean {
+  if (!stallNoticeId || !rows.some(row => row.id === stallNoticeId && row.kind === "activity" && row.tool?.ok === false)) return false;
+  return nothingRan(rows, since, undefined) && !rows.some(row => row.attachments?.length ||
+    (row.role === "bot" && row.kind === "activity" && row.id !== stallNoticeId));
+}
+
 export function turnEvidence(rows: readonly Message[]): TurnEvidence {
   const tools = toolRows(rows);
   const errors = tools.filter((row) => row.tool!.ok === false).map((row) => {
@@ -132,4 +139,26 @@ function clip(text: string, max: number): string {
 function sentence(text: string): string {
   const capital = `${text.charAt(0).toUpperCase()}${text.slice(1)}`;
   return /[.!?…"]$/.test(capital) ? capital : `${capital}.`;
+}
+
+/**
+ * True when the failed turn left nothing behind: no tool call, no reply, no file. Its own failure row, the
+ * engine's limit sentence (`stopError`, sometimes sent as reply text), a summary of the conversation's earlier context,
+ * the screen captured as the turn settles and the hand-off's request card, written just before the turn (sometimes in
+ * the same millisecond), do not count. With `replyText: false` a text row counts for its files, not its words. A voice note is
+ * not one of them: the harness adds its own to a reply, and one the bot recorded already has its tool call.
+ */
+export function nothingRan(rows: readonly Message[], since: number, turnId: string | undefined, stopError?: string, { replyText = true } = {}): boolean {
+  const said = stopError?.trim();
+  // The turn's digest is written after it ends and only sums it up.
+  return !rows.some((row) => row.at >= since && row.role === "bot" && row.kind !== "digest" && row.kind !== "compaction" && row.kind !== "screen" && row.roomRequest?.phase !== "request" && (!turnId || !row.turnId || row.turnId === turnId) && (
+    row.kind === "activity" ? Boolean(row.tool?.itemId)
+      : row.kind === "text" ? (replyText ? Boolean(row.text?.trim()) && row.text!.trim() !== said : Boolean(row.attachments?.some((file) => file.kind !== "audio")))
+        : true));
+}
+
+/** Security invariant: the server log gets the failure's class and HTTP status, never the provider's words, which can name the account. */
+export function logFailedTurn(event: { threadId: string; turnId?: string; message: string }): void {
+  const status = httpStatusOf(event.message);
+  console.warn(`[omb-turn] thread=${event.threadId} turn=${event.turnId ?? "none"} failed: ${classifyError({ text: event.message }).reason}${status ? ` HTTP ${status}` : ""}`);
 }

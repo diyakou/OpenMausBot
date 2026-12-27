@@ -11,9 +11,7 @@ import {
   saveSidebarWidth,
 } from "@/lib/sidebar-preferences";
 
-export function sidebarDefaultWidth(simple: boolean): number {
-  return simple ? 280 : 320;
-}
+export const SIDEBAR_DEFAULT_WIDTH = 280;
 
 /** Narrower than this, the sidebar's dragged edge leaves its column of avatars; wider again, the sidebar opens. */
 export const AVATARS_BELOW = 160;
@@ -37,7 +35,7 @@ export function useSidebarWidth({ simple, sidePanelOpen, sidebarRef }: {
   sidebarRef: RefObject<HTMLElement | null>;
 }) {
   const key = simple ? SIMPLE_SIDEBAR_WIDTH_KEY : SIDEBAR_WIDTH_KEY;
-  const defaultWidth = sidebarDefaultWidth(simple);
+  const defaultWidth = SIDEBAR_DEFAULT_WIDTH;
   const cap = simple ? 400 : 480;
   const maxWidth = sidePanelOpen ? defaultWidth : Math.min(cap, window.innerWidth - 320);
   const [savedWidth, setSavedWidth] = useState<number | null>(() => loadSidebarWidth(undefined, key));
@@ -133,8 +131,8 @@ export function SidebarResizeHandle({ sizing, sidebarRef, avatars, avatarsWidth,
       aria-valuenow={avatars ? avatarsWidth : sizing.valueNow}
       tabIndex={0}
       data-sidebar-resize={dragging ? "dragging" : ""}
-      className={cn("absolute inset-y-0 -right-1.5 z-20 hidden w-3 cursor-col-resize touch-none outline-none md:block",
-        "after:absolute after:inset-y-0 after:left-[5px] after:w-0.5 focus-visible:after:bg-focus")}
+      className={cn("absolute inset-y-0 -end-1.5 z-20 hidden w-3 cursor-col-resize touch-none outline-none md:block",
+        "after:absolute after:inset-y-0 after:left-[5px] after:w-0.5 hover:after:bg-ink/20 focus-visible:after:bg-focus", dragging && "after:bg-focus")}
       style={style}
       onPointerDown={(event) => {
         if (event.button !== 0) return;
@@ -147,7 +145,9 @@ export function SidebarResizeHandle({ sizing, sidebarRef, avatars, avatarsWidth,
       onPointerMove={(event) => {
         const current = drag.current;
         if (!current || !event.currentTarget.hasPointerCapture(event.pointerId)) return;
-        const wanted = event.clientX - (sidebarRef.current?.getBoundingClientRect().left ?? 0);
+        const bounds = sidebarRef.current?.getBoundingClientRect();
+        if (!bounds) return;
+        const wanted = document.documentElement.dir === "rtl" ? bounds.right - event.clientX : event.clientX - bounds.left;
         const next = nextEdgeDrag(current.state, wanted, current.from);
         if (next.avatars !== current.state.avatars) {
           sizing.snap();
@@ -158,12 +158,23 @@ export function SidebarResizeHandle({ sizing, sidebarRef, avatars, avatarsWidth,
         const width = next.following ? sizing.resizeTo(wanted) : null;
         if (width !== null) event.currentTarget.setAttribute("aria-valuenow", String(width));
       }}
+      onDoubleClick={() => {
+        if (avatars) onAvatars(false);
+        sizing.stepResize(sizing.defaultWidth - sizing.valueNow);
+      }}
       onPointerUp={end}
       onPointerCancel={end}
       onKeyDown={(event) => {
+        if (event.key === "Home" || event.key === "End") {
+          event.preventDefault();
+          const collapse = event.key === "Home";
+          if (collapse !== avatars) onAvatars(collapse);
+          if (!collapse) sizing.stepResize(sizing.maxWidth - sizing.valueNow);
+          return;
+        }
         if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
         event.preventDefault();
-        const wider = event.key === "ArrowRight";
+        const wider = event.key === (document.documentElement.dir === "rtl" ? "ArrowLeft" : "ArrowRight");
         if (avatars) { if (wider) onAvatars(false); return; }
         if (!wider && sizing.atMinimum()) onAvatars(true);
         else sizing.stepResize(wider ? 16 : -16);

@@ -12,7 +12,7 @@ import { z } from "zod";
 import { botAvatarUrlSchema } from "../../shared/bot-avatar.ts";
 import type { PersonPresence } from "../../shared/team-presence.ts";
 import { botOwner, nameFromEmail, ownerEmail } from "../../shared/bot-owner.ts";
-import { attachmentExists, readAttachment } from "../attachments.ts";
+import { attachmentExists, attachmentExistsAsync, readAttachmentAsync } from "../attachments.ts";
 import { setReportsTo } from "../bot-owners.ts";
 import type { CloudTeam } from "../cloud-team.ts";
 import { personKey } from "../person-key.ts";
@@ -88,7 +88,7 @@ export function createTeamOwnerRoutes(deps: TeamOwnerRouteDeps): RouteHandler {
     };
 
     if (listing) {
-      return json(res, 200, { people: members().map(({ email, role }) => {
+      return json(res, 200, { ...(me ? { directMessages: true } : {}), people: members().map(({ email, role }) => {
         const avatarUrl = me ? profileOf(email).avatarUrl : undefined;
         return { email, name: nameOf(email), role, ...(email === me ? { you: true } : {}),
           ...(avatarUrl && storedPicture(avatarUrl) ? { pictureUrl: teamPictureUrl(email, avatarUrl) } : {}),
@@ -101,14 +101,17 @@ export function createTeamOwnerRoutes(deps: TeamOwnerRouteDeps): RouteHandler {
       const email = members().find((person) => personKey({ id: "", email: person.email }) === picture[1])?.email;
       const avatarUrl = email ? profileOf(email).avatarUrl : undefined;
       const name = storedPicture(avatarUrl);
-      const stored = name ? readAttachment(name) : null;
-      if (!avatarUrl || !stored) return json(res, 404, { error: "no such picture" });
-      // Revalidated on every use, so the member check above runs each time; the address changes with the picture.
-      const headers = { "content-type": stored.mime, "cache-control": "private, no-cache", etag: `"${pictureVersion(avatarUrl)}"`, "x-content-type-options": "nosniff" };
-      if (req.headers["if-none-match"] === headers.etag) {
-        res.writeHead(304, headers);
+      if (!avatarUrl || !name) return json(res, 404, { error: "no such picture" });
+      const etag = `"${pictureVersion(avatarUrl)}"`;
+      // Short-circuit revalidation before reading bytes from disk.
+      if (req.headers["if-none-match"] === etag && await attachmentExistsAsync(name)) {
+        res.writeHead(304, { "cache-control": "private, no-cache", etag, "x-content-type-options": "nosniff" });
         return void res.end();
       }
+      const stored = await readAttachmentAsync(name);
+      if (!stored) return json(res, 404, { error: "no such picture" });
+      // Revalidated on every use, so the member check above runs each time; the address changes with the picture.
+      const headers = { "content-type": stored.mime, "cache-control": "private, no-cache", etag, "x-content-type-options": "nosniff" };
       res.writeHead(200, { ...headers, "content-length": String(stored.bytes.byteLength) });
       return void res.end(stored.bytes);
     }
@@ -128,7 +131,7 @@ export function createTeamOwnerRoutes(deps: TeamOwnerRouteDeps): RouteHandler {
       if (parsed.data.botIds.some((id) => deps.store.bot(id) && !deps.sees(auth, id))) return json(res, 404, userError("serverError.owner.unavailable"));
       const botIds = parsed.data.botIds.filter((id) => !deps.store.bot(id)?.defaultBot?.person);
       const owners = new Map(botIds.map((id) => { const one = deps.store.bot(id); return [id, one && botOwner(one)]; }));
-      const changed = setReportsTo(deps.store, botIds, email);
+      const changed = setReportsTo(deps.store, botIds, email, "nothing");
       if (!changed.ok) return changed.reason === "chief-conflict" ? conflict(email) : json(res, 404, userError("serverError.owner.unavailable"));
       for (const updated of changed.bots) recordOwner(auth, updated, owners.get(updated.id));
       return json(res, 200, { bots: changed.bots.map((bot) => deps.publicBot(bot)) });

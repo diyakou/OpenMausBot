@@ -13,6 +13,7 @@ const fixture = vi.hoisted(() => {
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {} });
   return { instances: [] as InstanceInfo[], modelVariantSessions: {} as AppState["modelVariantSessions"], dispatch: vi.fn() };
 });
+vi.mock("@/state/store-select", async (importOriginal) => (await import("@/testing/plain-store-select")).plainStoreSelect(await importOriginal()));
 vi.mock("@/state/store", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/state/store")>()),
   useStore: () => ({
@@ -73,27 +74,19 @@ function renderEffort(instances: InstanceInfo[], effort?: EffortLevel): string {
 describe("EffortRow", () => {
   it("uses a compact dropdown without changing scope or conflating None with Default", () => {
     fixture.instances = [engine(["none", "low", "high"])];
-    const row = EffortRow({ bot: bot("high"), threadId: "independent-thread", updateBotDefault: true, compact: true })!;
+    const row = EffortRow({ bot: bot("high"), threadId: "independent-thread", compact: true })!;
     const select = Children.toArray(row.props.children).at(-1) as ReactElement<{ value: string; onChange: (event: ChangeEvent<HTMLSelectElement>) => void }>;
     expect(select.type).toBe(Select);
     expect(select.props.value).toBe("high");
     for (const value of ["none", ""]) {
       select.props.onChange({ target: { value } } as ChangeEvent<HTMLSelectElement>);
-      expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "setModel", botId: "atlas", threadId: "independent-thread", updateBotDefault: true,
+      expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "setModel", botId: "atlas", threadId: "independent-thread",
         selection: { instanceId: "codex", model: "gpt-5.6", effort: value || undefined } });
     }
     const markup = renderToStaticMarkup(createElement(EffortRow, { bot: bot(), compact: true }));
     expect(markup).toContain('aria-label="Reasoning effort"');
-    expect(markup).not.toContain("<button");
+    expect([...markup.matchAll(/<button[^>]*>/g)].map(([tag]) => tag.includes('aria-haspopup="listbox"')), "only the dropdown's own trigger").toEqual([true]);
     expect([...markup.matchAll(/<option[^>]*>([^<]+)</g)].map((match) => match[1])).toEqual(["Default", "None", "Low", "High"]);
-  });
-  it("can apply effort to the pinned thread and bot default together", () => {
-    fixture.instances = [engine(["high"])];
-    const row = EffortRow({ bot: bot(), threadId: "thread-atlas", updateBotDefault: true })!;
-    const levels = Children.toArray(row.props.children).at(-1) as ReactElement<{ children: ReactNode }>;
-    const high = Children.toArray(levels.props.children)[1] as ReactElement<{ onClick: () => void }>;
-    high.props.onClick();
-    expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "setModel", botId: "atlas", threadId: "thread-atlas", updateBotDefault: true, selection: { instanceId: "codex", model: "gpt-5.6", effort: "high" } });
   });
   it("pins thread effort changes without changing profile defaults", () => {
     fixture.instances = [engine(["high"])];
@@ -130,8 +123,34 @@ describe("EffortRow", () => {
     expect(pressed(renderEffort([engine(["low", "high"])]))).toBe("Default");
   });
 
-  it("renames xhigh, the one level that does not capitalize cleanly", () => {
-    expect(renderEffort([engine(["xhigh"])])).toContain(">X-High<");
+  it("offers per-model effort levels (including Ultra) and clears unsupported effort on switch", () => {
+    const tieredEngine: InstanceInfo = {
+      ...engine(["low", "medium", "high", "xhigh", "max", "ultra"]),
+      models: {
+        default: "gpt-6.2-sol",
+        options: [
+          { id: "gpt-6.2-sol", label: "GPT-6.2-Sol", effortLevels: ["low", "medium", "high", "xhigh", "max", "ultra"] },
+          { id: "gpt-6-luna", label: "GPT-6-Luna", effortLevels: ["low", "medium", "high", "xhigh", "max"] },
+        ],
+      },
+    };
+    fixture.instances = [tieredEngine];
+
+    const solMarkup = renderToStaticMarkup(createElement(EffortRow, {
+      bot: { ...bot("ultra"), modelSelection: { instanceId: "codex", model: "gpt-6.2-sol", effort: "ultra" } },
+    }));
+    expect(levelButtons(solMarkup).map((button) => button.label)).toEqual(["Default", "Low", "Medium", "High", "X-High", "Max", "Ultra"]);
+
+    const lunaMarkup = renderToStaticMarkup(createElement(EffortRow, {
+      bot: { ...bot(), modelSelection: { instanceId: "codex", model: "gpt-6-luna" } },
+    }));
+    expect(levelButtons(lunaMarkup).map((button) => button.label)).toEqual(["Default", "Low", "Medium", "High", "X-High", "Max"]);
+
+    expect(modelSelectionForPick(
+      { instanceId: "codex", model: "gpt-6.2-sol", effort: "ultra" },
+      tieredEngine,
+      "gpt-6-luna",
+    )).toEqual({ instanceId: "codex", model: "gpt-6-luna" });
   });
 });
 
@@ -241,10 +260,10 @@ describe("OpenCode model variants", () => {
 
   it("keeps the saved choice after reload while allowing profile choices to update the profile", () => {
     expect(levelButtons(render("minimal")).find((button) => button.pressed)?.label).toBe("Minimal");
-    const row = ModelVariantRow({ bot: selected(), updateBotDefault: true })!;
+    const row = ModelVariantRow({ bot: selected() })!;
     const group = Children.toArray(row.props.children).at(-1) as ReactElement<{ children: ReactNode }>;
     (Children.toArray(group.props.children)[1] as ReactElement<{ onClick: () => void }>).props.onClick();
-    expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "setModel", botId: "atlas", threadId: undefined, updateBotDefault: true,
+    expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "setModel", botId: "atlas", threadId: undefined,
       selection: { instanceId: "opencode", model: "provider/model", variant: "minimal" } });
   });
 
@@ -313,7 +332,7 @@ describe("ModelPicker trigger", () => {
     expect(markup).toContain("GPT-5.6");
     expect(effortChip(markup)).toBeUndefined();
     expect(markup).not.toContain("effort");
-    expect(markup).toContain("@max-4xl/chathead:size-[30px]");
+    expect(markup).toContain("@max-4xl/chathead:size-9");
     expect(markup).not.toContain("data-model-account-compact");
   });
 
@@ -328,17 +347,18 @@ describe("ModelPicker trigger", () => {
     expect(markup).toMatch(/<span data-model-account[^>]*>Work · <\/span>/);
     expect(markup).not.toMatch(/<span data-model-account[^>]*>Personal/);
     expect(markup).toMatch(/<span data-model-account-compact="true" class="hidden max-w-20 truncate @max-4xl\/chathead:inline">Work<\/span><span class="[^"]*@max-4xl\/chathead:hidden"/);
-    expect(markup).not.toContain("@max-4xl/chathead:size-[30px]");
+    expect(markup).not.toContain("@max-4xl/chathead:size-9");
   });
 });
 
+const none: ReadonlySet<string> = new Set();
 describe("OpenAI sign-ins in the rail", () => {
   const codex: InstanceInfo = { ...engine(), instanceId: "codex", driverKind: "codex", displayName: "Codex" };
   const plan: InstanceInfo = { ...engine(), instanceId: "chatgpt", driverKind: "codex", displayName: "ChatGPT plan" };
   const apiKey: InstanceInfo = { ...engine(), instanceId: "openai", driverKind: "openai-compat", displayName: "OpenAI", access: "api" };
 
   it("folds Codex and the ChatGPT plan into one OpenAI button, apart from the API-key OpenAI", () => {
-    const markup = renderToStaticMarkup(createElement(ModelEngineRail, {
+    const markup = renderToStaticMarkup(createElement(ModelEngineRail, { used: none,
       instances: [codex, plan, apiKey], selectedInstance: plan, onSelect: () => {},
     }));
     expect(markup.match(/aria-label="OpenAI"/g)).toHaveLength(2);
@@ -350,7 +370,7 @@ describe("OpenAI sign-ins in the rail", () => {
 
   it("opens the remembered OpenAI sign-in", () => {
     const onSelect = vi.fn();
-    const rail = ModelEngineRail({ instances: [codex, plan], openaiInstance: plan, onSelect });
+    const rail = ModelEngineRail({ used: none, instances: [codex, plan], openaiInstance: plan, onSelect });
     const button = Children.toArray(rail.props.children).find((child) => (child as ReactElement).type === "button") as ReactElement<{ onClick: () => void }>;
     button.props.onClick();
     expect(onSelect).toHaveBeenLastCalledWith(plan);
@@ -365,7 +385,7 @@ describe("Claude provider and account selection", () => {
 
   it("renders one Claude provider across Cloud and Local, pressed for either account", () => {
     for (const selectedInstance of [personal, work]) {
-      const markup = renderToStaticMarkup(createElement(ModelEngineRail, {
+      const markup = renderToStaticMarkup(createElement(ModelEngineRail, { used: none,
         instances: [engine(), personal, work], selectedInstance, claudeInstance: work, onSelect: () => {},
       }));
       expect(markup.match(/aria-label="Claude"/g)).toHaveLength(1);
@@ -378,7 +398,7 @@ describe("Claude provider and account selection", () => {
   });
 
   it("gives a custom endpoint and Bedrock their own buttons, apart from the Claude accounts", () => {
-    const markup = renderToStaticMarkup(createElement(ModelEngineRail, {
+    const markup = renderToStaticMarkup(createElement(ModelEngineRail, { used: none,
       instances: [personal, work, endpoint, bedrock], selectedInstance: endpoint, onSelect: () => {},
     }));
     expect(markup.match(/aria-label="Claude"/g)).toHaveLength(1);
@@ -391,11 +411,20 @@ describe("Claude provider and account selection", () => {
   it("opens the remembered concrete Claude account, falling back to the first account", () => {
     const onSelect = vi.fn();
     for (const claudeInstance of [work, undefined]) {
-      const rail = ModelEngineRail({ instances: [personal, work], claudeInstance, onSelect });
+      const rail = ModelEngineRail({ used: none, instances: [personal, work], claudeInstance, onSelect });
       const button = Children.toArray(rail.props.children).find((child) => (child as ReactElement).type === "button") as ReactElement<{ onClick: () => void }>;
       button.props.onClick();
       expect(onSelect).toHaveBeenLastCalledWith(claudeInstance ?? personal);
     }
+  });
+
+  it("dots the Claude button for the account in use that is signed out, never for one nothing uses", () => {
+    const out = (instance: InstanceInfo): InstanceInfo => ({ ...instance, snapshot: { ...instance.snapshot, state: "available", authenticated: false } });
+    const dotted = (instances: InstanceInfo[], used: string[]) =>
+      renderToStaticMarkup(createElement(ModelEngineRail, { instances, claudeInstance: instances[0], used: new Set(used), onSelect: () => {} })).includes("bg-warning");
+    expect(dotted([personal, out(work)], [personal.instanceId])).toBe(false);
+    expect(dotted([out(personal), work], [work.instanceId])).toBe(false);
+    expect(dotted([personal, out(work)], [work.instanceId])).toBe(true);
   });
 
   it("shows the icon of the concrete Claude account the rail selects", () => {
@@ -403,7 +432,7 @@ describe("Claude provider and account selection", () => {
     const workIcon: InstanceInfo = { ...work, icon: { kind: "preset", preset: "azure" } };
     for (const claudeInstance of [workIcon, undefined]) {
       const target = claudeInstance ?? personalIcon;
-      const rail = ModelEngineRail({ instances: [personalIcon, workIcon], claudeInstance, onSelect: () => {} });
+      const rail = ModelEngineRail({ used: none, instances: [personalIcon, workIcon], claudeInstance, onSelect: () => {} });
       const button = Children.toArray(rail.props.children).find((child) => (child as ReactElement).type === "button") as ReactElement<{ children: ReactNode }>;
       const mark = Children.toArray(button.props.children)[0] as ReactElement<{ instance: InstanceInfo }>;
       expect(mark.props.instance).toBe(target);
@@ -426,10 +455,10 @@ describe("Claude provider and account selection", () => {
 describe("organisation policy", () => {
   it("shows an engine the organisation disallows as managed and dimmed, not hidden", () => {
     const blocked: InstanceInfo = { ...engine(), policy: { organizationName: "Fixture Agency", reason: "Fixture Agency allows only company models on this computer. Choose a Company model for this bot." } };
-    const markup = renderToStaticMarkup(createElement(ModelEngineRail, { instances: [blocked], onSelect: () => {} }));
+    const markup = renderToStaticMarkup(createElement(ModelEngineRail, { used: none, instances: [blocked], onSelect: () => {} }));
     expect(markup).toContain('aria-label="OpenAI · Managed by Fixture Agency"');
     expect(markup).toContain("opacity-40");
-    const allowed = renderToStaticMarkup(createElement(ModelEngineRail, { instances: [engine()], onSelect: () => {} }));
+    const allowed = renderToStaticMarkup(createElement(ModelEngineRail, { used: none, instances: [engine()], onSelect: () => {} }));
     expect(allowed).not.toContain("Managed by");
   });
 });

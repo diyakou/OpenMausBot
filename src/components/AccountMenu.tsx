@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { Check, LogOut, Plus, UserRound, X } from "lucide-react";
-import type { AccountsView, AccountSwitchResult, RailOpenResult } from "../../electron/cloud-account.mjs";
+import type { AccountsSheetRequest, AccountsView, AccountSwitchResult, RailOpenResult } from "../../electron/cloud-account.mjs";
 import { cn } from "@/lib/cn";
-import type { CloudSignInPhase } from "@/lib/cloud-plan";
+import { blockedProblem, type CloudSignInPhase } from "@/lib/cloud-plan";
 import { t } from "@/lib/i18n";
 import { usePlaces } from "@/lib/places";
 import { CLOSE, Heading, PRIMARY, QUIET, SCREEN, SHEET } from "./cloud-buy/parts";
@@ -32,6 +32,20 @@ export function switchNote(result: Pick<RailOpenResult | AccountSwitchResult, "o
   }
 }
 
+/** Whether main will open the accounts sheet from this page (a refused click would do nothing, so the row waits for a yes). */
+export function useSheetOffered(enabled = true): boolean {
+  const remote = window.ogb?.accountSheet;
+  const [offered, setOffered] = useState(false);
+  useEffect(() => {
+    if (!enabled || !remote) return;
+    let alive = true;
+    setOffered(false); // a new check starts from "no", so an old yes never shows while it is pending
+    void remote.offered().then((yes) => { if (alive) setOffered(yes === true); }).catch(() => { if (alive) setOffered(false); });
+    return () => { alive = false; };
+  }, [enabled, remote]);
+  return enabled && offered && Boolean(remote);
+}
+
 /** Who is signed in on this device, on this app's own page; on any other page, only whether main offers the sheet. */
 export function useAccounts(): AccountsAccess & { sheet: { email: string | null; note: string | null } | null; closeSheet(): void } {
   const bridge = window.ogb?.remoteClient?.active ? undefined : window.ogb?.accounts;
@@ -39,7 +53,7 @@ export function useAccounts(): AccountsAccess & { sheet: { email: string | null;
   const own = window.ogb?.app?.ownPage === true && Boolean(bridge);
   const places = usePlaces();
   const [view, setView] = useState<AccountsView | null>(null);
-  const [offered, setOffered] = useState(false);
+  const offered = useSheetOffered(!own);
   const [sheet, setSheet] = useState<{ email: string | null; note: string | null } | null>(null);
   useEffect(() => {
     if (!own) return;
@@ -47,12 +61,6 @@ export function useAccounts(): AccountsAccess & { sheet: { email: string | null;
     read();
     return bridge!.onChanged(read);
   }, [own, bridge]);
-  useEffect(() => {
-    if (own || !remote) return;
-    let alive = true;
-    void remote.offered().then((yes) => { if (alive) setOffered(yes === true); }).catch(() => {});
-    return () => { alive = false; };
-  }, [own, remote]);
   return {
     view: own ? view : null,
     openSheet: !own && offered && remote ? () => { void remote.open().catch(() => {}); } : null,
@@ -62,12 +70,6 @@ export function useAccounts(): AccountsAccess & { sheet: { email: string | null;
     sheet,
     closeSheet: () => setSheet(null),
   };
-}
-
-/** The You menu's row for the MausBot Cloud page, on this app's own page: Sign in while nobody is signed in here, so whoever was
- * told to sign in finds the words. Any other page knows nothing of who is signed in. */
-export function cloudRowLabel(view: AccountsView | null): string {
-  return t(view && !view.active ? "accounts.signIn" : "settings.section.cloudAccount");
 }
 
 /** The You menu's last rows: who is signed in here and Sign out. The other accounts are on the rail, and so is Add another account,
@@ -96,15 +98,27 @@ function AddAccount({ start, onDone, onBack }: { start: string; onDone: (note: s
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
   const [browser, setBrowser] = useState(false);
-  const [now, setNow] = useState(Date.now());
-  useEffect(() => { const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, []);
+  const resendAt = phase.step === "code" ? phase.resendAt : 0;
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (!resendAt) return;
+    const current = Date.now();
+    setNow(current);
+    if (current >= resendAt) return;
+    const timer = setInterval(() => {
+      const next = Date.now();
+      setNow(next);
+      if (next >= resendAt) clearInterval(timer);
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [resendAt]);
   useEffect(() => () => { void bridge?.addCancel().catch(() => {}); }, [bridge]);
   const send = () => {
     if (busy || !bridge) return;
     setBusy(true);
     void bridge.addStart(email).then((result) => {
       if (result.outcome === "sent") { setPhase({ step: "code", intent: false, email: result.email, resendAt: result.resendAt, problem: null, triesLeft: null, ...(result.signupOpen === false ? { signupOpen: false } : {}) }); setCode(""); }
-      else setPhase({ step: "email", intent: false, problem: result.outcome });
+      else setPhase({ step: "email", intent: false, problem: result.outcome === "blocked" ? blockedProblem(result) : result.outcome });
     }, () => setPhase({ step: "email", intent: false, problem: "failed" })).finally(() => setBusy(false));
   };
   const verify = (digits: string) => {
@@ -115,7 +129,10 @@ function AddAccount({ start, onDone, onBack }: { start: string; onDone: (note: s
       if (result.outcome === "switched") onDone(null);
       else if (result.outcome === "added") onDone(t("accounts.added", { email: result.email ?? email }));
       else if (result.outcome === "already") onDone(t("accounts.already", { email: result.email ?? email }));
-      else { setCode(""); setPhase({ ...at, problem: result.outcome, triesLeft: result.outcome === "wrong-code" ? result.triesLeft : null }); }
+      else {
+        if (result.outcome !== "failed") setCode("");
+        setPhase({ ...at, problem: result.outcome === "blocked" ? blockedProblem(result) : result.outcome, triesLeft: result.outcome === "wrong-code" ? result.triesLeft : null });
+      }
     }, () => setPhase({ ...at, problem: "failed", triesLeft: null })).finally(() => setBusy(false));
   };
   // The browser's way ends in main, which says how once the list changes: the account in use now, kept for after a move, or the
@@ -176,23 +193,30 @@ export function AccountsSheet({ onClose, adding = null, note: given = null }: { 
           {active && !given && <p data-accounts-active className="truncate text-[14px] text-ink" title={active.email}>{t("accounts.heading")} {active.email}</p>}
           {note && <p role="status" data-accounts-note className="text-[13px] leading-5 text-ink-secondary">{note}</p>}
           {active && !given && <button type="button" data-accounts-sign-out className={PRIMARY} onClick={() => signOut(active.id)}>{t("accounts.signOut")}</button>}
+          {/* Signed out (a server's page has no other sign-in): the sheet would be an empty pill without a way in. */}
+          {view !== null && !active && <button type="button" data-accounts-sign-in className={PRIMARY} onClick={() => setAdd("")}>{t("accounts.signIn")}</button>}
         </div>}
     </div>
   </div></Layer>;
 }
 
-/** The sheet as the rail's page keeps it: asked for by main, from the person's click on the page beside the rail. */
-export function useAccountsSheet(): { open: boolean; close: () => void } {
+/** The sheet as the rail's page keeps it: asked for by main, from the person's click on the page beside the rail, or on
+ * the menu bar's Server list, which opens it as a tab's click would: on an account's sign-in (`adding`), or saying why a
+ * switch didn't go through (`note`). `asked` counts the asks, so each opens the sheet afresh. */
+export function useAccountsSheet(): { open: boolean; adding: string | null; note: string | null; asked: number; close: () => void } {
   const bridge = window.ogb?.accounts;
-  const [open, setOpen] = useState(false);
+  const [sheet, setSheet] = useState<{ adding: string | null; note: string | null; asked: number } | null>(null);
   useEffect(() => {
     if (!bridge) return;
-    void bridge.sheetPending().then((pending) => { if (pending) setOpen(true); }).catch(() => {});
-    return bridge.onOpenSheet(() => setOpen(true));
+    const show = (request: AccountsSheetRequest) => setSheet((was) => ({ adding: typeof request.adding === "string" ? request.adding : null,
+      note: request.outcome ? switchNote({ outcome: request.outcome }) : null, asked: (was?.asked ?? 0) + 1 }));
+    void bridge.sheetPending().then((pending) => { if (pending) show(typeof pending === "object" ? pending : {}); }).catch(() => {});
+    return bridge.onOpenSheet((request) => show(request ?? {}));
   }, [bridge]);
+  const open = sheet !== null;
   useEffect(() => { if (open) void window.ogb?.rail?.expand?.(true)?.catch(() => {}); }, [open]);
-  return { open, close: () => {
-    setOpen(false);
+  return { open, adding: sheet?.adding ?? null, note: sheet?.note ?? null, asked: sheet?.asked ?? 0, close: () => {
+    setSheet(null);
     void window.ogb?.rail?.expand?.(false)?.catch(() => {});
     void bridge?.sheetClosed().catch(() => {});
   } };

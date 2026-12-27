@@ -25,7 +25,7 @@ lines.on('line', (line) => {
 });
 `;
 
-type ChatMessage = { role: string; content?: string; tool_call_id?: string; tool_calls?: Array<{ id: string }> };
+type ChatMessage = { role: string; content?: string; tool_call_id?: string; tool_calls?: Array<{ id: string; function?: { arguments?: string } }> };
 type ChatRequest = {
   messages: ChatMessage[];
   tools?: Array<{ function: { name: string; description?: string } }>;
@@ -50,6 +50,9 @@ function expectMemoryInTurn(request: ChatRequest, text: string) {
   expect(turn.indexOf(MEMORY)).toBeLessThan(turn.lastIndexOf(text));
   expect(turn.slice(-text.length)).toBe(text);
 }
+
+const SECRET_ARGS = `{"content":"${"x".repeat(484)}synthetic-fixture-key${"y".repeat(1_000)}`;
+const SIGNED_CALL_ID = `call_${"a".repeat(18)}__thought__${"YWJj".repeat(1_313)}`;
 
 it.each(["openaiCompat", "groq", "meta"] as const)("%s runs structured MCP calls through real harness approval and continuation, preserving text and cancellation", async instanceId => {
   const requests: ChatRequest[] = [];
@@ -77,13 +80,19 @@ it.each(["openaiCompat", "groq", "meta"] as const)("%s runs structured MCP calls
     }
     const toolResult = request.messages.find((message) => message.role === "tool");
     const name = request.tools?.find((tool) => tool.function.description?.includes("disposable verification artifact"))?.function.name;
-    const call = { index: 0, id: "fixture-call", type: "function", function: { name: name ?? "fixture_write_file", arguments: '{"content":"verified"}' } };
+    const call = { index: 0, id: scenario === "allow" ? SIGNED_CALL_ID : "fixture-call", type: "function", function: { name: name ?? "fixture_write_file", arguments: '{"content":"verified"}' } };
     const frame = (delta: unknown, finish_reason: string | null) => `data: ${JSON.stringify({ choices: [{ index: 0, delta, finish_reason }] })}\n\n`;
     res.writeHead(200, { "content-type": "text/event-stream" });
     if (toolResult) {
       res.end(frame({ content: ["allow", "selected", "announced"].includes(scenario) ? "The artifact was created." : "The operation was denied." }, "stop") + "data: [DONE]\n\n");
     } else if (scenario === "announced" && !request.messages.some(message => message.role === "assistant" && message.content === ANNOUNCEMENT)) {
       res.end(frame({ content: ANNOUNCEMENT }, "stop") + "data: [DONE]\n\n");
+    } else if (scenario === "bad-args") {
+      // Arguments that parse but are not an object: strict providers answer 400 if the call is replayed as sent.
+      res.end(frame({ tool_calls: [{ ...call, function: { name: call.function.name, arguments: '["verified"]' } }] }, "tool_calls") + "data: [DONE]\n\n");
+    } else if (scenario === "bad-args-secret") {
+      // Broken-off arguments with the API key across the 500-character cut of the quote the tool result shows.
+      res.end(frame({ tool_calls: [{ ...call, function: { name: call.function.name, arguments: SECRET_ARGS } }] }, "tool_calls") + "data: [DONE]\n\n");
     } else if (["text", "ordinary", "scope-empty", "tools-off"].includes(scenario)) {
       res.end(frame({ content: scenario === "text" ? JSON.stringify(call) : "Hello from the fixture." }, "stop") + "data: [DONE]\n\n");
     } else {
@@ -129,7 +138,7 @@ it.each(["openaiCompat", "groq", "meta"] as const)("%s runs structured MCP calls
     writeFileSync(mcpScript, MCP_FIXTURE);
     // A server is started once to check it starts for the bots that use it; the starter bot uses none of these.
     for (const starter of (await api("GET", "/api/bots")).bots) await api("PATCH", `/api/bots/${starter.id}`, { mcpServers: [] });
-    for (const mode of ["allow", "deny", "cancel", "text", "ordinary", "selected", "scope-empty", ...(instanceId === "openaiCompat" ? ["announced"] : []), "tools-off"]) {
+    for (const mode of ["allow", "deny", "cancel", "text", "ordinary", "selected", "scope-empty", ...(instanceId === "openaiCompat" ? ["announced", "bad-args", "bad-args-secret"] : []), "tools-off"]) {
       scenario = mode;
       const artifact = join(fixture.info.dataDir, `${mode}-artifact.txt`);
       const startupMarker = join(fixture.info.dataDir, `${mode}-mcp-started.txt`);
@@ -188,19 +197,44 @@ it.each(["openaiCompat", "groq", "meta"] as const)("%s runs structured MCP calls
         const continued = requests.at(-1)!;
         if (mode !== "announced") expect(delivered(continued)).toEqual(first);
         const result = continued.messages.find((message) => message.role === "tool");
-        expect(result?.tool_call_id).toBe("fixture-call");
+        expect(result?.tool_call_id).toBe(mode === "allow" ? SIGNED_CALL_ID : "fixture-call");
         expect(continued.messages.some((message) => message.role === "assistant" && message.tool_calls?.some((call) => call.id === result?.tool_call_id))).toBe(true);
         if (["allow", "selected", "announced"].includes(mode)) {
           expect(settled.status).toBe("settled");
           expect(readFileSync(artifact, "utf8")).toBe("verified");
           expect(result?.content).toContain("created verification artifact");
           expect(messages.messages.some((message: any) => message.text?.includes("The artifact was created."))).toBe(true);
+          if (mode === "allow") {
+            const state = await api("GET", "/api/bots");
+            expect(state.bots.find((item: any) => item.id === bot.id).messages.some((message: any) => message.tool?.itemId === SIGNED_CALL_ID && message.tool.ok === true)).toBe(true);
+          }
           if (mode === "selected") expect(requests[before]!.tools?.map((tool) => tool.function.name)).toEqual(["selected_write_file"]);
         } else {
           expect(settled.status).toBe("failed");
           expect(result?.content).toMatch(/denied/i);
           expect(existsSync(artifact)).toBe(false);
         }
+      } else if (mode === "bad-args-secret") {
+        expect(settled.status).toBe("failed");
+        expect(requests.length).toBeGreaterThanOrEqual(before + 2);
+        const replayed = requests.slice(before + 1);
+        const result = replayed[0]!.messages.find((message) => message.role === "tool");
+        expect(result?.tool_call_id).toBe("fixture-call");
+        expect(JSON.parse(result?.content ?? "{}")).toEqual({ ok: false, result: `tool arguments are not complete JSON; you sent ${SECRET_ARGS.length} characters: {"content":"${"x".repeat(484)}[red … ${"y".repeat(500)}` });
+        expect(result?.content).not.toContain("synt");
+        expect(replayed.flatMap((request) => request.messages).flatMap((message) => message.tool_calls ?? []).every((call) => call.function?.arguments === "{}")).toBe(true);
+        expect(existsSync(artifact)).toBe(false);
+      } else if (mode === "bad-args") {
+        // A failed tool call ends the turn as failed, like a denied one; what matters is the replay the provider receives.
+        expect(settled.status).toBe("failed");
+        expect(requests.length).toBeGreaterThanOrEqual(before + 2);
+        const replayed = requests[before + 1]!.messages;
+        const result = replayed.find((message) => message.role === "tool");
+        expect(result?.tool_call_id).toBe("fixture-call");
+        expect(replayed.find((message) => message.tool_calls?.some((call) => call.id === result?.tool_call_id))?.tool_calls?.[0]?.function?.arguments).toBe("{}");
+        expect(JSON.parse(result?.content ?? "{}")).toEqual({ ok: false, result: 'tool arguments must be a JSON object; you sent 12 characters: ["verified"]' });
+        expect(requests.slice(before + 1).flatMap((request) => request.messages).flatMap((message) => message.tool_calls ?? []).every((call) => call.function?.arguments === "{}")).toBe(true);
+        expect(existsSync(artifact)).toBe(false);
       } else {
         expect(requests).toHaveLength(before + 1);
         expect(existsSync(artifact)).toBe(false);

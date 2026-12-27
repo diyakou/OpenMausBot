@@ -5,12 +5,21 @@ import type { Completion, OpenAIChatMessage } from "./openai-chat.ts";
 import type { ChatContentPart } from "./chat-images.ts";
 import type { ChatToolDefinition } from "./chat-mcp-tools.ts";
 import { ChatProtocolError, ChatToolCalls, object } from "./openai-chat-protocol.ts";
+import { SseFrames, sseFrameData } from "./sse-frames.ts";
 
 export type ResponseItem = Record<string, unknown>;
 
 /** `chat-reasoning-off` is Chat Completions with `reasoning_effort: "none"`, which the refusal itself offers. */
 export type ModelRoute = "chat" | "responses" | "chat-reasoning-off";
 export type RouteRefusal = "tools-need-responses" | "responses-unavailable" | "summaries-refused";
+
+export function selectedReasoningEffort(body: Record<string, unknown>, route: ModelRoute, variant?: string, selectedWithoutEffort = false): unknown {
+  const effort = body.reasoning_effort ?? object(body.reasoning)?.effort;
+  if (route === "chat-reasoning-off" && variant && (effort === undefined ? selectedWithoutEffort : effort !== "none")) {
+    throw new ChatProtocolError("This endpoint requires disabling reasoning to use tools. Your selected effort was not changed; use the provider default or choose another endpoint.");
+  }
+  return effort;
+}
 
 export class ModelRouteRefused extends Error {
   readonly refusal: RouteRefusal;
@@ -161,6 +170,7 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array> | nul
   let usage: Completion["usage"] = null;
   const streamed = new Set<unknown>();
   const done = new Map<number, ResponseItem>();
+  const finishedItems = new Set<string>();
   const calls = new ChatToolCalls();
   let callCount = 0;
 
@@ -180,6 +190,7 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array> | nul
   };
   const finishItem = (item: ResponseItem, position: number) => {
     done.set(position, item);
+    if (typeof item.id === "string") finishedItems.add(item.id);
     if (item.type === "function_call") {
       calls.add([{ index: callCount++, id: item.call_id, type: "function", function: { name: item.name, arguments: item.arguments } }], true);
     } else if (item.type === "message" && !streamed.has(item.id)) {
@@ -189,11 +200,19 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array> | nul
     }
   };
   const finish = (response: Record<string, unknown> | undefined) => {
-    if (!done.size && Array.isArray(response?.output)) {
-      for (const [position, item] of response.output.entries()) if (object(item)) finishItem(item as ResponseItem, position);
+    if (Array.isArray(response?.output)) {
+      // Items the stream never finished (a cut message) join from the final output; one without an id only when nothing
+      // finished, so a call already finished under another position can never run twice.
+      const none = !done.size;
+      for (const [position, item] of response.output.entries()) {
+        const known = object(item) ? (item as ResponseItem).id : undefined;
+        if (object(item) && !done.has(position) && (typeof known === "string" ? !finishedItems.has(known) : none)) finishItem(item as ResponseItem, position);
+      }
     }
     const used = object(response?.usage);
-    if (used) usage = { input: Number(used.input_tokens) || 0, output: Number(used.output_tokens) || 0 };
+    const cachedInput = object(used?.input_tokens_details)?.cached_tokens;
+    if (used) usage = { input: Number(used.input_tokens) || 0, output: Number(used.output_tokens) || 0,
+      ...(typeof cachedInput === "number" && Number.isFinite(cachedInput) && cachedInput >= 0 ? { cachedInput } : {}) };
   };
   const failure = (error: Record<string, unknown> | undefined) => {
     const code = typeof error?.code === "string" ? error.code : "";
@@ -239,24 +258,30 @@ export async function readResponsesStream(body: ReadableStream<Uint8Array> | nul
 
   const reader = body.getReader();
   const decoder = new TextDecoder();
-  let buffer = "";
+  const frames = new SseFrames(MAX_FRAME_CHARS);
+  const consumeFrame = (frame: string): boolean => {
+    const data = sseFrameData(frame);
+    if (data === undefined) return false;
+    let event: Record<string, unknown> | undefined;
+    try { event = object(JSON.parse(data)); }
+    catch { throw new ChatProtocolError("provider stream contained a malformed event"); }
+    return event ? consume(event) : false;
+  };
   let ended = false;
   try {
     while (!ended) {
       const { done: closed, value } = await reader.read();
-      if (closed) throw new ChatProtocolError("Stream ended before completion");
+      if (closed) {
+        ended = frames.push(decoder.decode()).some((frame) => consumeFrame(frame));
+        // Keep accepting a complete final event when the provider omits only the blank separator.
+        if (!ended && frames.tail.endsWith("\n")) ended = frames.end().some((frame) => consumeFrame(frame));
+        if (ended) break;
+        throw new ChatProtocolError("Stream ended before completion");
+      }
       handlers.onBytes();
-      buffer += decoder.decode(value, { stream: true });
-      if (buffer.length > MAX_FRAME_CHARS) throw new ChatProtocolError("provider stream frame exceeded the size limit");
-      let newline: number;
-      while (!ended && (newline = buffer.indexOf("\n")) !== -1) {
-        const line = buffer.slice(0, newline).trim();
-        buffer = buffer.slice(newline + 1);
-        if (!line.startsWith("data:")) continue;
-        let event: Record<string, unknown> | undefined;
-        try { event = object(JSON.parse(line.slice(5).trim())); }
-        catch { throw new ChatProtocolError("provider stream contained a malformed event"); }
-        if (event) ended = consume(event);
+      for (const frame of frames.push(decoder.decode(value, { stream: true }))) {
+        ended = consumeFrame(frame);
+        if (ended) break;
       }
     }
   } finally {

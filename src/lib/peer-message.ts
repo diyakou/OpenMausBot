@@ -3,7 +3,7 @@ import type { WireMessage as Message } from "../../shared/wire.ts";
 
 export type PeerDelivery = "ask_bot" | "delegate_bot" | "start_thread" | "coordinate_bots";
 
-export interface PeerLine {
+export interface PeerLine extends Pick<Message, "steerUnconfirmed"> {
   botId?: string;
   name: string;
   delivery: PeerDelivery;
@@ -23,7 +23,7 @@ const DELIVERY: Record<string, PeerDelivery> = {
   "Thread opened by": "start_thread",
 };
 
-export function peerLine(message: Pick<Message, "role" | "text" | "peerAsk">): PeerLine | null {
+export function peerLine(message: Pick<Message, "role" | "text" | "peerAsk" | "steerUnconfirmed">): PeerLine | null {
   if (message.role !== "user") return null;
   const text = message.text ?? "";
   const note = PROVENANCE_NOTE.exec(text);
@@ -34,6 +34,7 @@ export function peerLine(message: Pick<Message, "role" | "text" | "peerAsk">): P
     name,
     delivery: (note && DELIVERY[note[2] ?? note[3] ?? ""]) || "ask_bot",
     body: note ? text.slice(note[0].length) : text,
+    ...(message.steerUnconfirmed ? { steerUnconfirmed: true } : {}),
     ...(message.peerAsk?.unattended ? { unattended: true } : {}),
   };
 }
@@ -56,18 +57,23 @@ const PREVIEW_CHARS = 240;
 export function peerPreview(body: string): string | null {
   const text = body.trim();
   if (text.length <= COMPACT_CHARS && text.split("\n").length <= COMPACT_LINES) return null;
-  const flat = text.replace(/\s+/g, " ");
+  return flatPreview(text);
+}
+
+/** `body` on one line, cut to a preview. */
+export function flatPreview(body: string): string {
+  const flat = body.trim().replace(/\s+/g, " ");
   return flat.length > PREVIEW_CHARS ? `${flat.slice(0, PREVIEW_CHARS).trimEnd()}…` : flat;
 }
 
-export interface ExchangeLine {
+export interface ExchangeLine extends Pick<Message, "steerUnconfirmed"> {
   id: string;
   from: "peer" | "bot";
   text: string;
   at: number;
 }
 
-type ExchangeMessage = Pick<Message, "id" | "role" | "kind" | "text" | "at" | "peerAsk" | "from" | "roomRequest" | "requestMessageId">;
+type ExchangeMessage = Pick<Message, "id" | "role" | "kind" | "text" | "at" | "peerAsk" | "from" | "roomRequest" | "requestMessageId" | "steerUnconfirmed">;
 
 /** One peer's requests in this thread and the bot's written answers to each, for the side view. */
 export function peerExchange(
@@ -84,7 +90,7 @@ export function peerExchange(
       answering = peer.botId && from.botId ? from.botId === peer.botId : from.name === peer.name;
       if (answering) {
         asked.add(m.id);
-        lines.push({ id: m.id, from: "peer", text: from.body, at: m.at });
+        lines.push({ id: m.id, from: "peer", text: from.body, at: m.at, ...(from.steerUnconfirmed ? { steerUnconfirmed: true } : {}) });
       }
     } else if (m.role === "user") {
       answering = false;

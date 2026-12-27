@@ -15,6 +15,13 @@ Deployment for this repository:
 3. For an existing Worker, run `pnpm exec wrangler secret put COMPOSIO_API_KEY --config cloudflare/composio-broker/wrangler.jsonc`, then `pnpm broker:deploy`.
 4. For the very first deploy, put `COMPOSIO_API_KEY=...` in the ignored `.dev.vars.production` file and run `pnpm exec wrangler deploy --config cloudflare/composio-broker/wrangler.jsonc --secrets-file .dev.vars.production`. Delete the file immediately afterward.
 
+CI deploys main after every push and every nightly run (the `deploy-composio-broker` job), with the
+`CLOUDFLARE_API_TOKEN` repository secret: Workers Scripts Edit and D1 Edit on the broker's account only (the migration
+check runs `CREATE TABLE IF NOT EXISTS d1_migrations` and a read through D1's query API, which needs Edit). On this
+repository the job fails without the secret, and it stops before deploying while `wrangler d1 migrations list
+--remote` shows a migration not yet applied: apply it (step 2), then rerun the job. Each CI deploy's message names
+its commit, so `wrangler deployments list` shows which commit is live.
+
 Forks should create their own D1 database and rate-limit namespaces, replace
 the IDs in `wrangler.jsonc`, deploy under their own Worker name, and set
 `OMB_COMPOSIO_BROKER_URL` in their packaged build. Running only the local
@@ -22,6 +29,54 @@ server with a Composio project key remains the no-Cloudflare self-host path.
 
 Set `REGISTRATION_MODE` to `closed` to stop issuing new installation tokens
 without affecting existing users.
+
+## The apps' sandbox is never available here
+
+Composio's code tools (`COMPOSIO_REMOTE_WORKBENCH`, `COMPOSIO_REMOTE_BASH_TOOL`) run on Composio's servers, reach
+every connected app, and can put a file in Composio's storage behind a link anyone can open. This service has no way
+to turn them on:
+
+- Every Session is created with `workbench: { enable: false }`.
+- `POST /v1/mcp` parses each request and answers a sandbox call itself, never forwarding it: a code tool called
+  directly in any spelling of its name, a code-interpreter toolkit tool, or either named anywhere inside another
+  tool's arguments. No header, token or request field changes this. It holds even on a Session that still has the
+  sandbox.
+- A batch of requests (a JSON array) and a body that is not JSON are answered 400. What is forwarded is the request
+  as parsed and written out again, never the caller's bytes.
+- Existing installations: `installations.sandbox_off_session_id` records the Session known to be made without the
+  sandbox. Any other `session_id` (every one from before) is replaced the next time the installation makes a request,
+  unless Composio's own answer says that Session has no sandbox.
+- If Composio cannot make the replacement, the old Session keeps serving ordinary calls and the replacement is tried
+  again ten minutes later; the name check above still refuses the sandbox meanwhile. A new Session that Composio says
+  has the sandbox on is logged as an error (`sandbox on though it was asked off`) and not replaced again and again.
+
+Deploy order: apply `0007_app_sandbox.sql` first (additive), then the code; the CI deploy stops until it is applied.
+On a database without it the sandbox is refused all the same, and each Worker instance replaces an installation's
+Session at most once. The first request of each installation after the deploy makes one new Session.
+
+## What is kept between requests
+
+A request needs the installation's Session, and the project's own auth configs to tell whether that Session still
+fits. Asking Composio for both every time would more than double the requests to it, so both are kept: in the Worker
+instance, and in Cloudflare's cache of its data center (`src/kept.ts`), which all instances there share.
+
+| | In a data center | In one instance |
+| --- | --- | --- |
+| An installation's Session: id, MCP address, Composio user, account cap, and the auth configs it was accepted under | 60 minutes after Composio confirmed it | 5 minutes, never past those 60 |
+| The project's own auth configs | 10 minutes. While Composio refuses the list, the last good one serves for up to a day, and one request a minute asks again | The same |
+
+- The installation's D1 row, read on every request, says which Session it has and for which Composio user. A kept
+  Session counts only if it names both, carries the Worker's signature (an HMAC with the project key over the entry and
+  its address) and is young enough. A disabled or erased installation is refused before anything is looked up.
+- Never in the data center's cache: a token, the project key, a header of Composio's answer (a Session that comes with
+  headers of its own stays in its instance), or a Session that may still have the apps' sandbox.
+- A 404 or 410 from Composio drops the Session: it is looked up again and the request sent once more. A 408 or 429 says
+  nothing about a Session. After a 5xx or a broken connection an instance looks it up again at most once in five
+  minutes, after any other refusal on the next request.
+- Until the auth configs have been read once, no Session is made or replaced: the one there is serves, and an
+  installation without one gets 503. A project key that may not read them counts as a project that has none.
+- Cloudflare promises this cache for custom domains only. Without it, or when it fails or takes longer than 300 ms, each
+  instance asks Composio itself. Changing `VERSION` in `src/kept.ts` makes everything kept before count as nothing.
 
 ## App events (Composio triggers)
 
@@ -167,6 +222,69 @@ changes nothing.
    every push to `main`. Without it, the hourly sweep of idle installations
    fails after it has expired old events.
 
+## The Grok Bot link
+
+A person adds MausBot to Grok Bot as a connector by pasting one address, and
+Grok Bot cannot change it afterwards. The broker holds that address, so it
+stays the same across app restarts, updates and networks. The work still runs
+in the desktop app: the broker relays each tool call to it over one socket and
+stores no call and no answer.
+
+```
+Grok Bot --POST--> /mcp/move/<key> --> the link's Durable Object <==socket== desktop app (GET /v1/grok-link)
+```
+
+| Route | Auth | Does |
+| --- | --- | --- |
+| `GET /v1/grok-link` (WebSocket upgrade) | `x-omb-link-secret` | Attaches the desktop. The secret is 32 random bytes the desktop keeps in its data folder; the address key is `base64url(SHA-256("grok-link:" + secret))`, so the address cannot attach. Makes the `grok_links` row when there is none (counted by `REGISTRATION_LIMITER`, refused while `REGISTRATION_MODE` is `closed`); attaching again only updates `attached_at`. The newest socket wins and the older one is closed with 4001. |
+| `DELETE /v1/grok-link` | `x-omb-link-secret` | Turns the link off: deletes the row, clears the object's storage and closes its socket. The address answers 404 from then on. |
+| `POST /mcp/move/<key>` | The key in the address | Grok Bot's MCP call: JSON only, at most 4 MB + 64 KB, 60 a minute per link (`LINK_LIMITER`). An address with no row answers 404 and never creates an object. |
+
+The desktop is the only author of what Grok Bot reads. On every attach it sends
+a manifest: its `initialize` and `tools/list` results and two tool results, one
+for "the app isn't open" and one for "the app didn't answer in time". The
+object stores the manifest, which holds no personal data, and answers
+`initialize`, `ping` and `tools/list` from it whether or not the desktop is
+attached. A `tools/call` goes to the desktop: no receipt within 5 seconds
+closes the socket and answers "isn't open", no answer within 40 seconds answers
+"didn't answer in time", and a link runs at most 8 calls at once. A call that
+overtakes a new link's first hello waits up to 2 seconds for it; with no
+manifest the address answers 503.
+
+D1 keeps `key_hash` (SHA-256 of the address key, also the object's name),
+`created_at` and `attached_at`: never the secret, the key or an installation.
+The hourly run deletes links no desktop attached to for 30 days, 20 an hour,
+and clears their objects. A desktop that returns attaches with the same secret
+and gets the same address back.
+
+A link's address is all a caller needs, so it must not reach a log:
+`observability.logs.invocation_logs` is `false` in `wrangler.jsonc` (invocation
+logs record every request's URL) and the catch-all error log writes
+`/mcp/move/[key]`. Traces (5% sampling) may still record request URLs.
+
+The shipped address is `https://mcp.mausbot.com`
+(`DEFAULT_MANAGED_COMPOSIO_BROKER_URL` in `electron/managed-composio.mjs`), and
+every Grok Bot link is made from it, so it can never change once released. The
+app's connected apps use the same address. `mausbot.com`'s DNS is on Vercel, not
+Cloudflare, so `wrangler.jsonc` has no route for it (a route on a zone outside
+this account fails the deploy). Before a desktop release ships, make
+`mcp.mausbot.com` reach this Worker: either Cloudflare for SaaS on a zone in this
+account (custom hostname `mcp.mausbot.com`, its CNAME and validation records in
+Vercel DNS, a Worker route for `mcp.mausbot.com/*`), or move `mausbot.com`'s DNS
+to Cloudflare and add a Custom Domain. `workers_dev` stays on for desktops
+released before this.
+
+Before the code reaches `main`: apply migration `0006_grok_links.sql` and
+create the `LINK_LIMITER` rate-limit namespace. The first deploy creates the
+`GrokLinkObject` class (migration tag `v1`, SQLite-backed, which the Free plan
+requires). Objects are evicted on every deploy, so calls in flight then fail
+and each desktop attaches again within seconds.
+
+To try it without deploying: `wrangler d1 migrations apply openmausbot-composio --local`
+and `wrangler dev --local --port 8787` with `COMPOSIO_API_KEY=dummy` in
+`.dev.vars`, then start the desktop app with
+`OMB_COMPOSIO_BROKER_URL=http://127.0.0.1:8787`.
+
 ## Erasing an installation and what the broker keeps
 
 `DELETE /v1/installation`, with the installation's own token:
@@ -200,8 +318,11 @@ Kept without an erase:
 | `app_event_days` | 90 days. Counts only. |
 | `user_shares` | Until used; an expired code, until the next code is minted. Hash only. |
 | Composio connected accounts and triggers | Until disconnected or deleted. A trigger is only paused after 14 days without a poll. |
+| Its Session in Cloudflare's cache (see [What is kept between requests](#what-is-kept-between-requests)) | At most 60 minutes, in each data center it was used from. |
 
 An erase does not reach Composio's tool router Sessions (the broker has no call
-that deletes one), the `''` row of `app_event_days` (deliveries no installation
+that deletes one), the installation's Session in the caches of data centers other
+than the one that serves the erase (no request can use it, and it is gone within
+60 minutes), the `''` row of `app_event_days` (deliveries no installation
 owned), Worker logs (which carry installation ids), or a copy of the token on
 the customer's side.

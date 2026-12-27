@@ -29,9 +29,9 @@ for (const { from } of resources) {
 }
 
 const work = mkdtempSync(join(tmpdir(), "omb-cua-lend-"));
-const installed = join(work, "OpenMausBot");
+const installed = join(work, "HoshAgent");
 cpSync(dirname(createRequire(import.meta.url)("electron")), installed, { recursive: true });
-renameSync(join(installed, "electron.exe"), join(installed, "OpenMausBot.exe"));
+renameSync(join(installed, "electron.exe"), join(installed, "HoshAgent.exe"));
 for (const { from, to } of resources) cpSync(join(root, from), join(installed, "resources", to), { recursive: true });
 
 /** One smoke of the electron/ modules under `code`, in a data folder of its own; its exit code once it reported. */
@@ -40,11 +40,11 @@ async function lendSmoke(label, code) {
   mkdirSync(run, { recursive: true });
   const report = join(run, "report.json");
   const env = { ...process.env, OMB_SMOKE_USER_DATA: join(run, "user-data"), OMB_SMOKE_REPORT: report, OMB_SMOKE_CODE: code, OMB_SMOKE_LABEL: label,
-    CUA_DRIVER_RS_TELEMETRY_ENABLED: "0" };
+    CUA_DRIVER_RS_TELEMETRY_ENABLED: "false", CUA_DRIVER_RS_UPDATE_CHECK: "false" };
   delete env.CUA_DRIVER_PATH;
   delete env.ELECTRON_RUN_AS_NODE;
   console.log(`--- ${label}`);
-  const child = spawn(join(installed, "OpenMausBot.exe"), [join(root, "scripts", "smoke-cua-win-lend.electron.cjs")], {
+  const child = spawn(join(installed, "HoshAgent.exe"), [join(root, "scripts", "smoke-cua-win-lend.electron.cjs")], {
     env, stdio: ["ignore", "inherit", "inherit"], windowsHide: true,
   });
   const watchdog = setTimeout(() => {

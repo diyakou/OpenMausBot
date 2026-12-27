@@ -1,11 +1,13 @@
 import { killCliTree, spawnCli } from "./procs.ts";
 import { scrubHeldSecrets } from "../shared/redact.ts";
-import { DEFAULT_BROWSER_RESULT_BUDGET, describePageChange, OBSERVE_PAGE_SCRIPT, parsePageState, READ_OPEN_PAGE_ONLY, readsAroundBrowser, scrubBrowserResult, shapeBrowserToolResult, slimBrowserToolList, stripHarnessOwnedArguments, verifiedBrowserNavigation, type PageState } from "./browser-tool-shape.ts";
+import { daemonSocketTimeout, pageAddress, DEFAULT_BROWSER_RESULT_BUDGET, describePageChange, OBSERVE_PAGE_SCRIPT, parsePageState, aroundBrowserRefusal, scrubBrowserResult, shapeBrowserToolResult, slimBrowserToolList, stripHarnessOwnedArguments, verifiedBrowserNavigation, type PageState } from "./browser-tool-shape.ts";
 import { BrowserLanes } from "./browser-lane.ts";
 import { PageSizes, type PageSize } from "./browser-page-size.ts";
 import { SECRET_ON_PAGE, SecretHolds, type SecretHold } from "./browser-secret-hold.ts";
 import type { BrowserSteps, StepCall, StepContext } from "./browser-steps.ts";
+import type { RemoteOf } from "./browser-remote.ts";
 import { HARNESS_CALL_BUDGET_MS } from "./harness-budget.ts";
+import { BROWSER_INTERRUPTED, BROWSER_RESTART_TOOL, lostCallToolError, recoveredResult, restartedUnderToolError, stillBusyToolError, stuckBrowserToolError } from "./browser-lost-call.ts";
 import { launchSettingsKey } from "./browser-launch-key.ts";
 import { refusedSlot, SharedToolLists, slotRefusal, type BrowserRoom } from "./browser-room.ts";
 
@@ -16,7 +18,7 @@ export interface BrowserSpawnSpec {
 }
 
 export const BROWSER_CONTROL_REFUSAL = "Browser tools are paused while a person controls this browser. Wait for them to hand control back; do not try another browser or execution tool.";
-export const BROWSER_RESTART_TOOL = "restart_browser";
+export { BROWSER_RESTART_TOOL };
 const BROWSER_RESTART_TOOL_SPEC = {
   name: BROWSER_RESTART_TOOL,
   description: "Close and restart your browser. Use this only when a browser tool says the browser must be restarted, or it stays busy after a call that did not answer. Every open tab is closed and unsaved page state such as form input is lost; sign-ins stay unless it is a temporary browser. Afterwards open the page you need again and check whether the interrupted action already happened before repeating it.",
@@ -48,13 +50,11 @@ const RELAYED_TOOL_SPECS = [
 ];
 type RelayedToolSpec = (typeof RELAYED_TOOL_SPECS)[number];
 const RELAYED_TOOLS: ReadonlyMap<string, RelayedToolSpec> = new Map(RELAYED_TOOL_SPECS.map((spec) => [spec.name, spec]));
-const BROWSER_INTERRUPTED = `The browser engine is stuck. Press Restart in the Browser panel, or call ${BROWSER_RESTART_TOOL}, before using browser tools again.`;
-const idleClosedNote = (saves: boolean) => `Your browser sat unused and was closed to free memory; this call opened it again. Pages you had open are gone (${saves ? "saved sign-ins are kept" : "it is a temporary browser, so its sign-ins are gone too"}), so open the page you need again before using earlier @eN refs.`;
+const idleClosedNote = (saves: boolean) => `Your browser sat unused and was closed; this call opened it again. Pages you had open are gone (${saves ? "saved sign-ins are kept" : "it is a temporary browser, so its sign-ins are gone too"}), so open the page you need again before using earlier @eN refs.`;
 const PERSON_RESTARTED = "The person restarted your browser from the Browser panel; this call ran in the fresh browser. Pages you had open are gone, so open the page you need again before using earlier @eN refs, and check whether an interrupted action already happened before repeating it.";
 const LANE_BUSY = "Your previous browser call is still running; wait for it to finish, then call again.";
 /** One bot call, lane wait included, answers within `callBudgetMs`; the engine's action keeps `followUpReserveMs` of it for the reads after. */
 export const BROWSER_CALL_DEFAULTS = { requestTimeoutMs: 120_000, laneWaitMs: 30_000, callBudgetMs: HARNESS_CALL_BUDGET_MS, followUpReserveMs: 15_000 } as const;
-const RESTART_COST = "a restart closes every tab and loses page state such as form input";
 const LATE = Symbol("late");
 
 const PAGE_ACTIONS: ReadonlySet<string> = new Set([
@@ -63,7 +63,7 @@ const PAGE_ACTIONS: ReadonlySet<string> = new Set([
 ]);
 const MAX_REQUEST_BYTES = 1_048_576;
 const MAX_RESPONSE_BYTES = 16_777_216;
-const HANDSHAKE_TIMEOUT_MS = 1_000;
+const HANDSHAKE_TIMEOUT_MS = 10_000;
 const HOST_ENV = ["HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PATH", "Path", "TMPDIR", "TMP", "TEMP", "SystemRoot", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "LANG", "LC_ALL", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR"];
 
 /** One env for MCP, viewer and cleanup so they share HOME/socket paths: OS plumbing, never provider credentials. */
@@ -202,6 +202,7 @@ class BrowserClient {
       this.pending.delete(message.id!);
       clearTimeout(pending.timer);
       if (message.error) pending.reject(new Error(message.error.message || "Browser request failed."));
+      else if (daemonSocketTimeout(message.result)) pending.reject(new TransportError("Browser daemon connection timed out."));
       else if (Object.hasOwn(message, "result")) pending.resolve(message.result);
       else pending.reject(new TransportError("Browser response has no result."));
       this.armIdle();
@@ -311,6 +312,8 @@ interface Gate {
   /** Null when a person left the uncertainty behind: only a restart clears that. */
   lostCall: string | null;
   closing: boolean;
+  /** The bot's own restarts, which end its calls still running. */
+  restarts: number;
   changed: Set<() => void>;
   watchers: number;
   calls: number;
@@ -335,14 +338,14 @@ export class BrowserRuntime {
   private clients = new Map<string, ClientEntry>();
   private recoveries = new Map<string, Promise<string | null>>();
   private idleCloseListeners = new Set<(session: string) => void>();
-  private options: { requestTimeoutMs: number; takeoverTimeoutMs: number; idleMs: number; maxPending: number; resultBudget: number; recoveryCheckMs: number; laneWaitMs: number; callBudgetMs: number; followUpReserveMs: number };
+  private options: { requestTimeoutMs: number; takeoverTimeoutMs: number; idleMs: number; maxPending: number; resultBudget: number; recoveryCheckMs: number; laneWaitMs: number; callBudgetMs: number; followUpReserveMs: number; platform: NodeJS.Platform };
   private closeBrowser: CloseBrowser;
   private applyViewport?: ApplyViewport;
   private launch?: BrowserLaunch;
   private room?: BrowserRoom;
   private listings = new SharedToolLists();
-  private relayCommand?: RelayCommand;
-  private steps?: Pick<BrowserSteps, "before" | "after" | "signIn" | "note" | "forget" | "recentFrame" | "personTook">;
+  private relayCommand?: RelayCommand; private remote?: RemoteOf;
+  private steps?: Pick<BrowserSteps, "before" | "after" | "signIn" | "note" | "forget" | "recentFrame" | "personTook"> & Partial<Pick<BrowserSteps, "planned" | "plan" | "endPlan">>;
   private lanes = new BrowserLanes();
   /** The page size people's views want; the agent-browser live view sets it, and every bot call applies it first. */
   readonly pageSizes = new PageSizes({
@@ -352,15 +355,15 @@ export class BrowserRuntime {
   });
   private holds = new SecretHolds((session, clear) => this.lanes.run(session, () => this.agentAction(session, clear, false), this.options.laneWaitMs).then((ran) => ran !== null));
   /** Strips held secrets (a filled password, a one-time code) from every tool result before the bot reads it. */
-  private scrub: (text: string) => string;
+  private scrub: (text: string, botId?: string) => string;
   private onTiming?: (timing: BrowserTiming) => void;
 
-  constructor({ closeBrowser, applyViewport, launch, room, relayCommand, steps, scrub, onTiming, ...options }: Partial<BrowserRuntime["options"]> & { closeBrowser?: CloseBrowser; applyViewport?: ApplyViewport; launch?: BrowserLaunch; room?: BrowserRoom; relayCommand?: RelayCommand; steps?: BrowserRuntime["steps"]; scrub?: (text: string) => string; onTiming?: (timing: BrowserTiming) => void } = {}) {
-    this.options = { ...BROWSER_CALL_DEFAULTS, takeoverTimeoutMs: 15_000, idleMs: 60_000, maxPending: 16, resultBudget: DEFAULT_BROWSER_RESULT_BUDGET, recoveryCheckMs: 30_000, ...options };
+  constructor({ closeBrowser, applyViewport, launch, room, relayCommand, remote, steps, scrub, onTiming, ...options }: Partial<BrowserRuntime["options"]> & { closeBrowser?: CloseBrowser; applyViewport?: ApplyViewport; launch?: BrowserLaunch; room?: BrowserRoom; relayCommand?: RelayCommand; remote?: RemoteOf; steps?: BrowserRuntime["steps"]; scrub?: (text: string, botId?: string) => string; onTiming?: (timing: BrowserTiming) => void } = {}) {
+    this.options = { ...BROWSER_CALL_DEFAULTS, takeoverTimeoutMs: 15_000, idleMs: 60_000, maxPending: 16, resultBudget: DEFAULT_BROWSER_RESULT_BUDGET, recoveryCheckMs: 30_000, platform: process.platform, ...options };
     this.closeBrowser = closeBrowser ?? (async () => false);
     this.applyViewport = applyViewport;
     this.launch = launch; this.room = room;
-    this.relayCommand = relayCommand;
+    this.relayCommand = relayCommand; this.remote = remote;
     this.steps = steps;
     this.scrub = scrub ?? scrubHeldSecrets;
     this.onTiming = onTiming;
@@ -384,7 +387,7 @@ export class BrowserRuntime {
   private gate(session: string): Gate {
     let gate = this.gates.get(session);
     if (!gate) {
-      gate = { owner: null, ready: false, releasing: false, agents: 0, probes: 0, dispatched: 0, humans: 0, uncertain: false, lostCall: null, closing: false, changed: new Set(), watchers: 0, calls: 0, lastUsed: Date.now(), reopened: null };
+      gate = { owner: null, ready: false, releasing: false, agents: 0, probes: 0, dispatched: 0, humans: 0, uncertain: false, lostCall: null, closing: false, restarts: 0, changed: new Set(), watchers: 0, calls: 0, lastUsed: Date.now(), reopened: null };
       this.gates.set(session, gate);
     }
     return gate;
@@ -424,11 +427,11 @@ export class BrowserRuntime {
   /** Runs in the browser's lane, so no capture or read happens while a secret is typed. */
   async withSecretInput<T extends { ok: boolean; text: string; host?: string; filled?: string[]; held?: SecretHold }>(session: string, spec: Pick<BrowserSpawnSpec, "command" | "env">, fn: () => Promise<T>, ctx?: StepContext): Promise<T> {
     const outcome = await this.lanes.run(session, async () => {
-      const value = await this.withAgentAction(session, async () => {
+      const value = await this.withAgentAction(session, () => this.holds.typing(session, async () => {
         const filled = await fn();
         if (filled.held) this.holds.hold(session, filled.held);
         return filled;
-      });
+      }));
       const step = await this.steps?.signIn({ session, spec, ctx }, value).catch(() => null);
       return step ? { ...value, text: `${value.text} Recorded as step ${step}.` } : value;
     }, this.options.laneWaitMs);
@@ -438,11 +441,11 @@ export class BrowserRuntime {
 
   /** agent-browser runs one command at a time, and a frame behind a stuck action stays queued past its own timeout (0.37.0:
    * 27 frames during a 120 s stuck click kept it busy two more minutes), so frames are skipped while an action runs. */
-  async previewFrame<T>(session: string, capture: () => Promise<T>): Promise<T> {
+  async previewFrame<T>(session: string, capture: () => Promise<T>, audience?: "room"): Promise<T> {
     if (this.gate(session).agents > 0 || this.lanes.held(session)) throw new Error("The browser is busy with an agent action.");
     const phases: Partial<BrowserTiming> = {};
     return this.timed(session, "preview_frame", phases, () => this.agentAction(session, async () => {
-      const frame = (this.steps?.recentFrame(session) as T | null | undefined) ?? await capture();
+      const frame = audience === "room" ? await this.holds.roomFrame(session, capture) : (this.steps?.recentFrame(session) as T | null | undefined) ?? await capture();
       const png = (frame as { png?: unknown } | null)?.png;
       if (typeof png === "string") phases.chars = png.length;
       return frame;
@@ -451,7 +454,7 @@ export class BrowserRuntime {
 
   /** Every tool result, recovery notes included, is scrubbed of held secrets. */
   async agentRpc(session: string, spec: BrowserSpawnSpec, method: "tools/list" | "tools/call", params: unknown, beforeDispatch?: () => void, ctx?: StepContext): Promise<unknown> {
-    if (method === "tools/call" && readsAroundBrowser(params)) return { isError: true, content: [{ type: "text", text: READ_OPEN_PAGE_ONLY }] };
+    const around = method === "tools/call" ? aroundBrowserRefusal(params) : null; if (around) return { isError: true, content: [{ type: "text", text: around }] };
     // Counted in the same event-loop turn, so no idle close can start under a call.
     for (let closing = this.gates.get(session)?.idleClose; closing; closing = this.gates.get(session)?.idleClose) await closing;
     const gate = this.gate(session);
@@ -464,13 +467,13 @@ export class BrowserRuntime {
       const work = method !== "tools/call" || toolNameOf(params) === BROWSER_RESTART_TOOL || gate.uncertain ? request() : this.lanes.run(session, request, this.options.laneWaitMs);
       result = await this.withinBudget(session, method, toolNameOf(params) ?? "browser", work, deadline);
     } finally { gate.calls--; gate.lastUsed = Date.now(); }
-    if (method !== "tools/call") return result;
-    if (result === null || result === undefined) return scrubBrowserResult({ isError: true, content: [{ type: "text", text: LANE_BUSY }] }, this.scrub);
-    if (!gate.reopened || refusedSlot(result)) return scrubBrowserResult(result, this.scrub);
-    const note = gate.reopened === "restart" ? PERSON_RESTARTED : idleClosedNote(spec.env.AGENT_BROWSER_RESTORE_SAVE !== "never");
+    if (method !== "tools/call") return result; const scrub = (text: string) => this.scrub(text, ctx?.botId);
+    if (result === null || result === undefined) return scrubBrowserResult({ isError: true, content: [{ type: "text", text: LANE_BUSY }] }, scrub);
+    if (!gate.reopened || refusedSlot(result)) return scrubBrowserResult(result, scrub);
+    const note = gate.reopened === "restart" ? PERSON_RESTARTED : idleClosedNote(spec.env.AGENT_BROWSER_RESTORE_SAVE !== "never" || attachesToChrome(spec.env)); // an attached browser keeps its sign-ins in its own profile
     gate.reopened = null;
     const content = (result as { content?: unknown } | null)?.content;
-    return scrubBrowserResult({ ...result as object, content: [{ type: "text", text: note }, ...Array.isArray(content) ? content : []] }, this.scrub);
+    return scrubBrowserResult({ ...result as object, content: [{ type: "text", text: note }, ...Array.isArray(content) ? content : []] }, scrub);
   }
 
   /** Work that outlasts the budget goes on, so its outcome is unknown: the call counts as lost until the engine answers again. */
@@ -510,6 +513,7 @@ export class BrowserRuntime {
       if (gate.owner !== null) throw new Error(BROWSER_CONTROL_REFUSAL);
       return url === null ? stillBusyToolError(lostCall) : recoveredResult(lostCall, url);
     }
+    const restarts = gate.restarts;
     const followUpMs = () => Math.min(this.options.requestTimeoutMs, deadline - Date.now());
     const phases: Partial<BrowserTiming> = {};
     const invoke = async () => {
@@ -532,9 +536,11 @@ export class BrowserRuntime {
         if (this.gate(session).owner !== null) throw new Error(BROWSER_CONTROL_REFUSAL);
       }
       phases.launchMs = performance.now() - launchStarted;
+      let remote = method === "tools/call" ? this.remote?.(session) ?? null : null; // where the session's browser opened (browser-remote.ts)
+      const callTool = (name: string, toolArgs: unknown, timeoutMs: number) => remote ? remote.tool(name, (toolArgs && typeof toolArgs === "object" ? toolArgs : {}) as Record<string, unknown>, timeoutMs) : entry.client.rpc("tools/call", { name, arguments: toolArgs }, timeoutMs);
       try {
-        const pageUrl = () => entry.client.rpc("tools/call", { name: "agent_browser_get_url", arguments: {} }, Math.max(1, Math.min(followUpMs(), 5_000)))
-          .then((result) => firstText(result).trim(), (error: unknown) => { if (error instanceof TransportError) throw error; return ""; });
+        const pageUrl = () => callTool("agent_browser_get_url", {}, Math.max(1, Math.min(followUpMs(), 5_000)))
+          .then(pageAddress, (error: unknown) => { if (error instanceof TransportError) throw error; return ""; });
         if (toolName === "agent_browser_eval" && await this.holds.refuses(session, pageUrl)) return { isError: true, content: [{ type: "text", text: SECRET_ON_PAGE }] };
         // Launch and session parameters OMB owns never reach the engine from a call.
         const request = method === "tools/call" ? this.pageSizes.callArguments(session, stripHarnessOwnedArguments(params)) : params;
@@ -545,6 +551,7 @@ export class BrowserRuntime {
           alive: () => { try { beforeDispatch?.(); return true; } catch { return false; } },
           resize: () => this.pageSizes.again(session),
         } : null;
+        if (call && remote && this.steps!.plan && this.steps!.planned?.(call)) remote = await this.steps!.plan(call, remote, () => { beforeDispatch?.(); if (gate.owner !== null) throw new Error(BROWSER_CONTROL_REFUSAL); dispatched = true; gate.dispatched++; }, Math.max(1, Math.min(this.options.requestTimeoutMs, deadline - Date.now() - this.options.followUpReserveMs))); // one request, dispatched as it goes out (browser-plan.ts)
         const stepsStarted = performance.now();
         const stepState = call ? await this.steps!.before(call) : null;
         phases.stepsMs = performance.now() - stepsStarted;
@@ -553,9 +560,7 @@ export class BrowserRuntime {
           if (followUpMs() <= 0) return null;
           const observeStarted = performance.now();
           try {
-            return parsePageState(await entry.client.rpc("tools/call", {
-              name: "agent_browser_eval", arguments: { script: OBSERVE_PAGE_SCRIPT, timeoutMs: 5_000 },
-            }, followUpMs()));
+            return parsePageState(await callTool("agent_browser_eval", { script: OBSERVE_PAGE_SCRIPT, timeoutMs: 5_000 }, followUpMs()));
           } catch (error) {
             if (error instanceof TransportError) throw error;
             return null;
@@ -567,15 +572,15 @@ export class BrowserRuntime {
         if (method === "tools/call" && toolName !== undefined && PAGE_ACTIONS.has(toolName)) {
           before = await observePage();
           beforeDispatch?.();
-          if (this.gate(session).owner !== null) throw new Error(BROWSER_CONTROL_REFUSAL);
+          if (!dispatched && this.gate(session).owner !== null) throw new Error(BROWSER_CONTROL_REFUSAL);
         }
         const engineStarted = performance.now();
-        if (method === "tools/call") { dispatched = true; gate.dispatched++; }
+        if (method === "tools/call" && !dispatched) { dispatched = true; gate.dispatched++; }
         const engineTimeoutMs = Math.max(1, Math.min(this.options.requestTimeoutMs, deadline - Date.now() - this.options.followUpReserveMs));
         const relayed = method === "tools/call" && toolName !== undefined ? RELAYED_TOOLS.get(toolName) : undefined;
         let result = relayed
-          ? await this.relayTool(session, spec, relayed, args, engineTimeoutMs)
-          : await entry.client.rpc(method, request, engineTimeoutMs);
+          ? await this.relayTool(session, spec, relayed, args, engineTimeoutMs, remote)
+          : remote && toolName !== undefined ? await callTool(toolName, args, engineTimeoutMs) : await entry.client.rpc(method, request, engineTimeoutMs);
         phases.engineMs = performance.now() - engineStarted;
         beforeDispatch?.();
         if (method === "tools/list") {
@@ -598,9 +603,7 @@ export class BrowserRuntime {
           let observation: unknown;
           const observeStarted = performance.now();
           try {
-            observation = followUpMs() <= 0 ? { isError: true, content: [] } : await entry.client.rpc("tools/call", {
-              name: "agent_browser_snapshot", arguments: { compact: true },
-            }, followUpMs());
+            observation = followUpMs() <= 0 ? { isError: true, content: [] } : await callTool("agent_browser_snapshot", { compact: true }, followUpMs());
           } catch (error) {
             if (error instanceof TransportError) throw error;
             observation = { isError: true, content: [] };
@@ -628,38 +631,39 @@ export class BrowserRuntime {
         phases.stepsMs = (phases.stepsMs ?? 0) + performance.now() - afterStarted;
         beforeDispatch?.();
         const shaped = shapeBrowserToolResult(result, { toolName, budget: this.options.resultBudget }) as { content?: unknown[] };
-        const final = extra?.parts.length && Array.isArray(shaped?.content) ? { ...shaped, content: [...shaped.content, ...extra.parts] } : shaped;
+        const final = extra?.parts.length && Array.isArray(shaped?.content) ? { ...shaped, content: [...shaped.content, ...extra.parts], ...(extra.failed ? { isError: true } : {}) } : shaped;
         phases.chars = resultChars(final);
         return final;
       }
       catch (error) {
         // An MCP timeout cannot prove the daemon stopped an accepted action, so nothing reaches the engine until it answers or a restart.
-        if (method === "tools/call" && error instanceof TransportError) {
+        if (method === "tools/call" && error instanceof TransportError && gate.restarts === restarts) {
           this.latchLostCall(session, toolName ?? method);
           if (gate.lostCall !== null && toolName) gate.lostCall = toolName;
         }
         throw error;
       }
-      finally { if (dispatched) gate.dispatched--; }
+      finally { if (dispatched) gate.dispatched--; this.steps?.endPlan?.(session); }
     };
     if (method !== "tools/call") return this.listings.get(spec, invoke, () => this.sameLaunch(session, spec));
     try {
       return await this.timed(session, toolName ?? "unknown", phases, () => this.withAgentAction(session, invoke));
     } catch (error) {
+      if (error instanceof TransportError && gate.restarts !== restarts) return restartedUnderToolError(toolName ?? "browser");
       if (error instanceof Error && error.message === BROWSER_INTERRUPTED) return stuckBrowserToolError();
       if (error instanceof TransportError && gate.uncertain && gate.lostCall !== null) return lostCallToolError(toolName ?? gate.lostCall);
       throw error;
     }
   }
 
-  private async relayTool(session: string, spec: BrowserSpawnSpec, tool: RelayedToolSpec, args: unknown, timeoutMs: number): Promise<unknown> {
+  private async relayTool(session: string, spec: BrowserSpawnSpec, tool: RelayedToolSpec, args: unknown, timeoutMs: number, remote: ReturnType<RemoteOf> = null): Promise<unknown> {
     const action = tool.name.replace("agent_browser_", "");
     const given = args && typeof args === "object" ? args as Record<string, unknown> : {};
     const fields = Object.keys(tool.inputSchema.properties).filter((field) => field in given);
     const command = Object.fromEntries([["action", action], ...fields.map((field) => [field, given[field]])]);
     try {
-      if (!this.relayCommand) throw new Error(`This browser cannot ${action} here.`);
-      const answer = await this.relayCommand(spec, session, command, timeoutMs);
+      const answer = remote ? await remote.callCommand(command, timeoutMs) : this.relayCommand ? await this.relayCommand(spec, session, command, timeoutMs) : null;
+      if (!answer) throw new Error(`This browser cannot ${action} here.`);
       if (!answer.success) return { isError: true, content: [{ type: "text", text: answer.error ?? `The browser could not ${action} that element.` }] };
       return { content: [{ type: "text", text: JSON.stringify({ success: true, data: answer.data }) }] };
     } catch (error) {
@@ -709,13 +713,15 @@ export class BrowserRuntime {
     gate.agents++;
     gate.probes++;
     try {
-      const { client } = this.connect(session, spec);
-      await client.ready;
-      const result = await client.rpc("tools/call", { name: "agent_browser_get_url", arguments: {} }, this.options.recoveryCheckMs);
+      const remote = this.remote?.(session) ?? null, client = remote ? null : this.connect(session, spec).client;
+      await client?.ready;
+      const result = remote ? await remote.tool("agent_browser_get_url", {}, this.options.recoveryCheckMs) : await client!.rpc("tools/call", { name: "agent_browser_get_url", arguments: {} }, this.options.recoveryCheckMs);
       if (gate.closing || !gate.uncertain || gate.lostCall === null) return null;
+      const url = pageAddress(result);
+      if (!url) return null;
       gate.uncertain = false;
       gate.lostCall = null;
-      return firstText(result).trim().slice(0, 500);
+      return url.slice(0, 500);
     } catch {
       return null;
     } finally {
@@ -770,7 +776,7 @@ export class BrowserRuntime {
   }
 
   heldBy(session: string): string | null { return this.gates.get(session)?.owner ?? null; }
-
+  /** Stops the session's engine client when it was started under other launch settings and nothing uses it now (the place the browser runs changed between a turn's tools/list and its first call), so the next call starts one under these. */ async closeIfLaunchChanged(session: string, spec: BrowserSpawnSpec): Promise<boolean> { const entry = this.clients.get(session); if (!entry || entry.key === launchSettingsKey(spec) || this.working(session)) return false; await this.close(session); return true; }
   /** An interrupted action left the browser's state unknown until the engine answers again or the browser restarts. */
   interrupted(session: string): boolean { return this.gates.get(session)?.uncertain === true; }
 
@@ -916,11 +922,12 @@ export class BrowserRuntime {
     }
   }
 
-  /** Never takes a person's hold, and a failed close leaves no owner behind to lock a person out. */
+  /** Never takes a person's hold, and a failed close leaves no owner behind to lock a person out. On Windows the bot's own
+   * calls still running (a step its script no longer waits for, a call its program gave up on) end with the browser. */
   async agentRestart(session: string, closeBrowser: () => Promise<boolean>): Promise<void> {
     const gate = this.gate(session);
     if (gate.owner !== null) throw new Error(BROWSER_CONTROL_REFUSAL);
-    if (gate.closing || gate.releasing || gate.agents || gate.humans) throw new Error("The browser is busy. Wait for current work to finish before restarting.");
+    if (gate.closing || gate.releasing || gate.humans || (gate.agents && this.options.platform !== "win32")) throw new Error("The browser is busy. Wait for current work to finish before restarting.");
     gate.ready = false;
     gate.closing = true;
     this.changed(gate);
@@ -928,6 +935,7 @@ export class BrowserRuntime {
       if (!await closeBrowser()) throw new Error("The browser could not be closed. Ask the person to press Restart in the Browser panel of OpenMausBot on their computer, or to restart OpenMausBot.");
       this.steps?.forget(session);
       this.browserStopped(session);
+      gate.restarts++;
       await this.clients.get(session)?.client.stop();
       await this.clients.get(session)?.client.stop();
       gate.uncertain = false;
@@ -965,31 +973,9 @@ export class BrowserRuntime {
   }
 }
 
-function stuckBrowserToolError(): { isError: true; content: Array<{ type: "text"; text: string }> } {
-  return { isError: true, content: [{ type: "text", text: BROWSER_INTERRUPTED }] };
-}
-
-function lostCallToolError(call: string): { isError: true; content: Array<{ type: "text"; text: string }> } {
-  return { isError: true, content: [{ type: "text", text: `The browser did not answer this ${call} call. It may still be running, or it may already have taken effect. Do not repeat it yet: your next browser call first waits for the browser, then tells you where the page is. Call ${BROWSER_RESTART_TOOL} only if the browser stays busy, because ${RESTART_COST}.` }] };
-}
-
-function stillBusyToolError(call: string): { isError: true; content: Array<{ type: "text"; text: string }> } {
-  return { isError: true, content: [{ type: "text", text: `The browser is still busy with an earlier ${call} call that did not answer. This call did not run. Try again in a moment. If the browser stays busy, call ${BROWSER_RESTART_TOOL}; ${RESTART_COST}.` }] };
-}
-
-function recoveredResult(call: string, url: string): { content: Array<{ type: "text"; text: string }> } {
-  return { content: [{ type: "text", text: `The browser answers again: the earlier ${call} call that did not answer has ended, and it may have taken effect. This call did not run. The current page is ${url || "unknown"}. Check the page before you repeat the earlier action, then call again what you need.` }] };
-}
-
 function toolNameOf(params: unknown): string | undefined {
   const name = (params as { name?: unknown } | null)?.name;
   return typeof name === "string" ? name : undefined;
-}
-
-function firstText(result: unknown): string {
-  const content = (result as { content?: unknown } | null)?.content;
-  const part = Array.isArray(content) ? content.find((item) => typeof (item as { text?: unknown } | null)?.text === "string") : undefined;
-  return part ? (part as { text: string }).text : "";
 }
 
 function withOmbTools(result: unknown): unknown {

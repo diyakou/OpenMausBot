@@ -1,16 +1,20 @@
-import { useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowUp, Check, Clock3, LoaderCircle, Square, X } from "lucide-react";
 import { botButton, type BotButton } from "@/lib/bot-button";
 import { cn } from "@/lib/cn";
 import { t } from "@/lib/i18n";
 import type { MausColor } from "@/lib/mascot";
+import { isTechnicalError } from "@/lib/plain-error";
 import { imeComposing } from "@/lib/send-key";
+import { useTeamShell } from "@/lib/team-shell";
+import { isBotHeld } from "@/lib/bot-pause";
 import type { Bot } from "@/state/store";
+import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { BotAvatar } from "./Avatar";
 import { ELEVATED_CARD, ELEVATED_FLOAT } from "./elevated";
 
 /** The bot a card asks for: its face and name lead the card. */
-export type Asker = Pick<Bot, "name" | "color"> & Partial<Pick<Bot, "avatarUrl" | "avatarCrop" | "avatarZoom" | "avatarFocusX" | "avatarFocusY" | "mascotBody" | "mascotFaceColor">>;
+export type Asker = Pick<Bot, "name" | "color"> & Partial<Pick<Bot, "avatarUrl" | "avatarCrop" | "avatarZoom" | "avatarFocusX" | "avatarFocusY" | "mascotBody" | "mascotFaceColor" | "mascotBodyColor" | "mascotMaterial" | "id">>;
 
 export function AskHeader({ asker, line, origin }: { asker: Asker; line: string; origin?: { label: string; hint: string; open(): void } }) {
   return (
@@ -27,10 +31,28 @@ export function AskHeader({ asker, line, origin }: { asker: Asker; line: string;
   );
 }
 
+/** A card's place row: a small icon chip and what the card is about, such as Browser or Computer. */
+export type AskKicker = { icon: ReactNode; label: string; meta?: ReactNode };
+
+export function AskKickerRow({ kicker }: { kicker: AskKicker }) {
+  return (
+    <div data-ask-kicker="" className="flex min-w-0 items-center gap-2 text-[13px] leading-5">
+      <span aria-hidden="true" className="flex size-5 shrink-0 items-center justify-center rounded-md bg-ink/[0.06] text-ink-secondary ring-[0.5px] ring-inset ring-ink/[0.06] [&>svg]:size-3">
+        {kicker.icon}
+      </span>
+      <span dir="auto" className="min-w-0 truncate font-medium text-ink">{kicker.label}</span>
+      {kicker.meta && <span className="ms-auto shrink-0 text-[12px] tabular-nums text-ink-tertiary">{kicker.meta}</span>}
+    </div>
+  );
+}
+
 export function AskCard({
   header,
+  kicker,
   icon,
   title,
+  subtitle,
+  media,
   meta,
   explanation,
   onDismiss,
@@ -44,8 +66,14 @@ export function AskCard({
 }: {
   /** An AskHeader: who asks, above the question. */
   header?: ReactNode;
+  /** The place row above the title; a card with one wears the roomier shell and a semibold title. */
+  kicker?: AskKicker;
   icon?: ReactNode;
   title: ReactNode;
+  /** One line under the title, in the secondary colour. */
+  subtitle?: ReactNode;
+  /** A picture that runs the card's full width, under the title. */
+  media?: ReactNode;
   meta?: ReactNode;
   explanation?: ReactNode;
   onDismiss?: () => void;
@@ -65,12 +93,16 @@ export function AskCard({
       data-tour={tour}
       data-ask-card="pending" data-look="ask-card"
       onKeyDown={onKeyDown}
-      className={cn("w-full max-w-[560px] rounded-[18px] px-4 pb-3.5 pt-3 text-start", stays ? `sticky top-[60px] bottom-[72px] z-10 ${ELEVATED_FLOAT}` : ELEVATED_CARD)}
+      data-shell={kicker ? "kicker" : undefined}
+      className={cn("w-full max-w-[560px] rounded-[18px] text-start", kicker ? "overflow-hidden px-4 pb-4 pt-3.5" : "px-4 pb-3.5 pt-3",
+        // z-20 sits above a sticky Markdown table header (z-10) in the same transcript, and below the chat GlassBar (z-[25]).
+        stays ? `sticky top-[calc(var(--glass-top,60px)+var(--top-rest,0px))] bottom-[72px] z-20 ${ELEVATED_FLOAT}` : ELEVATED_CARD)}
     >
       {header && <div className="mb-1.5 pe-6">{header}</div>}
+      {kicker && <div className="mb-2"><AskKickerRow kicker={kicker} /></div>}
       <div className="flex min-w-0 items-start gap-2">
         {icon && <span aria-hidden="true" className="mt-[3px] flex shrink-0 text-ink-secondary">{icon}</span>}
-        <div className="min-w-0 flex-1 break-words text-[15px] font-medium leading-[22px] text-ink">
+        <div className={cn("min-w-0 flex-1 break-words text-[15px]", kicker ? "font-semibold" : "font-medium", "leading-[22px] text-ink")}>
           <bdi dir="auto">{title}</bdi>
         </div>
         {meta && <span className="mt-0.5 shrink-0 text-[12px] tabular-nums text-ink-tertiary">{meta}</span>}
@@ -89,9 +121,11 @@ export function AskCard({
           </button>
         )}
       </div>
+      {subtitle && <div dir="auto" className="mt-0.5 break-words text-[14px] leading-5 text-ink-secondary">{subtitle}</div>}
       {explanation && <div className="mt-1 text-[14px] leading-5 text-ink-secondary">{explanation}</div>}
+      {media && <div className="-mx-4 mt-4">{media}</div>}
       {children && <div className="mt-3">{children}</div>}
-      {footer && <div className="mt-3 flex flex-wrap items-center justify-end gap-2">{footer}</div>}
+      {footer && <div data-ask-actions="" className="mt-3 flex flex-wrap items-center justify-end gap-2">{footer}</div>}
     </div>
   );
 }
@@ -139,7 +173,7 @@ export function AskChoices({ choices, label, onPick, sending = null, picked = []
   tag?: `data-${string}`;
 }) {
   return (
-    <div role={multi ? "group" : "radiogroup"} aria-label={label} onKeyDown={moveChoiceFocus} className="flex flex-col gap-1.5">
+    <div role={multi ? "group" : "radiogroup"} aria-label={label} onKeyDown={moveChoiceFocus} className="flex flex-col gap-1.5 in-data-team-layout:gap-2">
       {choices.map((choice) => {
         const on = picked.includes(choice.label) || sending === choice.label;
         return (
@@ -186,9 +220,9 @@ export function AskReply({ label, placeholder, color, onSend, sending = false, v
     event?.preventDefault();
     if (ready) onSend(value.trim());
   };
-  const button = askPrimary(color, ASK_ICON_SHAPE);
+  const team = useTeamShell(), button = useAskPrimary(color, team ? `${ASK_ICON_SHAPE} touch:size-10` : ASK_ICON_SHAPE);
   return (
-    <form onSubmit={send} className="flex items-end gap-2 rounded-[16px] bg-ink/[0.045] py-1 pe-1 ps-3 ring-[0.5px] ring-ink/[0.14] focus-within:ring-ink/30">
+    <form onSubmit={send} className="flex items-end gap-2 rounded-[16px] bg-ink/[0.045] py-1 pe-1 ps-3 in-data-team-layout:ps-3.5 ring-[0.5px] ring-ink/[0.14] focus-within:ring-ink/30">
       <textarea
         dir="auto"
         rows={1}
@@ -204,7 +238,7 @@ export function AskReply({ label, placeholder, color, onSend, sending = false, v
           send();
         }}
         className={cn("block min-h-8 flex-1 resize-none bg-transparent py-1.5 text-[14px] leading-5 text-ink outline-none placeholder:text-ink-tertiary [field-sizing:content] pointer-coarse:min-h-9",
-          multiline ? "max-h-40" : "max-h-28")}
+          multiline ? "max-h-40" : "max-h-28", team && "touch:min-h-10 touch:py-2.5 touch:text-[16px]")}
       />
       <button type="submit" disabled={!ready} aria-label={t("chat.send")} title={t("chat.send")} aria-busy={sending || undefined} {...button}>
         {sending ? <LoaderCircle size={16} aria-hidden="true" className="motion-safe:animate-spin" /> : <ArrowUp size={16} strokeWidth={2.4} aria-hidden="true" />}
@@ -214,8 +248,19 @@ export function AskReply({ label, placeholder, color, onSend, sending = false, v
 }
 
 /** Why an answer did not go, under the card, until the next try. */
-export function AskError({ children }: { children: ReactNode }) {
-  return <p role="alert" className="mt-2 text-[13px] leading-[18px] text-danger">{children}</p>;
+export function AskError({ children, className }: { children: ReactNode; className?: string }) {
+  return <p role="alert" className={cn("mt-2 text-[13px] leading-[18px] text-danger", className)}>{children}</p>;
+}
+
+/** The words for an answer that did not go. In a team's own layout they are the reason too, and the chat's error line leaves
+ * them to the card. */
+export function useAnswerFailed(): (reason: string) => string {
+  const shell = useTeamShell(), dispatch = useStoreDispatch();
+  return useCallback((reason) => {
+    if (!shell) return t("ask.error");
+    dispatch({ type: "error", message: null });
+    return isTechnicalError(reason) ? t("ask.error") : reason;
+  }, [shell, dispatch]);
 }
 
 export type AskSettledTone = "done" | "closed" | "stopped" | "expired";
@@ -276,7 +321,7 @@ const ASK_SHAPE =
   "inline-flex h-7 shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-full px-3 text-[13px] font-medium leading-5 transition-colors [&>svg]:shrink-0 disabled:cursor-not-allowed pointer-coarse:h-9";
 /** A card's answers: at least 36px tall, 44 on a touch screen, and a label that wraps rather than being cut. */
 export const ASK_BUTTON_SHAPE =
-  "inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-full px-4 py-1.5 text-center text-[14px] font-medium leading-5 transition-colors [&>svg]:shrink-0 disabled:cursor-not-allowed pointer-coarse:min-h-11";
+  "inline-flex min-h-9 shrink-0 items-center justify-center gap-1.5 rounded-full px-4 py-1.5 text-center text-[14px] font-medium leading-5 transition-colors [&>svg]:shrink-0 disabled:cursor-not-allowed pointer-coarse:min-h-11 team-look:text-[15px] team-look:font-normal";
 export const ASK_ICON_SHAPE = "inline-flex size-8 shrink-0 items-center justify-center rounded-full transition-colors disabled:cursor-not-allowed pointer-coarse:size-9";
 const ASK_LOOK = "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus disabled:opacity-40";
 const ASK_CONTROL = `${ASK_SHAPE} ${ASK_LOOK}`;
@@ -288,6 +333,23 @@ export const ASK_PRIMARY_BUTTON = `${ASK_SHAPE} ${ASK_PRIMARY_LOOK}`;
 export function askPrimary(color: MausColor | undefined, shape = ASK_BUTTON_SHAPE): BotButton {
   return botButton(color, shape, ASK_PRIMARY_LOOK);
 }
+
+/** Whether the bot that asks is paused in a team's own layout: its card then says what it asked and offers no answer. */
+export function useAskerPaused(threadId: string, asker: Asker | undefined): boolean {
+  const team = useTeamShell();
+  return useStoreSelector((state) => {
+    const botId = asker?.id ?? state.bots.find((bot) => bot.threadId === threadId || bot.tasks?.some((task) => task.threadId === threadId))?.id;
+    return team && botId !== undefined && isBotHeld(state.config, botId);
+  });
+}
+
+/** `askPrimary`, which in a team's own layout looks the same whichever bot asks. */
+export function useAskPrimary(color: MausColor | undefined, shape?: string): BotButton {
+  return askPrimary(useTeamShell() ? undefined : color, shape);
+}
+
+/** The one answer a place card waits for (Take over, Connect): the dark pill, whoever asks. */
+export const ASK_DARK_PRIMARY = `${ASK_BUTTON_SHAPE} ${ASK_LOOK} ui-button-primary bg-ink text-app enabled:hover:bg-ink/90`;
 
 /** A card's other answers: Deny, Cancel, Not now. */
 export const ASK_SECONDARY_BUTTON = `${ASK_BUTTON_SHAPE} ${ASK_LOOK} bg-ink/[0.07] text-ink enabled:hover:bg-ink/[0.11] enabled:active:bg-ink/[0.15]`;
@@ -308,6 +370,7 @@ export const ASK_FIELD =
 
 export function returnFocusToComposer(): void {
   if (typeof requestAnimationFrame !== "function") return;
+  if (document.activeElement?.closest("[data-waiting]")) return;
   requestAnimationFrame(() => document.querySelector<HTMLTextAreaElement>('[data-tour="composer"] textarea')?.focus());
 }
 

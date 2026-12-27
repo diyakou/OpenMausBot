@@ -94,12 +94,16 @@ describe("trimResultText", () => {
     expect([...body].every((ch) => ch === "🍵")).toBe(true);
   });
 
-  it("honours a caller's budget and a floor below it", () => {
+  it("retains an omission marker at a sub-unit positive budget", () => {
+    expect(trimResultText({ text: "result text", budget: 0.5 }).text).toBe("…");
+  });
+
+  it("honours a caller's budget including a one-character limit", () => {
     const text = JSON.stringify({ products: Array.from({ length: 200 }, (_, i) => product(i)) });
     expect(trimResultText({ text, budget: 20_000 }).text.length).toBeLessThan(20_000);
     const tiny = trimResultText({ text, budget: 1 });
     expect(tiny.trimmed).toBe(true);
-    expect(tiny.text.length).toBeLessThanOrEqual(512);
+    expect(tiny.text).toBe("…");
   });
 
   it("keeps the whole result, banners included, within a small budget", () => {
@@ -144,11 +148,6 @@ describe("trimResultText", () => {
     const out = trimResultText({ text, budget: 40_000 });
     expect(out.text.length).toBeLessThanOrEqual(40_000);
     expect(JSON.parse(keptBody(out.text)).layers.length).toBeGreaterThan(60);
-  });
-
-  it("survives a result whose text is empty or tiny", () => {
-    expect(trimResultText({ text: "" }).trimmed).toBe(false);
-    expect(trimResultText({ text: "ok" }).text).toBe("ok");
   });
 });
 

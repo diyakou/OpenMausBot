@@ -110,6 +110,7 @@ describe("capture calls", () => {
   const HELPER: UpkeepBot = { id: "bot-calls-helper", name: "Pixel" };
   let bots: UpkeepBot[];
   let captures: { botId: string; prompt: string }[];
+  let askers: (string | undefined)[];
   let organizes: number;
   let running: number;
   let most: number;
@@ -121,8 +122,9 @@ describe("capture calls", () => {
   const loop = () => createMemoryUpkeep({
     bots: () => bots,
     bot: (id) => bots.find((bot) => bot.id === id),
-    engine: (botId) => ({
+    engine: (botId, asker) => ({
       generateText: async (prompt) => {
+        askers.push(asker);
         if (prompt.includes(ORGANIZE_MARKER)) {
           organizes += 1;
           return '{"moves": []}';
@@ -170,6 +172,7 @@ describe("capture calls", () => {
     rmSync(WORKSPACES_DIR, { recursive: true, force: true });
     bots = [LEAD, HELPER];
     captures = [];
+    askers = [];
     organizes = 0;
     running = 0;
     most = 0;
@@ -198,6 +201,21 @@ describe("capture calls", () => {
     expect(captures[0]!.prompt).toContain("6 separate conversations");
     for (let i = 1; i <= 6; i += 1) expect(captures[0]!.prompt).toContain(`Conversation ${i}:\nPerson: ${note(i)}\nScout: ${ACK}`);
     expect(memory(LEAD.id)).toContain('from chat "t3" (noticed) · The person keeps bees on the roof');
+  });
+
+  it("names whoever's words a call reads, and nobody when it reads two people's", async () => {
+    answer = () => JSON.stringify([{ text: "The person keeps bees on the roof", kind: "fact", evidence: "the person keeps bees on the roof" }]);
+    const upkeep = loop();
+    const read = async (turns: Array<[string, string | undefined]>) => {
+      askers = [];
+      for (const [threadId, asker] of turns) upkeep.noteTurn(LEAD.id, threadId, { person: note(1), bot: ACK, asker });
+      for (const [threadId] of turns) upkeep.flushThread(threadId);
+      await upkeep.idle();
+      return [...new Set(askers)];
+    };
+    expect(await read([["t1", "ada"], ["t1", "ada"], ["t2", "ada"]])).toEqual(["ada"]);
+    expect(await read([["t1", "ada"], ["t1", "bob"]])).toEqual([undefined]);
+    expect(await read([["t1", "ada"], ["t1", undefined]])).toEqual([undefined]);
   });
 
   it("gives two bots a call each, one after the other, never two at once", async () => {
@@ -256,6 +274,36 @@ describe("capture calls", () => {
     const rows = readMemoryJournal(LEAD.id, 10).filter((row) => row.via === "capture").map((row) => `${row.path} ${row.threadId}`);
     expect(rows.sort()).toEqual(["MEMORY.md t1", "MEMORY.md t2", "memory/launch.md t2"]);
     expect(aboutMe).toEqual(["The person is vegetarian"]);
+  });
+
+  it.each([
+    "Did I say I prefer short replies? I prefer short replies.",
+    "Imagine I prefer short replies. In fact, I prefer short replies.",
+  ])("keeps a real statement after an earlier non-statement of the same evidence: %s", async (person) => {
+    answer = () => JSON.stringify([{ text: "The person prefers short replies", kind: "preference", evidence: "I prefer short replies", aboutUser: true }]);
+    const upkeep = loop();
+    upkeep.noteTurn(LEAD.id, "confirmed", { person, bot: ACK });
+    upkeep.flushThread("confirmed");
+    await upkeep.idle();
+    expect(memory(LEAD.id)).toContain('from chat "confirmed" (noticed) · The person prefers short replies');
+    expect(aboutMe).toEqual(["The person prefers short replies"]);
+    await flushMemoryJournal(LEAD.id);
+    expect(readMemoryJournal(LEAD.id, 10).filter((row) => row.via === "capture").map((row) => row.threadId)).toEqual(["confirmed"]);
+  });
+
+  it.each([
+    "Did I say I prefer short replies? Have I said I prefer short replies?",
+    "Imagine I prefer short replies. Suppose I prefer short replies.",
+  ])("keeps repeated questions and hypotheticals out of persisted memory: %s", async (person) => {
+    answer = () => JSON.stringify([{ text: "The person prefers short replies", kind: "preference", evidence: "I prefer short replies", aboutUser: true }]);
+    const upkeep = loop();
+    upkeep.noteTurn(LEAD.id, "unconfirmed", { person, bot: ACK });
+    upkeep.flushThread("unconfirmed");
+    await upkeep.idle();
+    expect(memory(LEAD.id)).not.toContain("The person prefers short replies");
+    expect(aboutMe).toEqual([]);
+    await flushMemoryJournal(LEAD.id);
+    expect(readMemoryJournal(LEAD.id, 10).filter((row) => row.via === "capture")).toEqual([]);
   });
 
   it("adds to About me only from the owner's own conversations, also when one call reads both", async () => {

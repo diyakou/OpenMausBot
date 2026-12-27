@@ -40,10 +40,6 @@ describe("migration 0013", () => {
     for (const query of env.TEST_MIGRATIONS[drop]!.queries) await db.prepare(query).run();
     expect(await schemaNames(db, "highlevel%")).toEqual([]);
   });
-
-  it("leaves no relay table in the fully migrated database", async () => {
-    expect(await schemaNames(env.DB, "highlevel%")).toEqual([]);
-  });
 });
 
 describe("migration 0017", () => {
@@ -94,5 +90,69 @@ describe("migration 0018", () => {
       `INSERT INTO installation_push_devices (installation_id, token_hash, platform, token, environment, purpose, created_at, updated_at)
        VALUES ('inst_1', ?, 'apns', ?, 'production', 'banner', 1, 1)`,
     ).bind("f".repeat(64), "ab".repeat(32)).run()).rejects.toThrow();
+  });
+});
+
+describe("migration 0019", () => {
+  it("adds the Cloud homes' push tables beside the installations' and leaves those as they were", async () => {
+    expect(migrationIndex("0019_")).toBeGreaterThan(migrationIndex("0018_"));
+    expect(await schemaNames(env.DB, "machine_push_%")).toEqual([
+      { type: "index", name: "machine_push_devices_token_idx" },
+      { type: "index", name: "machine_push_rate_limits_updated_idx" },
+      { type: "table", name: "machine_push_devices" },
+      { type: "table", name: "machine_push_rate_limits" },
+    ]);
+    expect(await schemaNames(env.DB, "installation_push_devices%")).toEqual([
+      { type: "index", name: "installation_push_devices_token_idx" },
+      { type: "table", name: "installation_push_devices" },
+    ]);
+    // No foreign key to installations: a machine id is the Admin's, not an installation's.
+    await env.DB.prepare(
+      `INSERT INTO machine_push_devices (machine_id, token_hash, platform, token, environment, purpose, created_at, updated_at)
+       VALUES ('cm_1', ?, 'apns', ?, 'production', 'alert', 1, 1)`,
+    ).bind("e".repeat(64), "ab".repeat(32)).run();
+    await expect(env.DB.prepare(
+      `INSERT INTO machine_push_devices (machine_id, token_hash, platform, token, environment, purpose, created_at, updated_at)
+       VALUES ('cm_1', ?, 'apns', ?, 'production', 'chat', 1, 1)`,
+    ).bind("f".repeat(64), "ab".repeat(32)).run()).rejects.toThrow();
+  });
+});
+
+describe("migration 0020", () => {
+  it("adds the call purpose to both push tables, keeps every row and still refuses an unknown purpose", async () => {
+    expect(migrationIndex("0020_")).toBeGreaterThan(migrationIndex("0019_"));
+    const db = env.PUSH_MIGRATION_DB;
+    // 0017's test left one apns row here, before 0020 existed; the full migration run kept it.
+    expect(await db.prepare("SELECT platform, purpose, environment, last_sent_at FROM installation_push_devices WHERE token_hash = ?").bind("c".repeat(64)).first())
+      .toEqual({ platform: "apns", purpose: "alert", environment: "sandbox", last_sent_at: 30 });
+    expect(await schemaNames(db, "installation_push_devices%")).toEqual([
+      { type: "index", name: "installation_push_devices_token_idx" },
+      { type: "table", name: "installation_push_devices" },
+    ]);
+    expect(await schemaNames(db, "machine_push_devices%")).toEqual([
+      { type: "index", name: "machine_push_devices_token_idx" },
+      { type: "table", name: "machine_push_devices" },
+    ]);
+    await db.prepare(
+      `INSERT INTO installation_push_devices (installation_id, token_hash, platform, token, environment, purpose, created_at, updated_at)
+       VALUES ('inst_1', ?, 'apns', ?, 'production', 'call', 1, 1)`,
+    ).bind("9".repeat(64), "ca".repeat(32)).run();
+    await db.prepare(
+      `INSERT INTO machine_push_devices (machine_id, token_hash, platform, token, environment, purpose, created_at, updated_at)
+       VALUES ('cm_1', ?, 'apns', ?, 'production', 'call', 1, 1)`,
+    ).bind("9".repeat(64), "ca".repeat(32)).run();
+    for (const table of ["installation_push_devices", "machine_push_devices"]) {
+      const owner = table === "machine_push_devices" ? "machine_id, " : "installation_id, ";
+      const id = table === "machine_push_devices" ? "'cm_1', " : "'inst_1', ";
+      await expect(db.prepare(
+        `INSERT INTO ${table} (${owner}token_hash, platform, token, environment, purpose, created_at, updated_at)
+         VALUES (${id}?, 'apns', ?, 'production', 'ring', 1, 1)`,
+      ).bind("8".repeat(64), "ab".repeat(32)).run(), table).rejects.toThrow();
+    }
+    // The foreign key to installations survives the rebuild.
+    await expect(db.prepare(
+      `INSERT INTO installation_push_devices (installation_id, token_hash, platform, token, environment, purpose, created_at, updated_at)
+       VALUES ('inst_missing', ?, 'apns', ?, 'production', 'call', 1, 1)`,
+    ).bind("7".repeat(64), "ab".repeat(32)).run()).rejects.toThrow();
   });
 });

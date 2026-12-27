@@ -1,17 +1,24 @@
 import { spawn, type ChildProcess } from "node:child_process";
-import { closeSync, openSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { closeSync, openSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { expect, it } from "vitest";
+import { expect, it, onTestFinished } from "vitest";
 import { launchVerificationServer, runControlOmb, verificationServerEnvironment } from "../scripts/control-omb.ts";
 import { handleToolCall, request } from "../scripts/mcp-server.ts";
 import { PEER_ACCESS_HELP } from "./peer-roster.ts";
 import { ENVELOPE_MARK } from "./runtime/envelope.ts";
 import { waitForExit } from "./testing/cleanup.ts";
 import { readHandoffs } from "./testing/handoff-rows.ts";
+import { jsonLines } from "./testing/json-lines.ts";
+import { onOwnServer, sharedServer, type ServerTurn } from "./testing/shared-server.ts";
 
-async function withRooms(test: (f: any) => Promise<void>) {
-  const session = await launchVerificationServer(process.env, undefined, undefined, undefined, undefined, { scripted: true });
+const launch = () => launchVerificationServer(process.env, undefined, undefined, undefined, undefined, { scripted: true });
+const onSharedServer = sharedServer(launch);
+const withRooms = (test: (f: any) => Promise<void>) => onSharedServer((turn) => inRooms(turn, test));
+/** For a test that restarts its server, or reads what the server's own Chief or every engine session on it wrote. */
+const withRoomsOnOwnServer = (test: (f: any) => Promise<void>) => onOwnServer(launch, (turn) => inRooms(turn, test));
+
+async function inRooms({ session, dir, own }: ServerTurn, test: (f: any) => Promise<void>) {
   const env = { OPENMAUSBOT_URL: session.info.url };
   const cli = (...args: string[]) => runControlOmb(args, { env }) as Promise<any>;
   const api = (path: string, body?: unknown, method = "POST") => request(path, body === undefined ? {} : { method, body: JSON.stringify(body) }, session.info.url) as Promise<any>;
@@ -32,21 +39,21 @@ async function withRooms(test: (f: any) => Promise<void>) {
     const source = (await tool("create_channel", { name: "Planning", member_ids: [sender.id], bulletin: "SOURCE_ONLY" })).channel;
     const destination = (await tool("create_channel", { name: "Engineering", member_ids: [target.id], bulletin: "DESTINATION_ONLY" })).channel;
     const planPath = join(session.info.dataDir, "room-plan.json");
+    rmSync(`${planPath}.evidence.jsonl`, { force: true });
     const plan: Record<string, any> = {
       [sender.id]: { steps: [{ arguments: { group_id: destination.id, bot_ids: [target.id], message: "Please build CSV" } }], reply: "Assigned", resumeReply: "Reviewed downstream outcome" },
       [target.id]: { reply: "Built CSV" },
     };
     const savePlan = () => writeFileSync(planPath, JSON.stringify(plan));
-    const nodes = () => readHandoffs(session.info.dataDir);
+    const nodes = () => readHandoffs(session.info.dataDir).filter(own);
     const handoffs = () => nodes().filter((node: any) => node.parentId);
     const messages = async (threadId: string) => (await api(`/api/threads/${threadId}/messages`)).messages;
     const start = async () => { savePlan(); return cli("send-channel", "--channel", source.id, "--text", "@Director Start the assignment"); };
     const wait = async () => cli("wait", "--channel", source.id, "--timeout", "30");
-    const provider = () => readFileSync(`${planPath}.evidence.jsonl`, "utf8").trim().split("\n").map(line => JSON.parse(line));
-    await test({ session, api, cli, tool, sender, target, source, destination, plan, savePlan, nodes, handoffs, messages, start, wait, provider, restart });
+    const provider = () => readFileSync(`${planPath}.evidence.jsonl`, "utf8").trim().split("\n").map(line => JSON.parse(line)).filter(own);
+    await test({ session, dir, own, api, cli, tool, sender, target, source, destination, plan, savePlan, nodes, handoffs, messages, start, wait, provider, restart });
   } finally {
     if (restarted) await waitForExit(restarted, { signal: "SIGTERM" });
-    await session.close();
   }
 }
 
@@ -58,6 +65,13 @@ async function addSupervisingChief(f: any, section = "") {
   return chief;
 }
 
+// These checks cover jobs taking turns in the room's own thread, so they turn
+// parallel room jobs off.
+async function jobsTakeTurns(f: any) {
+  onTestFinished(() => f.api("/api/config", { features: { parallelRoomJobs: true } }, "PATCH"));
+  expect((await f.api("/api/config", { features: { parallelRoomJobs: false } }, "PATCH")).features.parallelRoomJobs).toBe(false);
+}
+
 // A result is withheld when the server revalidates the running child, so keep the child held until that has failed it.
 async function releaseAfterWithhold(f: any, gateFile: string) {
   await expect.poll(() => f.nodes().find((n: any) => n.parentId)?.status, { timeout: 30_000 }).toBe("failed");
@@ -65,6 +79,7 @@ async function releaseAfterWithhold(f: any, gateFile: string) {
 }
 
 it.each(["", "Leadership"])("lists and coordinates with a supervising Chief and same-section peer in the same room (Chief section %j)", section => withRooms(async f => {
+  await jobsTakeTurns(f);
   const chief = await addSupervisingChief(f, section);
   f.plan[f.sender.id].steps = [{ arguments: { bot_ids: [chief.id, f.target.id], message: "Review the work here" } }];
   f.plan[f.target.id] = { reply: "Built CSV", expectContextIncludes: ["[LIVE TEAMMATES]", `[id: ${f.sender.id}]`] };
@@ -77,6 +92,7 @@ it.each(["", "Leadership"])("lists and coordinates with a supervising Chief and 
 }), 45_000);
 
 it("coordinates in a room that mixes departments, with a Chief that manages none of them", () => withRooms(async f => {
+  await jobsTakeTurns(f);
   const chief = await addSupervisingChief(f);
   await f.api(`/api/bots/${chief.id}`, { managedSections: [] }, "PATCH");
   const outsider = (await f.cli("new-bot", "--name", "Outsider", "--section", "Finance")).bot;
@@ -91,7 +107,7 @@ it("coordinates in a room that mixes departments, with a Chief that manages none
   expect(children.every((node: any) => node.status === "completed" && node.groupId === f.source.id)).toBe(true);
 }), 45_000);
 
-it("keeps each member's engine through hand-offs between rooms and the person's next messages", () => withRooms(async f => {
+it("keeps each member's engine through hand-offs between rooms and the person's next messages", () => withRoomsOnOwnServer(async f => {
   await f.start(); expect((await f.wait()).status).toBe("settled");
   for (const round of [2, 3, 4]) {
     await f.cli("send-channel", "--channel", f.source.id, "--text", `@Director Next assignment ${round}`);
@@ -117,6 +133,11 @@ it("runs room-destined work in the room's own conversation, opening no thread on
   expect((await f.messages(f.destination.activeTaskId)).some((m: any) => m.text?.includes("Please build CSV"))).toBe(true);
   expect((await f.messages(f.source.activeTaskId)).some((m: any) => m.text === "Reviewed downstream outcome")).toBe(true);
   expect(JSON.stringify(f.provider().find((turn: any) => turn.botId === f.target.id).prompt).match(/Please build CSV/g)).toHaveLength(1);
+  const usage = join(f.session.info.dataDir, "usage", `${new Date().toISOString().slice(0, 7)}.jsonl`);
+  const booked = () => jsonLines(usage).filter((row) => row.turnId && f.own(row));
+  await expect.poll(() => booked().length, { timeout: 15_000 }).toBe(3);
+  const asked = { threadId: f.source.activeTaskId, turnId: booked()[0].turnId };
+  expect(booked().map((row) => [row.botId, row.parent])).toEqual([[f.sender.id, undefined], [f.target.id, asked], [f.sender.id, asked]]);
 }), 45_000);
 
 it("frames room work it cannot trace as outside content, and defuses forged envelopes both ways", () => withRooms(async f => {
@@ -167,7 +188,7 @@ it("lets an explicitly authorized Chief coordinate another team, which can consu
 
 it("withholds a cross-department result if the sender's audience changes while it runs", () => withRooms(async f => {
   await f.api(`/api/bots/${f.target.id}`, { section: "Engineering" }, "PATCH");
-  const gateFile = join(f.session.info.dataDir, "cross-team-revocation.gate");
+  const gateFile = join(f.dir, "cross-team-revocation.gate");
   f.plan[f.target.id] = { gateFile, reply: "PRIVATE_RESULT_AFTER_REVOCATION" };
   await f.start();
   await expect.poll(() => f.nodes().find((n: any) => n.parentId)?.status, { timeout: 30_000 }).toBe("running");
@@ -191,11 +212,11 @@ it("hands work to a bot in another department, into a room whose readers are in 
   expect((await f.messages(f.source.activeTaskId)).some((m: any) => m.text === "Reviewed downstream outcome")).toBe(true);
 }), 45_000);
 
-it.each([4000, 4001])("enforces the %i-character request boundary on the real server", length => withRooms(async f => {
+it.each([6_000, 12_000, 12_001])("enforces the %i-character request boundary on the real server", length => withRooms(async f => {
   f.plan[f.sender.id].steps[0].arguments.message = "x".repeat(length);
-  f.plan[f.sender.id].steps[0].expectError = length > 4000;
+  f.plan[f.sender.id].steps[0].expectError = length > 12_000;
   await f.start(); expect((await f.wait()).status).toBe("settled");
-  if (length > 4000) expect(f.handoffs()).toEqual([]);
+  if (length > 12_000) expect(f.handoffs()).toEqual([]);
   else expect(f.nodes().find((n: any) => n.parentId).status).toBe("completed");
 }), 45_000);
 
@@ -222,7 +243,7 @@ it("returns a provider failure to the sender and resumes it to handle the failur
   expect(source.some((m: any) => m.text === "Reviewed downstream outcome")).toBe(true);
 }), 45_000);
 
-it("receipts a retried duplicate of a failed hand-off as failed, not queued behind a resume that never comes", () => withRooms(async f => {
+it("receipts a retried duplicate of a failed hand-off as failed, not queued behind a resume that never comes", () => withRoomsOnOwnServer(async f => {
   f.plan[f.target.id].fail = true;
   f.plan[f.sender.id].resumeSteps = [{ arguments: f.plan[f.sender.id].steps[0].arguments, expectError: true }];
   await f.start(); expect((await f.wait()).status).toBe("settled");
@@ -244,12 +265,14 @@ it("receipts a retried duplicate of a failed hand-off as failed, not queued behi
 }), 45_000);
 
 it("keeps a busy recipient queued and rejects a recipient whose audience changed before dispatch", () => withRooms(async f => {
-  f.plan[f.target.id].delayMs = 2000;
+  const gateFile = join(f.dir, "direct-task.gate");
+  f.plan[f.target.id].gateFile = gateFile;
   f.savePlan();
   await f.cli("send", "--bot", f.target.id, "--text", "Independent direct task");
   await f.start();
   await expect.poll(() => f.nodes().find((n: any) => n.parentId)?.status, { timeout: 10_000 }).toBe("queued");
   await f.api(`/api/bots/${f.sender.id}`, { visibility: "admins" }, "PATCH");
+  writeFileSync(gateFile, "go");
   expect((await f.wait()).status).toBe("settled");
   expect(f.nodes().find((n: any) => n.parentId).status).toBe("failed");
   expect(await f.messages(f.destination.activeTaskId)).toEqual([]);
@@ -278,11 +301,13 @@ it("stops awaiting on Stop in the source room, and stop means stop: the running 
 }), 45_000);
 
 it("pins a busy destination's task even when its active task changes", () => withRooms(async f => {
-  f.plan[f.target.id].delayMs = 1500;
+  const gateFile = join(f.dir, "independent-work.gate");
+  f.plan[f.target.id].gateFile = gateFile;
   f.savePlan(); await f.cli("send", "--bot", f.target.id, "--text", "Independent work");
   await f.start();
   await expect.poll(() => f.nodes().find((n: any) => n.parentId)?.status, { timeout: 10_000 }).toBe("queued");
   const created = await f.tool("create_task", { target_type: "channel", target_id: f.destination.id, title: "Unrelated conversation" });
+  writeFileSync(gateFile, "go");
   expect((await f.wait()).status).toBe("settled");
   const nodes = f.nodes(); expect(nodes.find((n: any) => n.parentId).threadId).toBe(f.destination.activeTaskId);
   expect((await f.messages(f.destination.activeTaskId)).some((m: any) => m.text === "Built CSV")).toBe(true);
@@ -292,6 +317,7 @@ it("pins a busy destination's task even when its active task changes", () => wit
   expect(created.success).toBe(true);
 }), 45_000);
 it("consults multiple existing members and returns once, with no discussion prerequisite or new room settings", () => withRooms(async f => {
+  await jobsTakeTurns(f);
   const reviewer = (await f.cli("new-bot", "--name", "Reviewer", "--section", "A")).bot;
   await f.tool("update_channel", { channel_id: f.source.id, member_ids: [f.sender.id, f.target.id, reviewer.id] });
   f.plan[f.sender.id].steps = [{ arguments: { bot_ids: [f.target.id, reviewer.id], message: "Give one risk from your role" } }];
@@ -339,9 +365,12 @@ it.each([false, true])("retains reports behind compact receipts for later turns,
 }), 45_000);
 
 it("waits for busy peers and then completes without the user relaying messages", () => withRooms(async f => {
-  f.plan[f.target.id].delayMs = 1500;
+  const gateFile = join(f.dir, "independent-work.gate");
+  f.plan[f.target.id].gateFile = gateFile;
   f.savePlan(); await f.cli("send", "--bot", f.target.id, "--text", "Independent work");
   await f.start();
+  await expect.poll(() => f.nodes().find((n: any) => n.parentId)?.status, { timeout: 10_000 }).toBe("queued");
+  writeFileSync(gateFile, "go");
   expect((await f.wait()).status).toBe("settled");
   expect(f.nodes().every((n: any) => n.status === "completed")).toBe(true);
   expect((await f.messages(f.source.activeTaskId)).some((m: any) => m.text === "Reviewed downstream outcome")).toBe(true);
@@ -395,13 +424,27 @@ it("does not repeat a shared brief or rerun recipients on an identical tool retr
   f.plan[f.sender.id].steps = [{ arguments: args }, { arguments: args }];
   f.plan[reviewer.id] = { reply: "Release checklist reviewed" };
   await f.start(); expect((await f.wait()).status).toBe("settled");
-  const requests = (await f.messages(f.source.activeTaskId)).filter((m: any) => m.roomRequest?.phase === "request");
-  expect(requests).toHaveLength(1);
-  expect(requests[0].text).toBe("@Engineer @Reviewer Review the release checklist");
-  expect(f.provider().map((turn: any) => turn.botId)).toEqual([f.sender.id, f.target.id, reviewer.id, f.sender.id]);
+  expect(f.handoffs().map((n: any) => n.botId).sort()).toEqual([f.target.id, reviewer.id].sort());
+  const turns = f.provider().map((turn: any) => turn.botId);
+  expect([turns[0], turns.at(-1)]).toEqual([f.sender.id, f.sender.id]);
+  expect(turns.slice(1, -1).sort()).toEqual([f.target.id, reviewer.id].sort());
+  const retry = JSON.parse(f.provider()[0].evidence.filter((e: any) => e.step)[1].response.result.content[0].text);
+  expect(retry.receipts.every((r: any) => r.detail.startsWith("already sent"))).toBe(true);
+}), 45_000);
+
+it("keeps work sent to several members of another room in that room's thread", () => withRooms(async f => {
+  const reviewer = (await f.cli("new-bot", "--name", "Reviewer", "--section", "A")).bot;
+  await f.tool("update_channel", { channel_id: f.destination.id, member_ids: [f.target.id, reviewer.id] });
+  f.plan[f.sender.id].steps = [{ arguments: { group_id: f.destination.id, bot_ids: [f.target.id, reviewer.id], message: "Review the export" } }];
+  f.plan[reviewer.id] = { reply: "Export reviewed" };
+  await f.start(); expect((await f.wait()).status).toBe("settled");
+  expect(f.handoffs().every((n: any) => n.status === "completed" && n.groupId === f.destination.id && n.threadId === f.destination.activeTaskId)).toBe(true);
+  const requests = (await f.messages(f.destination.activeTaskId)).filter((m: any) => m.roomRequest?.phase === "request");
+  expect(requests.map((m: any) => m.text)).toEqual(["@Engineer @Reviewer Review the export"]);
 }), 45_000);
 
 it("keeps genuinely different room briefs separate", () => withRooms(async f => {
+  await jobsTakeTurns(f);
   const reviewer = (await f.cli("new-bot", "--name", "Reviewer", "--section", "A")).bot;
   await f.tool("update_channel", { channel_id: f.source.id, member_ids: [f.sender.id, f.target.id, reviewer.id] });
   f.plan[f.sender.id].steps = [
@@ -414,7 +457,7 @@ it("keeps genuinely different room briefs separate", () => withRooms(async f => 
   expect(requests.map((m: any) => m.text)).toEqual(["@Engineer Check the migration", "@Reviewer Check the documentation"]);
 }), 45_000);
 
-it("runs a room member's turn a restart cut again once, told so, and resumes the sender told so", () => withRooms(async f => {
+it("runs a room member's turn a restart cut again once, told so, and resumes the sender told so", () => withRoomsOnOwnServer(async f => {
   const gateFile = join(f.session.info.dataDir, "engineer.gate");
   f.plan[f.target.id] = { reply: "Built CSV", gateFile };
   await f.start();

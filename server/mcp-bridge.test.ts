@@ -1,7 +1,7 @@
 // Unit level: the 45 s e2e wait is too slow for the suite, and what matters is the decision table, not the constant.
 import { describe, expect, it, vi } from "vitest";
 
-import { CONTROL_REFUSAL_PLAIN, CONTROL_UNCONFIRMED, CONTROL_WAITED, type ControlState } from "./control-client.ts";
+import { CONTROL_CALL_LATE, CONTROL_REFUSAL_PLAIN, CONTROL_UNCONFIRMED, type ControlState } from "./control-client.ts";
 import {
   completeFor,
   createChildCalls,
@@ -269,6 +269,27 @@ describe("createGateInterceptor", () => {
   });
 
   // Codex gives one tool call 60 s, so a call forwarded after a long wait could act twice on the model's retry.
+  it("credits only the initiating check and keeps the overall deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const forwarded: string[] = [];
+      const refused: string[] = [];
+      const intercept = createGateInterceptor({
+        check: async () => {
+          vi.advanceTimersByTime(8_000);
+          return { ...free, startupMs: 8_000 };
+        },
+        forward: (line) => { forwarded.push(line); },
+        refuse: (line) => refused.push(line),
+      });
+      await Promise.all([intercept(frame("tools/call", 1)), intercept(frame("tools/call", 2))]);
+      expect(forwarded).toEqual([frame("tools/call", 1)]);
+      expect(refused.map((line) => JSON.parse(line).id)).toEqual([2]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("never forwards a call answered free late, whether the harness held its check or it queued behind another", async () => {
     vi.useFakeTimers();
     try {
@@ -296,7 +317,9 @@ describe("createGateInterceptor", () => {
       checks.shift()!(free);
       await Promise.all([held, queued]);
       expect(forwarded).toEqual([frame("tools/call", 1)]);
-      expect(refused.map((line) => [JSON.parse(line).id, refusalText(line)])).toEqual([[2, CONTROL_WAITED], [3, CONTROL_WAITED]]);
+      expect(refused.map((line) => [JSON.parse(line).id, refusalText(line)])).toEqual([[2, CONTROL_CALL_LATE], [3, CONTROL_CALL_LATE]]);
+      // Queued behind the previous call says nothing about the computer: no wait for it, no held seat, no instant next call.
+      expect(CONTROL_CALL_LATE).not.toMatch(/computer is free|had to wait for it|now has this computer|goes through at once/);
     } finally {
       vi.useRealTimers();
     }

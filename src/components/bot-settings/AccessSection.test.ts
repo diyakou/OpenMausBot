@@ -15,6 +15,7 @@ const fixture = vi.hoisted(() => ({
   capabilities: { host: { homeDir: undefined } as { homeDir: undefined; platform?: string }, localComputer: { available: false, reasonCode: "unsupported" } },
   apps: { phase: "loading", apps: [], connectedSlugs: [] } as import("./useBotApps").BotApps,
 }));
+vi.mock("@/state/store-select", async (importOriginal) => (await import("@/testing/plain-store-select")).plainStoreSelect(await importOriginal()));
 vi.mock("@/state/store", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/state/store")>();
   return { ...original, useStore: () => ({ state: { ...original.initialState, config: fixture.config ?? original.initialState.config, instances: fixture.instances as typeof original.initialState.instances }, dispatch: fixture.dispatch }) };
@@ -116,33 +117,51 @@ describe("owner tool selection status", () => {
   });
 
   it("explains native restrictions that the selected engine cannot enforce", () => {
-    const engine = { driverKind: "claudeAgent" } as NonNullable<ReturnType<typeof useBotSettingsDerived>["engine"]>;
+    const engine = { driverKind: "codex" } as NonNullable<ReturnType<typeof useBotSettingsDerived>["engine"]>;
     const markup = render(makeBot({ toolScope: { allow: ["native:read"] } } as Partial<Bot>), makeDerived({ engine }));
     expect(markup).toContain("This AI cannot limit native tools");
     expect(markup).toContain("native:*");
     expect(markup).toContain("will stop before sending a prompt");
   });
 
-  it("keeps the selection editor disabled while a task is active", () => {
+  it("warns only for what an engine that excludes native tools by name cannot do", () => {
+    const engine = { driverKind: "claudeAgent" } as NonNullable<ReturnType<typeof useBotSettingsDerived>["engine"]>;
+    const named = render(makeBot({ toolScope: { allow: ["native:*"], deny: ["native:GenerateImage"] } } as Partial<Bot>), makeDerived({ engine }));
+    expect(named).not.toContain("will stop before sending a prompt");
+    const narrowed = render(makeBot({ toolScope: { allow: ["native:read"] } } as Partial<Bot>), makeDerived({ engine }));
+    expect(narrowed).toContain("This AI can only exclude native tools by name");
+    expect(narrowed).toContain("will stop before sending a prompt");
+  });
+
+  it("warns for an exclusion that engine would read as a rule rather than a tool", () => {
+    const engine = { driverKind: "claudeAgent" } as NonNullable<ReturnType<typeof useBotSettingsDerived>["engine"]>;
+    const markup = render(makeBot({ toolScope: { deny: ["native:Bash(git status)"] } } as Partial<Bot>), makeDerived({ engine }));
+    expect(markup).toContain("Remove everything after the name");
+    expect(markup).toContain("will stop before sending a prompt");
+  });
+
+  it("keeps the selection editor open while a task is active and says when a change applies", () => {
     const markup = render(makeBot({ busy: true }));
-    expect(markup).toContain('aria-label="Tool selection" disabled=""');
-    expect(markup).toContain("Wait until this bot finishes all active tasks before changing its tool selection.");
+    expect(markup).not.toContain('aria-label="Tool selection" disabled=""');
+    expect(markup).toContain("This bot is working. Added access applies from its next turn; removed access may stop sooner.");
+    expect(render(makeBot())).not.toContain("Added access applies from its next turn");
   });
 });
 
 describe("AccessSection always-allowed list", () => {
-  it("keeps per-bot MCP changes disabled while any task is active", () => {
+  it("keeps per-bot MCP changes open while a task is active and says when they apply", () => {
     fixture.servers = [{ name: "notes", enabled: true }, { name: "offline", enabled: false }];
     const markup = render(makeBot({ busy: true, mcpServers: ["notes"] }));
-    expect(markup).toContain('disabled="" aria-label="Let this bot use notes"');
+    expect(markup).not.toContain('disabled="" aria-label="Let this bot use notes"');
     expect(markup).toContain('disabled="" aria-label="Let this bot use offline"');
-    expect(markup).toMatch(/<button type="button" disabled=""[^>]*>Use every enabled server<\/button>/);
-    expect(markup).toContain("finishes all active tasks");
+    expect(markup).not.toMatch(/<button type="button" disabled=""[^>]*>Use every enabled server<\/button>/);
+    expect(markup).toContain(">Use every enabled server</button>");
+    expect(markup).toContain("Added access applies from its next turn");
     expect(markup).toContain("Individual tool approvals depend on the model provider and approval mode.");
     const idle = render(makeBot({ mcpServers: ["notes"] }));
     expect(idle).not.toContain('disabled="" aria-label="Let this bot use notes"');
     expect(idle).toContain('disabled="" aria-label="Let this bot use offline"');
-    expect(idle).not.toContain("finishes all active tasks");
+    expect(idle).not.toContain("Added access applies from its next turn");
   });
 
   it("opens the established app connection flow without authorizing a second way", () => {
@@ -185,6 +204,16 @@ describe("AccessSection always-allowed list", () => {
     expect(markup).toContain('aria-label="Remove shell.run from always allowed"');
     expect(markup).toContain('aria-label="Remove fs.write from always allowed"');
     expect(markup).not.toContain("Nothing standing yet.");
+  });
+
+  it("shows a saved tool grant in words and in full, with the AI's name, and removes it by that name", () => {
+    fixture.instances = [{ instanceId: "openrouter", displayName: "OpenRouter" }];
+    const key = "provider-tool:openrouter:composio:COMPOSIO_MULTI_EXECUTE_TOOL:486d62ab5c1c4cd1";
+    const markup = render(makeBot({ alwaysAllow: [key] }));
+    expect(markup).toContain("Multi execute tool");
+    expect(markup).toContain("composio · OpenRouter");
+    expect(markup).toContain(key);
+    expect(markup).toContain('aria-label="Remove Multi execute tool (composio · OpenRouter, openrouter, COMPOSIO_MULTI_EXECUTE_TOOL, 486d62ab) from always allowed"');
   });
 });
 

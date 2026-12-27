@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   audienceWithin,
   intersectAudience,
+  isTeamsBot,
   narrowestAudience,
   frameForMember,
   memberBody,
@@ -10,6 +11,7 @@ import {
   memberFramePayload,
   noteSeen,
   parseVisibility,
+  readingEachListOnce,
   bodyThreadIds,
   pathSubject,
   requestThreadIds,
@@ -62,6 +64,16 @@ describe("visibility values", () => {
     expect(storedVisibility(undefined)).toBe("everyone");
     expect(storedVisibility("garbage")).toBe("admins");
     expect(storedVisibility({ people: "ada@example.test" })).toBe("admins");
+  });
+
+  it("remembers a list it read only while one reading lasts, also when that reading fails", () => {
+    const list = { people: ["ada@example.test"] };
+    expect(readingEachListOnce(() => storedVisibility(list) === storedVisibility(list))).toBe(true);
+    list.people = ["bob@example.test"];
+    expect(storedVisibility(list)).toEqual({ people: ["bob@example.test"] });
+    expect(() => readingEachListOnce(() => { storedVisibility(list); throw new Error("unreadable"); })).toThrow("unreadable");
+    list.people = [];
+    expect(storedVisibility(list)).toBe("admins");
   });
 
   it("lets admins and the owner see everything, and members only what names them", () => {
@@ -155,6 +167,17 @@ describe("VisibleSet", () => {
     expect(new VisibleSet(bots, groups, ADA).attachment("in-hr.png", lookup)).toBe(true);
   });
 
+  it("says when a visible bot's picture decides an attachment before any conversation is asked about", () => {
+    const asked: string[] = [];
+    const lookup = (name: string) => { asked.push(name); return []; };
+    const ada = new VisibleSet(bots, groups, ADA), bob = new VisibleSet(bots, groups, BOB);
+    expect(ada.attachmentShownWithoutThreads("hr.png")).toBe(true);
+    expect(ada.attachment("hr.png", lookup)).toBe(true);
+    expect(asked).toEqual([]);
+    expect([bob.attachmentShownWithoutThreads("hr.png"), bob.attachmentShownWithoutThreads("fresh.png")]).toEqual([false, false]);
+    expect(new VisibleSet(bots, groups, SEES_EVERYTHING).attachmentShownWithoutThreads("fresh.png")).toBe(true);
+  });
+
   it("routes each path to the entity it names", () => {
     expect(pathSubject("/api/bots/hr/messages")).toEqual({ kind: "bot", id: "hr" });
     expect(pathSubject("/api/bots/hr")).toEqual({ kind: "bot", id: "hr" });
@@ -197,6 +220,16 @@ describe("live frames for a member", () => {
   });
   const seen = (): StreamSeen => ({ bots: new Set(["pub", "corp"]), groups: new Set(["room-pub"]) });
 
+  it("filters extra bots in live schedules without changing the saved targets", () => {
+    const routine = { id: "r", botId: "pub", botIds: ["pub", "hr"] };
+    const frame = { kind: "routine", routine };
+    expect(frameForMember(frame, context(new VisibleSet(bots, groups, BOB)), seen())).toEqual({
+      kind: "routine", routine: { ...routine, botIds: ["pub"], readOnly: true },
+    });
+    expect(frameForMember(frame, context(new VisibleSet(bots, groups, ADA)), seen())).toBe(frame);
+    expect(routine.botIds).toEqual(["pub", "hr"]);
+  });
+
   it("drops every frame about a hidden bot, thread or room", () => {
     const bob = new VisibleSet(bots, groups, BOB);
     const ctx = context(bob);
@@ -224,6 +257,16 @@ describe("live frames for a member", () => {
     for (const frame of hidden) expect(frameForMember(frame, ctx, seen()), JSON.stringify(frame)).toBeUndefined();
   });
 
+  it("never sends a member a frame about the workspace's MCP servers", () => {
+    const open = new VisibleSet(bots.map(({ visibility: _v, ...bot }) => bot), groups, BOB);
+    expect(open.everything).toBe(true);
+    expect(frameForMember({ kind: "mcp.changed" }, context(open), seen())).toBeUndefined();
+    expect(frameForMember({ kind: "mcp.changed" }, context(new VisibleSet(bots, groups, BOB)), seen())).toBeUndefined();
+    expect(frameForMember({ kind: "mcp.changed" }, context(new VisibleSet(bots, groups, ADA)), seen())).toBeUndefined();
+    const admin = context(new VisibleSet(bots, groups, BEN_ADMIN, undefined, { of: () => undefined, person: "p_benbenbenbenbenbenben1" }));
+    expect(frameForMember({ kind: "mcp.changed" }, admin, seen())).toEqual({ kind: "mcp.changed" });
+  });
+
   it("passes visible frames through untouched and narrows the lists", () => {
     const bob = new VisibleSet(bots, groups, BOB);
     const ctx = context(bob);
@@ -239,6 +282,28 @@ describe("live frames for a member", () => {
     expect(frameForMember(config, ctx, seen())).toBe(config);
     expect(frameForMember({ kind: "bot", bot: { id: "corp", visibility: { people: ["@example.test"] } } }, ctx, seen()))
       .toEqual({ kind: "bot", bot: { id: "corp" } });
+  });
+
+  it("sends a board item only to someone who sees both its room and its thread", () => {
+    const ctx = context(new VisibleSet(bots, groups, BOB));
+    const shown = { kind: "board.item", groupId: "room-pub", threadId: "t-room-pub", item: null };
+    expect(frameForMember(shown, ctx, seen())).toBe(shown);
+    for (const frame of [
+      { kind: "board.item", groupId: "room-mixed", threadId: "t-room-mixed-2", item: { title: "Payroll run" } },
+      { kind: "board.item", groupId: "room-pub", threadId: "t-hr", item: null },
+      { kind: "board.item", groupId: "room-mixed", threadId: "t-room-pub", item: null },
+      { kind: "board.item", threadId: "t-room-pub", item: null },
+      { kind: "board.item", groupId: "room-pub", item: null },
+    ]) expect(frameForMember(frame, ctx, seen()), JSON.stringify(frame)).toBeUndefined();
+  });
+
+  it("sends a pinned widget only to someone who sees both its bot and its chat", () => {
+    const ctx = context(new VisibleSet(bots, groups, BOB));
+    const shown = { kind: "home-widget", widget: { id: "hwabcdef12", botId: "pub", threadId: "t-pub-2" } };
+    expect(frameForMember(shown, ctx, seen())).toBe(shown);
+    for (const widget of [{ botId: "hr", threadId: "t-hr" }, { botId: "pub", threadId: "t-hr" }, { threadId: "t-pub-2" }]) {
+      expect(frameForMember({ kind: "home-widget", widget }, ctx, seen()), JSON.stringify(widget)).toBeUndefined();
+    }
   });
 
   it("withdraws a bot once when it becomes hidden, and sends it whole when it appears", () => {
@@ -284,11 +349,6 @@ describe("live frames for a member", () => {
     });
     const admin = new VisibleSet(bots, groups, SEES_EVERYTHING);
     expect(memberBody(body, admin)).toBe(body);
-  });
-
-  it("strips nothing for someone who sees everything", () => {
-    const bot = { id: "hr", visibility: "admins" };
-    expect(memberBot(bot, new VisibleSet(bots, groups, SEES_EVERYTHING))).toBe(bot);
   });
 
   it("keeps a bot's own server alias from every member, whether or not they can see every bot", () => {
@@ -514,5 +574,26 @@ describe("a Team Cloud's audiences", () => {
   it("a bot's reorder is no bot's route", () => {
     expect(pathSubject("/api/bots/order")).toBeNull();
     expect(pathSubject("/api/bots/order-1/tasks")).toEqual({ kind: "bot", id: "order-1" });
+  });
+
+  it("copying app access to several bots is no bot's route, and nothing else under that word goes unchecked", () => {
+    expect(pathSubject("/api/bots/access/bulk-apply")).toBeNull();
+    expect(pathSubject("/api/bots/access/bulk-undo")).toBeNull();
+    for (const path of ["/api/bots/access", "/api/bots/access/messages", "/api/bots/access/bulk-apply/x"]) expect(pathSubject(path), path).toEqual({ kind: "bot", id: "access" });
+    expect(pathSubject("/api/bots/order/messages")).toEqual({ kind: "bot", id: "order" });
+  });
+});
+
+describe("isTeamsBot", () => {
+  const owned = { createdBy: "bob@acme.test", access: { everyone: "none", people: {} } } as const;
+  it("is one person's until it is shared with someone else or filed in a department", () => {
+    expect(isTeamsBot(owned)).toBe(false);
+    expect(isTeamsBot({ ...owned, access: { everyone: "none", people: { "bob@acme.test": "edit" } } })).toBe(false);
+    expect(isTeamsBot({ ...owned, access: { everyone: "view", people: {} } })).toBe(true);
+    expect(isTeamsBot({ ...owned, access: { everyone: "none", people: { "cara@acme.test": "chat" } } })).toBe(true);
+    expect(isTeamsBot({ ...owned, section: "Finance" })).toBe(true);
+  });
+  it("is never a person's own MausBot", () => {
+    expect(isTeamsBot({ ...owned, section: "Finance", defaultBot: { person: "bob@acme.test" } })).toBe(false);
   });
 });

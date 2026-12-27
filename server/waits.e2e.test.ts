@@ -46,7 +46,7 @@ async function scout(name: string) {
   const busy = async () => (await api("GET", "/api/bots?messages=0")).bots.find((candidate: any) => candidate.id === bot.id).busy;
   const settledTurn = () => expect.poll(busy, { timeout: 15_000 }).toBe(false);
   const transcript = async (): Promise<any[]> => (await api("GET", `/api/threads/${bot.threadId}/messages?limit=100`)).messages;
-  const send = (text: string) => runControlOmb(["send", "--bot", bot.id, "--task", bot.threadId, "--text", text, "--url", fixture.info.url]);
+  const send = (text: string, threadId = bot.threadId) => runControlOmb(["send", "--bot", bot.id, "--task", threadId, "--text", text, "--url", fixture.info.url]);
   return { folder, gate, api, bot, busy, settledTurn, transcript, send, turnPrompt, turnToken, close };
 }
 
@@ -70,7 +70,8 @@ it("waits for a file with no AI, posts once in the asked chat, notifies, and con
     await expect.poll(async () => (await transcript()).filter((m) => m.wait?.status === "fired").map((m) => ({ text: m.text, textCode: m.textCode, textParams: m.textParams })), { timeout: 30_000 })
       .toEqual([{ text: `the report: done. ${report} is there now.`, textCode: "chat.notice.waitDone.fileExists", textParams: { label: "the report", path: report } }]);
     expect(await api("POST", `/api/threads/${bot.threadId}/undo`, { requestId: cards[0].card.requestId }, 409)).toEqual({ error: "This wait has already ended.", errorKey: "serverError.wait.alreadyEnded" });
-    await expect.poll(async () => (await transcript()).some((m) => m.role === "user" && m.text?.includes("[Wait finished: the report] Say the report is ready.")), { timeout: 40_000 }).toBe(true);
+    await expect.poll(async () => (await transcript()).find((m) => m.role === "user" && m.text?.includes("[Wait finished: the report] Say the report is ready.")), { timeout: 40_000 })
+      .toMatchObject({ automated: true, waitId: cards[0].card.waitRequest.waitId });
     expect((await api("GET", "/api/notifications")).notifications.filter((n: any) => n.kind === "wait")).toMatchObject([{ title: "Scout's wait is over" }]);
     await new Promise((resolve) => setTimeout(resolve, 7_000));
     expect((await transcript()).filter((m) => m.wait).length).toBe(1);
@@ -79,9 +80,9 @@ it("waits for a file with no AI, posts once in the asked chat, notifies, and con
   }
 }, 120_000);
 
-it("refuses a new wait in the run a wait's follow-up started, so a wait never renews itself", async () => {
+it("continues successive waits in the same authorized chat after each completion", async () => {
   const { folder, gate, api, busy, settledTurn, transcript, send, turnPrompt, turnToken, close } = await scout("renew");
-  const build = join(folder, "build.txt");
+  const build = join(folder, "build.txt"), tests = join(folder, "tests.txt"), packageFile = join(folder, "package.txt");
   try {
     await send("Tell me when the build is done");
     const asked = await turnToken();
@@ -92,11 +93,51 @@ it("refuses a new wait in the run a wait's follow-up started, so a wait never re
     expect(await busy()).toBe(true);
     const followUp = await turnToken();
     expect(await api("GET", "/api/internal/waits", undefined, 200, followUp)).toEqual({ text: WAIT_MESSAGES.none });
-    const again = { label: "the build", kind: "file_changed", path: build, follow_up: "Wait for the build again." };
-    expect(await api("POST", "/api/internal/waits", again, 403, followUp)).toEqual({ error: WAIT_MESSAGES.notPerson });
+    expect((await api("POST", "/api/internal/waits", { label: "the completed build", kind: "file_exists", path: build, follow_up: "Read the build report." }, 200, followUp)).text)
+      .toContain("Carry out follow_up now in this turn: Read the build report.");
+    const next = { label: "the tests", kind: "file_exists", path: tests, follow_up: "Wait for the package." };
+    expect((await api("POST", "/api/internal/waits", next, 201, followUp)).text).toContain("Waiting for the tests");
     expect(await api("POST", "/api/internal/waits/cancel", { id: "any" }, 403, followUp)).toEqual({ error: WAIT_MESSAGES.notPerson });
     writeFileSync(gate, "finish"); await settledTurn();
-    expect((await transcript()).filter((m) => m.card?.waitRequest).map((m) => m.card.waitRequest)).toMatchObject([{ label: "the build", settled: "fired" }]);
+    unlinkSync(gate);
+    writeFileSync(tests, "passed");
+    await expect.poll(turnPrompt, { timeout: 40_000 }).toContain("[Wait finished: the tests] Wait for the package.");
+    const afterTests = await turnToken();
+    expect((await api("POST", "/api/internal/waits", { label: "the package", kind: "file_exists", path: packageFile }, 201, afterTests)).text).toContain("Waiting for the package");
+    writeFileSync(gate, "finish"); await settledTurn();
+    expect((await transcript()).filter((m) => m.card?.waitRequest).map((m) => m.card.waitRequest)).toMatchObject([
+      { label: "the build", settled: "fired" }, { label: "the tests", settled: "fired" },
+    ]);
+  } finally {
+    await close();
+  }
+}, 120_000);
+
+it("waits for another thread to settle with no AI, and answers at once for an idle one, its own chat and one it cannot see", async () => {
+  const { gate, api, bot, settledTurn, transcript, send, turnPrompt, turnToken, close } = await scout("thread");
+  try {
+    const { task: notes } = await api("POST", `/api/bots/${bot.id}/tasks`, { title: "Release notes" }, 201);
+    const { task: quiet } = await api("POST", `/api/bots/${bot.id}/tasks`, { title: "Quiet one" }, 201);
+    const other = (await api("POST", "/api/bots", { name: "Other" }, 201)).bot;
+    await send("Draft the release notes", notes.threadId);
+    await expect.poll(turnPrompt, { timeout: 15_000 }).toContain("Draft the release notes");
+    await send("Tell me when the release notes are done");
+    await expect.poll(turnPrompt, { timeout: 15_000 }).toContain("Tell me when the release notes are done");
+    const token = await turnToken();
+    const wait = (thread: string, expected: number) => api("POST", "/api/internal/waits", { label: "the release notes", kind: "thread_idle", thread }, expected, token);
+
+    expect(await wait(bot.threadId, 400)).toEqual({ error: WAIT_MESSAGES.selfThread });
+    expect(await wait(other.threadId, 400)).toEqual({ error: WAIT_MESSAGES.noThread });
+    expect(await wait("no-such-thread", 400)).toEqual({ error: WAIT_MESSAGES.noThread });
+    expect((await wait(quiet.threadId, 200)).text).toMatch(/^#.+ is idle already\. Nothing was set up: tell the person now\.$/);
+    expect((await wait(notes.threadId, 201)).text).toContain("Waiting for the release notes");
+    const listed = (await api("GET", "/api/internal/waits", undefined, 200, token)).text as string;
+    const title = /until #(.+) is idle ·/.exec(listed)?.[1];
+    expect(title).toBeTruthy();
+
+    writeFileSync(gate, "finish"); await settledTurn();
+    await expect.poll(async () => (await transcript()).filter((m) => m.wait).map((m) => ({ status: m.wait.status, text: m.text, textCode: m.textCode, textParams: m.textParams })), { timeout: 30_000 })
+      .toEqual([{ status: "fired", text: `the release notes: done. #${title} finished.`, textCode: "chat.notice.waitDone.threadIdle", textParams: { label: "the release notes", title } }]);
   } finally {
     await close();
   }

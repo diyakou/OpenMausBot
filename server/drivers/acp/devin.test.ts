@@ -9,7 +9,7 @@ import type { ProviderInstance } from "../../contracts.ts";
 import { recordEvents, type EventRecorder } from "../../testing/events.ts";
 import { removeTempDir } from "../../testing/cleanup.ts";
 import { BUILT_IN_DRIVERS } from "../builtIn.ts";
-import { classifyDevinError, DevinAgentDriver, devinCredentialsFiles, devinPermissionRequest, devinSignedIn, resolveDevinModels } from "./devin.ts";
+import { classifyDevinError, DevinAgentDriver, devinCredentialsFiles, devinPermissionRequest, devinSignedIn, resolveDevinModelVariants, resolveDevinModels } from "./devin.ts";
 
 const FAKE_CLI = join(dirname(fileURLToPath(import.meta.url)), "../../testing/fake-acp-cli.ts");
 const MODELS = "swe-1-6-fast,claude-sonnet-5-5";
@@ -178,6 +178,11 @@ describe("Devin ACP driver", () => {
     expect(BUILT_IN_DRIVERS.some((driver) => driver.driverKind === "devinAgent")).toBe(true);
     expect(instanceConfigs({}).devin?.driver).toBe("devinAgent");
     expect(instanceConfigs({ instances: { claude: { driver: "claudeAgent" } } }).devin?.driver).toBe("devinAgent");
+    expect(DevinAgentDriver.install?.command).toMatchObject({
+      darwin: expect.stringContaining("cli.devin.ai/install.sh"),
+      linux: expect.stringContaining("cli.devin.ai/install.sh"),
+      win32: expect.stringContaining("static.devin.ai/cli/setup.ps1"),
+    });
     expect(DevinAgentDriver.metadata.displayName).toBe("Devin");
     expect(DevinAgentDriver.models).toEqual({ default: "agent-default", options: [{ id: "agent-default", label: "Devin default" }] });
   });
@@ -186,6 +191,44 @@ describe("Devin ACP driver", () => {
     const catalog = await resolveDevinModels({ ...process.env, FAKE_ACP_MODELS: MODELS }, { cli: FAKE_CLI });
     expect(catalog.default).toBe("agent-default");
     expect(catalog.options.map((option) => option.id)).toEqual(["agent-default", ...MODELS.split(",")]);
+  });
+
+  it("authenticates with the API key before model discovery's session/new", async () => {
+    const dump = join(scratch, "discovery-auth.json");
+    const rpc = join(scratch, "discovery-auth-rpc.json");
+    const catalog = await resolveDevinModels({
+      ...process.env, FAKE_ACP_MODELS: MODELS, FAKE_ACP_MODE: "auth-required-api-key", FAKE_ACP_AUTH_METHOD: "devin-browser",
+      FAKE_ACP_EXPECTED_API_KEY: "engine-fixture-key", WINDSURF_API_KEY: "engine-fixture-key", FAKE_ACP_DUMP: dump, FAKE_ACP_RPC_DUMP: rpc,
+    }, { cli: FAKE_CLI });
+    expect(catalog.options.map((option) => option.id)).toEqual(["agent-default", ...MODELS.split(",")]);
+    expect(JSON.parse(readFileSync(`${dump}.authenticate.json`, "utf8"))).toEqual({ methodId: "devin-browser", _meta: { api_key: "engine-fixture-key" } });
+    const methods = JSON.parse(readFileSync(rpc, "utf8")) as string[];
+    expect(methods.indexOf("authenticate")).toBeLessThan(methods.indexOf("session/new"));
+  });
+
+  it("fails discovery without calling authenticate when the CLI requires a key and none is available", async () => {
+    const dump = join(scratch, "discovery-no-key.json");
+    await expect(resolveDevinModels({
+      ...process.env, WINDSURF_API_KEY: "", FAKE_ACP_MODELS: MODELS, FAKE_ACP_MODE: "auth-required-api-key", FAKE_ACP_AUTH_METHOD: "devin-browser",
+      FAKE_ACP_EXPECTED_API_KEY: "engine-fixture-key", FAKE_ACP_DUMP: dump,
+    }, { cli: FAKE_CLI })).rejects.toThrow(/ACP model discovery/);
+    expect(existsSync(`${dump}.authenticate.json`)).toBe(false);
+  });
+
+  it("lists a catalog of more than 128 models (a Devin Pro account has 145) without switching to each one", async () => {
+    const models = Array.from({ length: 145 }, (_, index) => `fixture-model-${index}`);
+    const rpc = join(scratch, "discovery-rpc.json");
+    const catalog = await resolveDevinModels({ ...process.env, FAKE_ACP_MODELS: models.join(","), FAKE_ACP_RPC_DUMP: rpc }, { cli: FAKE_CLI });
+    expect(catalog.options.map((option) => option.id)).toEqual(["agent-default", ...models]);
+    expect(JSON.parse(readFileSync(rpc, "utf8"))).not.toContain("session/set_config_option");
+  });
+
+  it("says in the picker why its model list could not be read", async () => {
+    const { instance } = await create({ FAKE_ACP_MODELS: "" });
+    await instance.refreshModels!();
+    expect(instance.modelsUnconfirmed).toBe(true);
+    expect(instance.modelsUnreadable).toBe("failed");
+    expect(instance.models.options.map((option) => option.id)).toEqual(["agent-default"]);
   });
 
   it("starts nothing when the instance is created", async () => {
@@ -205,6 +248,20 @@ describe("Devin ACP driver", () => {
     expect(prompts().at(-1)).toMatchObject({ model: "claude-sonnet-5-5" });
   });
 
+  it("authenticates the turn session before prompting and keeps the key out of argv and events", async () => {
+    const { instance, recorder } = await create({
+      FAKE_ACP_MODE: "auth-required-api-key", FAKE_ACP_AUTH_METHOD: "devin-browser", FAKE_ACP_EXPECTED_API_KEY: "engine-fixture-key",
+    });
+    const { turnId } = await instance.adapter.sendTurn({ threadId: "devin-auth", text: "hello", model: "claude-sonnet-5-5", approvalMode: "ask" });
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    expect(JSON.parse(readFileSync(join(scratch, "launch.json.authenticate.json"), "utf8"))).toEqual({
+      methodId: "devin-browser", _meta: { api_key: "engine-fixture-key" },
+    });
+    const launch = JSON.parse(readFileSync(join(scratch, "launch.json"), "utf8"));
+    expect(JSON.stringify(launch.argv)).not.toContain("engine-fixture-key");
+    expect(JSON.stringify(recorder.events)).not.toContain("engine-fixture-key");
+  });
+
   it("leaves Devin on its own default model, and bypasses permissions only under Full access", async () => {
     const { instance, recorder } = await create();
     const { turnId } = await instance.adapter.sendTurn({ threadId: "devin-full", text: "hello", model: "agent-default", approvalMode: "full" });
@@ -221,4 +278,127 @@ describe("Devin ACP driver", () => {
     await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
     expect(existsSync(join(scratch, "launch.json.prompts.jsonl"))).toBe(false);
   });
+
+  it("replaces the session when the agents server's bearer changes between turns", async () => {
+    const launches = join(scratch, "launches.txt");
+    const { instance, recorder } = await create({ FAKE_ACP_LAUNCH_COUNT_FILE: launches });
+    const turn = (text: string, token: string) => ({
+      threadId: "devin-agents", text, model: "agent-default", approvalMode: "ask" as const,
+      integrations: { agents: { command: "node", args: ["agents-proxy"], env: { OMB_COMMS_TOKEN: token } } },
+    });
+    const mounted = () => (JSON.parse(readFileSync(join(scratch, "launch.json.mcp.json"), "utf8")) as Array<{ name: string; env: Array<{ name: string; value: string }> }>)
+      .find((server) => server.name === "agents");
+
+    const first = await instance.adapter.sendTurn(turn("hello", "generation-1-token"));
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === first.turnId);
+    expect(mounted()?.env).toContainEqual({ name: "OMB_COMMS_TOKEN", value: "generation-1-token" });
+    const before = Number(readFileSync(launches, "utf8"));
+
+    const second = await instance.adapter.sendTurn(turn("follow up", "generation-2-token"));
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === second.turnId);
+    expect(Number(readFileSync(launches, "utf8"))).toBe(before + 1);
+    expect(mounted()?.env).toContainEqual({ name: "OMB_COMMS_TOKEN", value: "generation-2-token" });
+  });
+
+  const largeCatalogFixture = () => {
+    const current = "fixture-swe-2-high";
+    const target = "fixture-swe-2-1-medium";
+    const filler = Array.from({ length: 143 }, (_, index) => `fixture-model-${index}`);
+    const models = [current, ...filler, target];
+    const variants = {
+      [current]: {
+        id: "thought_level", currentValue: "high",
+        options: ["medium", "high", "max"].map((value) => ({ value, name: value })),
+      },
+      [target]: {
+        id: "thought_level", currentValue: "medium",
+        options: ["low", "medium", "high", "xhigh", "max"].map((value) => ({ value, name: value })),
+      },
+    };
+    return { current, target, models, variants: JSON.stringify(variants) };
+  };
+
+  it("leaves a non-current model without variants above 128, then reads only that model's own ladder", async () => {
+    const fixture = largeCatalogFixture();
+    const firstRpc = join(scratch, "discovery-large-rpc.json");
+    const env = { ...process.env, FAKE_ACP_MODELS: fixture.models.join(","), FAKE_ACP_VARIANTS: fixture.variants };
+    const catalog = await resolveDevinModels({ ...env, FAKE_ACP_RPC_DUMP: firstRpc }, { cli: FAKE_CLI });
+    const current = catalog.options.find((option) => option.id === fixture.current);
+    const target = catalog.options.find((option) => option.id === fixture.target);
+    expect(current?.variants?.map((variant) => variant.id)).toEqual(["medium", "high", "max"]);
+    expect(target?.variants).toBeUndefined();
+    expect(JSON.parse(readFileSync(firstRpc, "utf8"))).not.toContain("session/set_config_option");
+
+    const targetedRpc = join(scratch, "discovery-targeted-rpc.json");
+    const read = await resolveDevinModelVariants({ ...env, FAKE_ACP_RPC_DUMP: targetedRpc }, { cli: FAKE_CLI }, fixture.target);
+    expect(read).toMatchObject({ state: "confirmed" });
+    expect(read?.state === "confirmed" ? read.variants.map((variant) => variant.id) : null).toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect((JSON.parse(readFileSync(targetedRpc, "utf8")) as string[])
+      .filter((method) => method === "session/set_config_option")).toHaveLength(1);
+  });
+
+
+  it("keeps targeted discovery to the selected model even when the catalog is below the variant limit", async () => {
+    const models = ["fixture-current", "fixture-target"];
+    const variants = JSON.stringify({
+      "fixture-current": { id: "thought_level", currentValue: "high", options: ["medium", "high"].map((value) => ({ value, name: value })) },
+      "fixture-target": { id: "thought_level", currentValue: "low", options: ["low", "medium"].map((value) => ({ value, name: value })) },
+    });
+    const rpc = join(scratch, "discovery-small-targeted-rpc.json");
+    const read = await resolveDevinModelVariants(
+      { ...process.env, FAKE_ACP_MODELS: models.join(","), FAKE_ACP_VARIANTS: variants, FAKE_ACP_RPC_DUMP: rpc },
+      { cli: FAKE_CLI }, "fixture-target",
+    );
+    expect(read?.state).toBe("confirmed");
+    expect((JSON.parse(readFileSync(rpc, "utf8")) as string[])
+      .filter((method) => method === "session/set_config_option")).toHaveLength(1);
+  });
+
+  it("reports an unconfirmed targeted switch instead of treating it as an empty ladder", async () => {
+    const models = ["fixture-current", "fixture-target"];
+    const variants = JSON.stringify({
+      "fixture-target": { id: "thought_level", currentValue: "low", options: ["low", "medium"].map((value) => ({ value, name: value })) },
+    });
+    const read = await resolveDevinModelVariants(
+      { ...process.env, FAKE_ACP_MODELS: models.join(","), FAKE_ACP_VARIANTS: variants, FAKE_ACP_MODEL_STICKS: "1" },
+      { cli: FAKE_CLI }, "fixture-target",
+    );
+    expect(read).toEqual({ state: "unconfirmed" });
+  });
+
+
+  it("reports a confirmed empty ladder distinctly from an unconfirmed switch", async () => {
+    const read = await resolveDevinModelVariants(
+      { ...process.env, FAKE_ACP_MODELS: "fixture-current,fixture-target", FAKE_ACP_VARIANTS: "{}" },
+      { cli: FAKE_CLI }, "fixture-target",
+    );
+    expect(read).toEqual({ state: "confirmed", variants: [] });
+  });
+
+  it("merges the selected model's variants into the live catalog without inheriting another model's ladder", async () => {
+    const fixture = largeCatalogFixture();
+    const { instance } = await create({ FAKE_ACP_MODELS: fixture.models.join(","), FAKE_ACP_VARIANTS: fixture.variants });
+    await instance.refreshModels!();
+    expect(instance.models.options.find((option) => option.id === fixture.target)?.variants).toBeUndefined();
+    await expect(instance.discoverModelVariants!(fixture.target)).resolves.toBe(true);
+    expect(instance.models.options.find((option) => option.id === fixture.target)?.variants?.map((variant) => variant.id))
+      .toEqual(["low", "medium", "high", "xhigh", "max"]);
+    expect(instance.models.options.find((option) => option.id === fixture.current)?.variants?.map((variant) => variant.id))
+      .toEqual(["medium", "high", "max"]);
+  });
+
+  it("keeps the selection usable when targeted variant discovery fails", async () => {
+    const fixture = largeCatalogFixture();
+    const failure = join(scratch, "discovery-failure.json");
+    const { instance } = await create({
+      FAKE_ACP_MODELS: fixture.models.join(","), FAKE_ACP_VARIANTS: fixture.variants,
+      FAKE_ACP_RPC_FAILURE_FILE: failure, FAKE_ACP_RPC_FAILURE_METHOD: "session/new",
+    });
+    await instance.refreshModels!();
+    writeFileSync(failure, JSON.stringify({ code: -32603, message: "fixture discovery failure" }));
+    await expect(instance.discoverModelVariants!(fixture.target)).resolves.toBe(false);
+    expect(instance.models.options.some((option) => option.id === fixture.target)).toBe(true);
+    expect(instance.models.options.find((option) => option.id === fixture.target)?.variants).toBeUndefined();
+  });
+
 });

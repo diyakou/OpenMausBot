@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
 import { removeTempDir, waitForExit } from "./testing/cleanup.ts";
+import { openSse } from "./testing/sse.ts";
 import { workerPort } from "./testing/worker-port.ts";
 
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
@@ -65,7 +66,7 @@ posixOnly("bulk delete tasks e2e", () => {
     );
     child = spawn(process.execPath, [join(SERVER_DIR, "index.ts")], {
       cwd: join(SERVER_DIR, ".."),
-      env: { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), HOME: home, USERPROFILE: home, OMB_PORT: String(PORT) },
+      env: { ...(process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {}), ...(process.env.PATH ? { PATH: process.env.PATH } : {}), HOME: home, USERPROFILE: home, OMB_PORT: String(PORT) },
       stdio: ["ignore", "pipe", "pipe"],
     });
     child.stderr!.on("data", (c) => (stderr += c));
@@ -119,6 +120,17 @@ posixOnly("bulk delete tasks e2e", () => {
     expect((await getBot(bot.id)).threadId).toBe(remaining[0]);
   });
 
+  it("sends the waiting messages once for one delete, however many conversations it removes", async () => {
+    const bot = await newBot("Bulk K");
+    const many = await Promise.all(Array.from({ length: 12 }, () => newTask(bot.id)));
+    const stream = await openSse(`${BASE}/api/events`);
+    try {
+      expect((await api("POST", `/api/bots/${bot.id}/tasks/delete`, { threadIds: many })).body.deleted).toHaveLength(12);
+      await stream.until((frame) => frame.kind === "bot" && frame.bot.id === bot.id);
+      expect(stream.frames.filter((frame) => frame.kind === "bot.queued")).toHaveLength(1);
+    } finally { stream.close(); }
+  });
+
   it("refuses a running task per id but still deletes the others", async () => {
     rmSync(finishGate, { force: true });
     const bot = await newBot("Bulk C", { instanceId: "claudeSlow", model: "claude-fake" });
@@ -136,6 +148,20 @@ posixOnly("bulk delete tasks e2e", () => {
     expect(await taskIds(bot.id)).not.toContain(idle);
     writeFileSync(finishGate, "go");
     await waitUntil(async () => (await getBot(bot.id))?.busy === false, 15_000, "turn never finished");
+  });
+
+  it("a closed-only delete keeps a thread that is not closed when the request arrives", async () => {
+    const bot = await newBot("Bulk Closed");
+    const open = await newTask(bot.id);
+
+    const res = await api("POST", `/api/bots/${bot.id}/tasks/delete`, { threadIds: [open], scope: "closed" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.deleted).toEqual([]);
+    expect(res.body.refused).toEqual([{ threadId: open, reason: "not-closed" }]);
+    expect(await taskIds(bot.id)).toContain(open);
+    expect((await api("POST", `/api/bots/${bot.id}/tasks/delete`, { threadIds: [open], scope: "open" })).status).toBe(400);
+    expect(await taskIds(bot.id)).toContain(open);
   });
 
   it("rejects malformed bodies and unknown bots", async () => {
@@ -201,6 +227,19 @@ posixOnly("bulk delete tasks e2e", () => {
     expect((await roomTaskIds(room.id)).sort()).toEqual([room.threadId, third].sort());
     writeFileSync(finishGate, "go");
     await waitUntil(async () => (await api("GET", "/api/bots")).body.groups.find((g: any) => g.id === room.id)?.working === false, 15_000, "room turn never finished");
+  });
+
+  it("a closed-only channel delete keeps a thread that is not closed", async () => {
+    const bot = await newBot("Bulk Closed Room");
+    const room = await newRoom("Bulk room closed", bot);
+    const second = (await api("POST", `/api/groups/${room.id}/tasks`, {})).body.task.threadId;
+
+    const res = await api("POST", `/api/groups/${room.id}/tasks/delete`, { threadIds: [second], scope: "closed" });
+
+    expect(res.status, JSON.stringify(res.body)).toBe(200);
+    expect(res.body.deleted).toEqual([]);
+    expect(res.body.refused).toEqual([{ threadId: second, reason: "not-closed" }]);
+    expect((await roomTaskIds(room.id)).sort()).toEqual([room.threadId, second].sort());
   });
 
   it("rejects malformed channel bodies, unknown channels and bot-to-bot channels", async () => {

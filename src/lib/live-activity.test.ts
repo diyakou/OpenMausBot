@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import { activityStepLabel, formatProgressSize, liveActivityLabel, liveActivityPhrases, phraseAt, phraseHoldMs, turnNowPhrases } from "./live-activity";
 import { friendlyNowPhrases } from "./friendly-activity";
 import type { Message } from "@/state/store";
+import { toolWords } from "../../server/headless/live";
 
 const activity = (name: string, extra: Partial<NonNullable<Message["tool"]>> = {}): Message => ({
   id: "activity",
@@ -136,6 +137,11 @@ describe("turnNowPhrases: what the status line says is happening now", () => {
     expect(turnNowPhrases({ activity: "thinking" }, waiting)?.phrases[0]).toBe("Thinking");
   });
 
+  it("says a new engine is connecting its tools, in both looks of the line", () => {
+    expect(turnNowPhrases({ activity: "connecting" })?.phrases).toEqual(["Connecting tools…"]);
+    expect(friendlyNowPhrases({ activity: "connecting" }).phrases).toEqual(["Connecting tools…"]);
+  });
+
   it("names the file being written and how much, from the engine's own report", () => {
     expect(turnNowPhrases({ activity: "write", itemId: "w", file: "index.html", bytes: 14 * 1024 + 9 })).toMatchObject({ phrases: ["Writing index.html"], size: "14 KB" });
     expect(turnNowPhrases({ activity: "edit", file: "app.ts", bytes: 3 * 1024 * 1024 + 300_000 })).toMatchObject({ phrases: ["Editing app.ts"], size: "3.2 MB" });
@@ -147,6 +153,8 @@ describe("turnNowPhrases: what the status line says is happening now", () => {
     expect(turnNowPhrases({ activity: "web" })?.phrases[0]).toBe("Searching the web");
     expect(turnNowPhrases({ activity: "read", file: "notes.md" })?.phrases[0]).toBe("Reading notes.md");
     expect(turnNowPhrases({ activity: "thinking" })?.phrases[0]).toBe("Thinking");
+    expect(turnNowPhrases({ activity: "summarizing" })?.phrases[0]).toBe("Summarizing earlier messages…");
+    expect(friendlyNowPhrases({ activity: "summarizing" }).phrases).toEqual(["Summarizing earlier messages…"]);
     expect(turnNowPhrases({ activity: "reply" })?.phrases[0]).toBe("Writing a reply");
     expect(turnNowPhrases({ activity: "tool", tool: "mcp__agents__publish_page" })?.phrases[0]).toBe("Publishing a page");
   });
@@ -171,6 +179,12 @@ describe("turnNowPhrases: what the status line says is happening now", () => {
     expect(turnNowPhrases(null, chip)).toMatchObject({ phrases: ["Running pnpm test"], hover: "cd web && pnpm test" });
     expect(activityStepLabel({ name: "Write", step: { activity: "write", target: "report.md" } })).toBe("Writing report.md");
     expect(turnNowPhrases(null, activity("Bash", { ok: true, step: { activity: "command", target: "pnpm test" } }))).toBeNull();
+  });
+
+  it("reads the same on the command line", () => {
+    const names = ["Bash", "Read", "mcp__files__write_file", "apply_patch", "WebFetch", "web_search", "grep", "screenshot", "mcp__omb__delegate_bot", "ask_bot", "list_bots", "list_rooms", "post_to_room", "publish_page", "calendar_lookup"];
+    for (const tool of [...names.map((name) => ({ name })), { name: "calendar_lookup", spoken: "checking your calendar." }, { name: "Read", step: { activity: "read" as const, target: "notes.md" } },
+      { name: "Bash", step: { activity: "command" as const, target: "pnpm test" } }]) expect(toolWords(tool), tool.name).toBe(activityStepLabel(tool));
   });
 
   it("shows no size under a kilobyte", () => {

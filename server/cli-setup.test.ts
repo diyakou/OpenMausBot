@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DATA_DIR, instanceConfigs, loadConfig, PROVIDER_CREDENTIAL_ENV, WORKSPACE_CREDENTIAL_ENV, type AppConfig } from "./config.ts";
 import { acquireDataDirLease } from "./data-dir-lease.ts";
 import { SetupCancelled, type SetupIo } from "./cli-prompts.ts";
-import { isSetupComplete, readCliStartup, runSetup, saveCliStartup } from "./cli-setup.ts";
+import { isSetupComplete, readCliStartup, runSetup, runSetupCli, saveCliStartup } from "./cli-setup.ts";
 import { hasDeepSeekKey } from "./drivers/acp/deepseek.ts";
 import { geminiIsAuthenticated } from "./drivers/acp/gemini.ts";
 import { OpenAICompatDriver } from "./drivers/openai-compat.ts";
@@ -23,6 +23,7 @@ type Dependencies = NonNullable<Parameters<typeof runSetup>[2]>;
 
 function dependencies() {
   return {
+    allowFixtureDrivers: true,
     inspect: vi.fn<Dependencies["inspect"]>().mockResolvedValue({
       snapshot: { state: "available", authenticated: true }, models,
     }),
@@ -43,7 +44,11 @@ function prompts(script: { choices?: Array<number | Error>; confirms?: boolean[]
     return values.shift()!;
   };
   const io = {
-    log: vi.fn((line: string) => { lines.push(line); }),
+    open: vi.fn<SetupIo["open"]>((title) => { lines.push(title); }),
+    close: vi.fn<SetupIo["close"]>((words) => { lines.push(words); }),
+    working: <T>(words: string, task: () => Promise<T>) => { lines.push(words); return task(); },
+    outside: <T>(task: () => Promise<T>) => task(),
+    log: vi.fn<SetupIo["log"]>((line) => { lines.push(line); }),
     choose: vi.fn<SetupIo["choose"]>(async (question, available) => {
       lines.push(question, ...available);
       const selected = take(choices, question);
@@ -87,6 +92,20 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
+describe("Houshiar onboarding", () => {
+  it("saves the verified model ID and dedicated credential without borrowing the workspace key", async () => {
+    vi.stubEnv("OPENAI_COMPAT_API_KEY", "other-service");
+    const deps = { ...dependencies(), allowFixtureDrivers: false };
+    const ui = prompts({ choices: [0, 1], confirms: [true, true], secrets: ["fixture-key"] });
+    expect(await runSetup(options, ui.io, deps)).toBe(true);
+    expect(ui.io.choose.mock.calls[0]?.[1]).toEqual(["Houshiar API key"]);
+    expect(deps.verify).toHaveBeenCalledWith("https://api.houshiar-ai.ir/v1", "fixture-key", "fixture-selected");
+    expect(loadConfig().instances?.houshiar.config).toMatchObject({ apiKeyEnv: "HOUSHIAR_API_KEY", model: "fixture-selected", key: "fixture-key" });
+    expect(await isSetupComplete(DATA_DIR)).toBe(true);
+    ui.assertConsumed();
+  });
+});
+
 describe("native provider onboarding", () => {
   it.each([{ choice: 0, id: "codex", driver: "codex" }, { choice: 1, id: "claude", driver: "claudeAgent" }])(
     "uses an existing $id login and saves the selected model without starting an auth process",
@@ -101,9 +120,9 @@ describe("native provider onboarding", () => {
       expect(ui.io.choose.mock.calls[1]?.[1]).toEqual(["Fixture default", "Fixture selected", "Search models…"]);
       expect(loadConfig().defaultModelSelection).toEqual({ instanceId: id, model: "fixture-selected" });
       expect(loadConfig().instances?.[id]).toEqual({ driver, enabled: true });
-      expect(loadConfig().instances?.openaiCompat.driver).toBe("openai-compat");
-      expect(ui.lines.join("\n")).toContain("Existing sign-in found");
-      expect(await isSetupComplete(DATA_DIR)).toBe(true);
+      expect(loadConfig().instances?.houshiar.driver).toBe("openai-compat");
+      expect(ui.lines.join("\n")).toContain("You're signed in already");
+      expect(await isSetupComplete(DATA_DIR)).toBe(false);
       ui.assertConsumed();
       expectLeaseReleased();
     },
@@ -223,7 +242,7 @@ describe("native provider onboarding", () => {
       "Kimi Code — sign in with your Kimi account",
       "Gemini CLI — Gemini API key",
       "DeepSeek Harness — DeepSeek API key",
-      "API key — OpenAI, OpenRouter, Groq or a compatible service (chat only)",
+      "API key — OpenAI, OpenRouter, Groq or compatible (chat only)",
     ]);
   });
 
@@ -543,7 +562,7 @@ describe("API onboarding", () => {
     deps.models.mockResolvedValue(Array.from({ length: 25 }, (_, index) => ({ id: `fixture-model-${index}`, label: `Model ${index}` })));
     const ui = prompts({ confirms: [true, true] });
     ui.io.choose.mockImplementation(async (question, available, defaultIndex) => {
-      if (question === "Choose your AI connection") return 6;
+      if (question === "Which AI should your bots use?") return 6;
       expect(defaultIndex).toBeDefined();
       expect(available[defaultIndex!]).toBe("Model 24");
       return defaultIndex!;
@@ -583,7 +602,7 @@ describe("connection recovery", () => {
     const ui = prompts({ choices: [0, 0, 0], confirms: [true] });
     const choose = ui.io.choose.getMockImplementation()!;
     ui.io.choose.mockImplementation(async (...args) => {
-      if (args[0] === "What would you like to do?") expect(readFileSync(configPath, "utf8")).toBe(original);
+      if (args[0] === "What next?") expect(readFileSync(configPath, "utf8")).toBe(original);
       return choose(...args);
     });
     expect(await runSetup(options, ui.io, deps)).toBe(true);
@@ -591,7 +610,7 @@ describe("connection recovery", () => {
     expect(deps.runCli).not.toHaveBeenCalled();
     expect(deps.verify).not.toHaveBeenCalled();
     expect(loadConfig().defaultModelSelection).toEqual({ instanceId: "codex", model: "fixture-default" });
-    expect(ui.lines.join("\n")).toContain("Model access is checked by the provider when you send your first message");
+    expect(ui.lines.join("\n")).toContain("The model itself is first used when you send a message.");
     expect(ui.lines.join("\n")).not.toContain("Test reply received");
     ui.assertConsumed();
     expectLeaseReleased();
@@ -624,7 +643,8 @@ describe("connection recovery", () => {
     expect(readFileSync(configPath, "utf8")).toBe(original);
     expect(readFileSync(botsPath, "utf8")).toBe('[{"id":"keep"}]');
     expect(readFileSync(messagesPath, "utf8")).toBe('[{"text":"keep conversation"}]');
-    expect(ui.lines.join("\n")).not.toContain("Setup saved");
+    expect(ui.lines.join("\n")).not.toContain("Saved.");
+    expect(ui.lines.at(-1)).toMatch(/^Setup cancelled\. Nothing in MausBot was changed\. /);
     ui.assertConsumed();
     expectLeaseReleased();
   });
@@ -724,13 +744,13 @@ describe("CLI startup preferences", () => {
 describe("setup state and write boundaries", () => {
   it("requires a saved selection belonging to an enabled configured or built-in instance", async () => {
     expect(await isSetupComplete(DATA_DIR)).toBe(false);
-    persist({ defaultModelSelection: { instanceId: "codex", model: "fixture" } });
+    persist({ defaultModelSelection: { instanceId: "houshiar", model: "fixture" } });
     expect(await isSetupComplete(DATA_DIR)).toBe(true);
     persist({ defaultModelSelection: { instanceId: "missing", model: "fixture" } });
     expect(await isSetupComplete(DATA_DIR)).toBe(false);
     persist({ instances: { codex: { driver: "codex", enabled: false } }, defaultModelSelection: { instanceId: "codex", model: "fixture" } });
     expect(await isSetupComplete(DATA_DIR)).toBe(false);
-    persist({ instances: { custom: { driver: "openai-compat" } }, defaultModelSelection: { instanceId: "custom", model: "fixture" } });
+    persist({ instances: { custom: { driver: "openai-compat", config: { apiKeyEnv: "HOUSHIAR_API_KEY" } } }, defaultModelSelection: { instanceId: "custom", model: "fixture" } });
     expect(await isSetupComplete(DATA_DIR)).toBe(true);
   });
 
@@ -763,5 +783,56 @@ describe("setup state and write boundaries", () => {
       expect(readFileSync(configPath, "utf8")).toBe(original);
     } finally { held.release(); }
     expectLeaseReleased();
+  });
+});
+
+describe("another program that setup starts", () => {
+  const ends = (code: string) => runSetupCli(process.execPath, ["-e", code]);
+  /** Ctrl+C reaches this process as a signal; the program gets its own from the terminal. */
+  const press = () => { for (const listener of process.listeners("SIGINT")) if (!before.includes(listener)) (listener as () => void)(); };
+  let before: unknown[] = [];
+  beforeEach(() => { before = process.listeners("SIGINT"); });
+
+  it("has worked when it ends well, and says so when it does not", async () => {
+    await expect(ends("")).resolves.toBeUndefined();
+    await expect(ends("process.exit(3)")).rejects.toThrow("did not finish successfully");
+    await expect(ends("process.exit(130)")).rejects.toBeInstanceOf(SetupCancelled);
+    expect(process.listeners("SIGINT")).toEqual(before);
+  });
+
+  it("is waited for after Ctrl+C, and cancels setup however it ends", async () => {
+    const pending = expect(ends("setTimeout(() => {}, 200)")).rejects.toBeInstanceOf(SetupCancelled);
+    press();
+    await pending;
+    expect(process.listeners("SIGINT")).toEqual(before);
+  });
+
+  it("is ended by a second Ctrl+C", async () => {
+    const pending = expect(ends("setInterval(() => {}, 1000)")).rejects.toBeInstanceOf(SetupCancelled);
+    press();
+    press();
+    await pending;
+    expect(process.listeners("SIGINT")).toEqual(before);
+  });
+});
+
+describe("the last words of a cancelled setup", () => {
+  const last = async (script: Parameters<typeof prompts>[0], deps = dependencies()) => {
+    const ui = prompts(script);
+    expect(await runSetup(options, ui.io, deps)).toBe(false);
+    expect(ui.io.close).toHaveBeenCalledOnce();
+    return ui.lines.at(-1);
+  };
+
+  it("name the command that starts it again", async () => {
+    expect(await last({ choices: [new SetupCancelled()] })).toBe("Setup cancelled. Nothing in MausBot was changed. openmausbot starts it again.");
+    persist({ defaultModelSelection: { instanceId: "claude", model: "previous" } });
+    expect(await last({ choices: [new SetupCancelled()] })).toBe("Setup cancelled. Nothing in MausBot was changed. openmausbot setup starts it again.");
+  });
+
+  it("say that an installation or a sign-in outside MausBot stays", async () => {
+    const deps = dependencies();
+    deps.inspect.mockResolvedValueOnce({ snapshot: { state: "available", authenticated: false }, models });
+    expect(await last({ choices: [1, new SetupCancelled()] }, deps)).toContain("Nothing in MausBot was changed; what you installed or signed in to stays.");
   });
 });

@@ -28,6 +28,21 @@ interface ModelControlsInput {
 
 type Request = (method: string, params: unknown, timeoutMs: number, receive?: (result: any) => void) => Promise<any>;
 
+export function receiveConfigOptionUpdate(
+  session: Pick<AcpSession, "sessionId" | "current" | "appliedConfig" | "sessionConfigResult">,
+  sessionId: unknown,
+  update: { configOptions?: unknown },
+): void {
+  if (!session.sessionId || sessionId !== session.sessionId) return;
+  const { current } = session;
+  if (current && !current.state.settled) return current.receiveModelVariants(update);
+
+  session.appliedConfig.clear();
+  if (Array.isArray(update.configOptions)) {
+    session.sessionConfigResult = { ...session.sessionConfigResult, configOptions: update.configOptions, notifiedModeId: undefined };
+  }
+}
+
 export class SessionModelControls {
   private revision = 0;
   private readonly input: ModelControlsInput;
@@ -48,9 +63,19 @@ export class SessionModelControls {
 
   receive(result: any, replace = false): void {
     if (!replace && !Array.isArray(result?.configOptions) && !result?.models) return;
-    const state = replace ? result : { ...this.input.state(), ...result };
+    const state = replace
+      ? result
+      : { ...this.input.state(), ...result, ...(Array.isArray(result?.configOptions) ? { notifiedModeId: undefined } : {}) };
     this.input.store(state);
     this.revision++;
+    this.reportVariants(state);
+  }
+
+  reportRetainedVariants(): void {
+    if (this.revision === 0) this.reportVariants(this.input.state());
+  }
+
+  private reportVariants(state: unknown): void {
     if (!this.input.variants) return;
     const model = this.input.model();
     const nativeModel = this.usesAgentDefault() ? model : this.modelOf(state) ?? model;
@@ -64,8 +89,25 @@ export class SessionModelControls {
 
   confirms(model: string | undefined): boolean {
     if (!model || this.usesAgentDefault()) return true;
-    const selected = this.modelOf(this.input.state());
+    // A driver that sets its own model (no selection) may only have ACP's legacy models state to confirm against: the
+    // model its session/set_model was acknowledged with, even when the CLI lists no availableModels.
+    const state = this.input.state();
+    const legacy = typeof state?.models?.currentModelId === "string" && state.models.currentModelId ? state.models.currentModelId : null;
+    const selected = this.input.selection ? this.modelOf(state) : acpModelOption(state)?.currentValue ?? legacy;
     return selected === model || (selected === null && this.input.selection?.unsetIds?.includes(model) === true);
+  }
+
+  usageLimit(resolve: (model: string | undefined) => { limit: "engine" | "model"; limitModels?: string[] }) {
+    const model = this.modelOf(this.input.state()) ?? this.input.model();
+    const facts = resolve(model);
+    if (facts.limit !== "model") return facts;
+    const models = facts.limitModels?.length ? facts.limitModels : model ? [model] : [];
+    const selection = this.input.model();
+    // A hold is looked up by the thread's selection. When that is the agent default the engine resolves to the model that
+    // refused ("agent-default" → "openai-codex/gpt-6.1"), both ids are held, so either lookup finds it.
+    const alias = selection && selection === this.input.selection?.agentDefault && models.includes(model ?? "") ? selection : undefined;
+    const held = [...new Set([...models.map((id) => id === selection ? this.input.reportedModel() ?? id : id), ...(alias ? [alias] : [])])];
+    return { ...facts, ...(held.length ? { limitModels: held } : {}) };
   }
 
   variant(value: string | undefined): NonNullable<ReturnType<typeof acpVariantOption>> {
@@ -114,7 +156,7 @@ export interface SessionModelPick {
   reportedModel: string | undefined;
   /** The models this session offered, kept for the next launch's default-model env; null leaves the set alone. */
   accountModels: ReadonlySet<string> | null;
-  /** A pooled process missing a catalog model: the turn fails and respawns rather than run another model. */
+  /** A process that ran before this turn and lacks a catalog model: the turn moves to a new one rather than run another model. */
   staleProcess: boolean;
   /** Tell the person the session runs another model than the one picked; once per session for each such swap. */
   notice: string | null;
@@ -135,28 +177,29 @@ export function pickSessionModel(
     variant: string | undefined;
     reportedModel: string | undefined;
     catalog: ModelCatalog;
-    launchedThisTurn: boolean;
+    /** This turn started the session's process, so its model list is not older than the catalog. */
+    ownProcess: boolean;
   },
 ): SessionModelPick {
   const { session, requested, catalog } = input;
   let { turn, variant, reportedModel } = input;
   const offered = offeredModels(session.sessionConfigResult, input.configId);
-  const normalized = support.normalizeSessionSelection?.(turn, offered) ?? turn;
+  const normalized = support.normalizeSessionSelection?.(turn, offered, catalog) ?? turn;
   if (normalized !== turn) {
     turn = normalized;
     variant = turn.variant;
   }
   const wanted = turn.model;
   const accountModels = support.sessionModelEnv && !session.launchModel && offered.length ? new Set(offered) : null;
-  // A pooled process missing a catalog model predates the catalog: fail and respawn, never run another (the catalog holds picker ids; `wanted` may be the resolved wire id, so check both).
-  const staleProcess = Boolean(support.fallbackModel && wanted && !input.launchedThisTurn && offered.length
+  // A process missing a catalog model predates the catalog: ask it and respawn when it refuses, never run another (the catalog holds picker ids; `wanted` may be the resolved wire id, so check both).
+  const staleProcess = Boolean(support.fallbackModel && wanted && !input.ownProcess && offered.length
     && !offered.includes(wanted) && catalog.options.some((option) => option.id === wanted || option.id === requested.model));
   let notice: string | null = null;
   let noticeText: ServerText | undefined;
   // A local injected model is never swapped for the account's fallback.
   if (support.fallbackModel && offered.length && !decodeInjectId(requested.model)
       && !staleProcess && (!wanted || !offered.includes(wanted))) {
-    const fallback = support.fallbackModel(session.sessionConfigResult, catalog.default);
+    const fallback = support.fallbackModel(session.sessionConfigResult, catalog.default, wanted);
     if (fallback && fallback !== wanted && offered.includes(fallback)) {
       const noticeKey = wanted ? `${wanted}\n${fallback}` : null;
       if (noticeKey && session.fallbackNotice !== noticeKey) {

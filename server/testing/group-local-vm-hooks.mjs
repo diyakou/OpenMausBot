@@ -72,12 +72,14 @@ registerHooks({
         // An old desktop: made by OpenMausBot, on an image this release no longer runs (and maybe not yet rebuilt).
         const image = !read().imageMissing;
         const outdated = !missing && Boolean(read().outdated?.includes(target.key));
-        const ready = !missing && !stopped && !outdated && image && !read().failed;
+        const { booting, missingMount, failed } = read();
+        const ready = !missing && !stopped && !outdated && image && !failed && !booting && !missingMount;
+        if (booting && !stopped) writeFileSync(file + '.booting', target.key);
         return { runtime: 'podman', daemonUp: true, image, create_supported: true, managed: !missing,
           container: missing ? 'missing' : stopped ? 'stopped' : 'running', ready,
-          imageMatches: !outdated && image, network: 'loopback', security: 'hardened', persistence: 'durable', resumable: Boolean(stopped) && !outdated && image,
+          imageMatches: !outdated && image, network: 'loopback', security: 'hardened', persistence: missingMount ? 'unsafe' : 'durable', resumable: Boolean(stopped) && !outdated && image,
           stopped_at: stopped ? read().stoppedAt : null,
-          problem: ready ? null : outdated ? 'The existing Local VM uses an older desktop or Cua Driver; recreate it' : 'fixture desktop unavailable',
+          problem: ready ? null : missingMount ? 'The existing Local VM is missing its durable folder; recreate it' : outdated ? 'The existing Local VM uses an older desktop or Cua Driver; recreate it' : 'fixture desktop unavailable',
           viewer_port: ready ? (read().viewerPort ?? 6080) : null, viewer_url: ready ? 'http://127.0.0.1:' + (read().viewerPort ?? 6080) + '/vnc.html#autoconnect=true&resize=scale&password=fixture-vnc' : '',
           container_name: target.containerName, target_key: target.key, workspace_path: target.workspaceDir };
       }
@@ -100,6 +102,7 @@ registerHooks({
           state.stopped = [...(state.stopped ?? []), target.key];
           state.stoppedAt = new Date().toISOString();
         } else if (action === 'start') {
+          if (state.failStart) throw new Error('Fixture runtime refused to start');
           state.stopped = (state.stopped ?? []).filter(key => key !== target.key);
         } else {
           state.containers = state.containers.filter(key => key !== target.key);
@@ -111,12 +114,38 @@ registerHooks({
       }
     ` };
     const result = nextLoad(url, context);
-    if (url.endsWith('/computer-control.ts') && process.env.OMB_TEST_LEASE_GRACE_MS) {
-      return { ...result, source: String(result.source).replace('const LEASE_GRACE_MS = 60_000;', `const LEASE_GRACE_MS = ${Number(process.env.OMB_TEST_LEASE_GRACE_MS)};`) };
+    if (url.endsWith('/computer-control.ts') && process.env.OMB_TEST_LEASE_CLOCK) {
+      // A hold's grace runs on the test's clock: <state file>.lease-ms says how much time has passed, .lease-seen the last
+      // of it every grace was held against, .lease-beat when one last began.
+      return { ...result, source: `import { readFileSync as readLease, writeFileSync as writeLease } from 'node:fs';
+        const leaseFile = ${JSON.stringify(state)}, graces = new Set();
+        const leaseMs = () => { try { return Number(readLease(leaseFile + '.lease-ms', 'utf8')); } catch { return 0; } };
+        const startGrace = (end, ms) => { const at = leaseMs(), grace = { end, until: at + ms }; graces.add(grace); writeLease(leaseFile + '.lease-beat', String(at)); return grace; };
+        setInterval(() => {
+          const now = leaseMs();
+          for (const grace of graces) if (grace.until <= now) { graces.delete(grace); grace.end(); }
+          writeLease(leaseFile + '.lease-seen', String(now));
+        }, 40).unref();\n` + String(result.source).replaceAll('clearTimeout(entry.expiry)', 'graces.delete(entry.expiry)').replace('setTimeout(() => this.releaseLease', 'startGrace(() => this.releaseLease') };
+    }
+    if (url.endsWith('/server/index.ts') && (process.env.OMB_TEST_SCREEN_POLL_MS || process.env.OMB_TEST_STALL_RELEASE_MS)) {
+      let source = String(result.source);
+      const seam = (anchor, replacement, count = 1) => {
+        if (source.split(anchor).length !== count + 1) throw new Error(`Clock seam changed: ${anchor}`);
+        source = source.replaceAll(anchor, replacement);
+      };
+      if (process.env.OMB_TEST_SCREEN_POLL_MS) seam('const SCREEN_POLL_MS = 6000;', `const SCREEN_POLL_MS = ${Number(process.env.OMB_TEST_SCREEN_POLL_MS)};`);
+      // The interrupt grace a stalled or timed-out turn keeps its computer and busy flag for: the watchdog's and a room turn's.
+      if (process.env.OMB_TEST_STALL_RELEASE_MS) seam('const release = setTimeout(releaseOwnership, 6_000);', `const release = setTimeout(releaseOwnership, ${Number(process.env.OMB_TEST_STALL_RELEASE_MS)});`, 2);
+      return { ...result, source };
     }
     if (url.endsWith('/routes/desktop-viewer.ts') && process.env.OMB_TEST_VIEWER_RECHECK_MS) {
       return { ...result, source: String(result.source).replace('const RECHECK_MS = 5_000;', `const RECHECK_MS = ${Number(process.env.OMB_TEST_VIEWER_RECHECK_MS)};`) };
     }
+    if (url.endsWith('/host/computer-call-gate.ts')) return { ...result, source: `import { readFileSync as readVmCallWait } from 'node:fs';\n` +
+      String(result.source).replace('askedAt + COMPUTER_CALL_WAIT_MS;', `askedAt + (JSON.parse(readVmCallWait(${JSON.stringify(state)}, 'utf8')).callWaitMs ?? COMPUTER_CALL_WAIT_MS);`) };
+    // How soon a starting desktop and a waking Boat are looked at again.
+    if (url.endsWith('/local-vm-availability.ts')) return { ...result, source: String(result.source).replace('const DESKTOP_POLL_MS = 2_000;', 'const DESKTOP_POLL_MS = 100;') };
+    if (url.endsWith('/boat-wake.ts')) return { ...result, source: String(result.source).replace('const POLL_MS = 2_500;', 'const POLL_MS = 100;') };
     if (url.endsWith('/computer-idle.ts')) {
       return { ...result, source: `import { readFileSync as readVmIdle } from 'node:fs';\n` +
         String(result.source).replaceAll('checkedIdleMs(idleMs)', `(JSON.parse(readVmIdle(${JSON.stringify(state)}, 'utf8')).idleMs ?? checkedIdleMs(idleMs))`) };

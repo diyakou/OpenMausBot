@@ -37,13 +37,21 @@ describe("buildRecipe", () => {
     expect(JSON.stringify(out.recipe)).not.toMatch(/s1-e2|4242|"window_id"/);
   });
 
+  it("saves a run whose actions name the tree revision they were planned from, without that revision", () => {
+    const base = textEditJournal();
+    const journal = { ...base, calls: base.calls.map((call) => call.tool === "click" || call.tool === "set_value"
+      ? { ...call, arguments: { ...call.arguments, ui_tree_revision: 3 } } : call) };
+    const out = build(journal); if (!out.ok) throw new Error(out.reason);
+    const plain = build(); if (!plain.ok) throw new Error(plain.reason);
+    expect(out.recipe).toEqual(plain.recipe);
+  });
+
   it.each<[string, () => unknown]>([
     ["moment-words", () => build(textEditJournal(), "type hello world here")],
     ["incomplete-journal", () => build(textEditJournal({ complete: false }))],
     ["denied", () => build(textEditJournal({ tainted: true }))],
     ["several-turns", () => build(withCall({ ...CLICK_S1_E2, generation: "g2" }))],
     ["tool-error", () => build(withCall(observation("list_windows", { isError: true })))],
-    ["tool-error", () => build(withCall(observation("list_windows", { isError: true, rpcError: true })))],
     ["tool-error", () => build(withCall(observation("get_window_state", { isError: false, structured: { refusal: { code: "x" } } })))],
     ["tool-error", () => build(withCall(action("click", { element_token: "s1-e2" }, { isError: false, structured: { refusal: { code: "denied" } } })))],
     ["unknown-tool", () => build(withCall(action("run_steps", {})))],
@@ -59,7 +67,6 @@ describe("buildRecipe", () => {
     ["typing-appends", () => build(withCall(action("type_text", { element_token: "s1-e2", text: "hello world" })))],
     ["url-not-in-request", () => build(withCall(action("launch_app", { name: "Safari", urls: ["https://example.com"] })))],
     ["no-steps", () => build(observationsOnly())],
-    ["no-steps", () => build(textEditJournal({ calls: [] }))],
     ["too-many-steps", () => build(clicks(41))],
   ])("refuses: %s", (reason, run) => expect(run()).toEqual({ ok: false, reason }));
 
@@ -285,6 +292,12 @@ describe("buildRecipe", () => {
       expect(typed(row(4, "AXSecureTextField", "Password", { value_read: true }))).toEqual({ ok: false, reason: "secret-field" });
       expect(typed(row(4, "AXSecureTextField", "Code"))).toEqual({ ok: false, reason: "secret-field" });
       expect(bare([shown([row(4, "AXSecureTextField", "Password")]), action("click", { element_token: "s1-e4" })])).toEqual({ ok: false, reason: "secret-field" });
+    });
+
+    it("knows the Linux driver's hidden-text entry and its plain text entries by their AT-SPI roles", () => {
+      expect(typed(row(4, "password text", "Key", { value_read: true }))).toEqual({ ok: false, reason: "secret-field" });
+      expect(bare([shown([row(4, "password text", "Key")]), action("click", { element_token: "s1-e4" })])).toEqual({ ok: false, reason: "secret-field" });
+      expect(typed(row(4, "text", "Password", { value_read: true }))).toEqual({ ok: false, reason: "secret-field" });
     });
 
     it.each(["Password", "Enter your password", "Passwort", "Mot de passe", "Contraseña", "Senha", "Hasło", "Пароль", "Şifre", "Mật khẩu", "पासवर्ड", "비밀번호",

@@ -10,13 +10,14 @@ import type { Action, Bot } from "@/state/store";
 import { setTeamChats } from "@/state/team-chats";
 import { setTeamPeople, type TeamPeople } from "@/state/team-people";
 import { botLimitReason, closeBotLimit, createdPausedBot } from "./bot-limit";
-import { makeNewBot, setNewBotNameAsker, type BotDefaultsAnswer } from "./new-bot";
+import { startingTemplate, makeNewBot, setNewBotNameAsker, suggestedColor, type BotDefaultsAnswer, type NewBotAnswer } from "./new-bot";
+import { teamSide } from "@/state/team-side";
 
 const ME = { email: "ada@acme.test", name: "Ada", role: "member", you: true as const };
 const BOB = { email: "bob@acme.test", name: "Bob", role: "admin" };
 const team: TeamPeople = { people: [ME, BOB], me: ME, admin: true, needsYou: [] };
 
-function server(answer: Partial<BotDefaultsAnswer> = {}, fail?: { on: "POST" | "PATCH"; error: string }, paused = false) {
+function server(answer: Partial<BotDefaultsAnswer> = {}, fail?: { on: "POST" | "PATCH" | "PUT"; error: string }, paused = false) {
   const calls: Array<{ method: string; path: string; body: Record<string, unknown> }> = [];
   let bot: Bot | null = null;
   const request = vi.fn(async (path: string, init?: RequestInit) => {
@@ -92,7 +93,8 @@ describe("New bot", () => {
 
   it("on a team, asks for the bot's name before making anything, and makes nothing when the person backs out", async () => {
     setTeamPeople(team);
-    const ask = vi.fn<() => Promise<string | null>>().mockResolvedValueOnce("Quotes").mockResolvedValueOnce(null);
+    const ask = vi.fn<(department: string | undefined) => Promise<NewBotAnswer | null>>()
+      .mockResolvedValueOnce({ name: "Quotes", audience: "me" }).mockResolvedValueOnce(null);
     setNewBotNameAsker(ask);
     const named = server();
     const sent = await newBot(named.request);
@@ -100,11 +102,133 @@ describe("New bot", () => {
     expect(sent.slice(0, 2), "nothing is under way while the person types").toEqual([{ type: "botCreationPending", on: false }, { type: "botCreationPending", on: true }]);
     const cancelled = server();
     expect(await newBot(cancelled.request)).toEqual([{ type: "botCreationPending", on: false }]);
-    expect(cancelled.calls).toEqual([]);
+    expect(cancelled.calls.map((call) => call.path), "only the defaults the question names its department from").toEqual(["/api/bot-defaults"]);
+  });
+
+  it("asks who can use it with the department it is made in, and files it there unless it is only the person's", async () => {
+    setTeamPeople(team);
+    setTeamChats({ teamId: "acme", member: true, opened: [] });
+    const ask = vi.fn<(department: string | undefined) => Promise<NewBotAnswer | null>>();
+    setNewBotNameAsker(ask);
+    ask.mockResolvedValueOnce({ name: "Echo", audience: "department" });
+    const inMarketing = server();
+    await newBot(inMarketing.request, { section: "Marketing" });
+    expect(ask).toHaveBeenLastCalledWith("Marketing");
+    expect(inMarketing.created()).toMatchObject({ name: "Echo", section: "Marketing" });
+    expect(inMarketing.created(), "the department's list gives it to its people; nothing wider is asked").not.toHaveProperty("visibility");
+    expect(teamSide(), "it opens where the department's people read it").toBe("team");
+
+    ask.mockResolvedValueOnce({ name: "Notes", audience: "me" });
+    const mine = server();
+    await newBot(mine.request, { section: "Marketing" });
+    expect(mine.created()).toMatchObject({ name: "Notes", section: "" });
+    expect(mine.created()).not.toHaveProperty("visibility");
+
+    ask.mockResolvedValueOnce({ name: "Herald", audience: "everyone" });
+    const open = server();
+    await newBot(open.request, { section: "Marketing" });
+    expect(open.created()).toMatchObject({ name: "Herald", section: "Marketing", visibility: "everyone" });
+
+    ask.mockResolvedValueOnce({ name: "Filed", audience: "department" });
+    const fromDefaults = server({ defaults: { profile: { section: "Sales" }, memory: {}, skills: [], routines: [] } });
+    await newBot(fromDefaults.request);
+    expect(ask, "New bot from anywhere names the department its defaults file it in").toHaveBeenLastCalledWith("Sales");
+    expect(fromDefaults.created()).toMatchObject({ section: "Sales" });
+  });
+
+  it("files a Lead's new bot in their department, and shares it with everyone only when asked, through the routes they may use", async () => {
+    setTeamPeople({ ...team, admin: false });
+    setNewBotNameAsker(async () => ({ name: "Echo", audience: "department" }));
+    const lead = server();
+    await newBot(lead.request, { section: "Marketing" });
+    expect(lead.calls.map((call) => [call.method, call.path, call.body])).toEqual([
+      ["POST", "/api/bots", { name: "Echo" }],
+      ["PUT", "/api/sidebar-sections/bots?section=Marketing", { addBotIds: ["created"], removeBotIds: [] }],
+    ]);
+    setNewBotNameAsker(async () => ({ name: "Herald", audience: "everyone" }));
+    const open = server();
+    await newBot(open.request);
+    expect(open.calls.map((call) => [call.method, call.path, call.body])).toEqual([
+      ["POST", "/api/bots", { name: "Herald" }],
+      ["PUT", "/api/bots/created/access", { everyone: "chat", people: {} }],
+    ]);
+  });
+
+  it("makes the bot in the colour picked, over the look the defaults give it", async () => {
+    setTeamPeople(team);
+    const ask = vi.fn(async () => ({ name: "Quotes", audience: "me" as const, color: "teal" as const }));
+    setNewBotNameAsker(ask);
+    const admins = server({ defaults: { profile: { color: "red", mascotBody: "star", mascotBodyColor: "#112233" }, memory: {}, skills: [], routines: [] } });
+    await newBot(admins.request);
+    expect(ask).toHaveBeenCalledWith(undefined, { color: "red", mascotBody: "star", mascotBodyColor: "#112233" });
+    const look = admins.calls.find((call) => call.method === "PATCH")!.body;
+    expect(look).toMatchObject({ color: "teal", mascotBody: "star" });
+    expect(look).not.toHaveProperty("mascotBodyColor");
+    setTeamPeople({ ...team, admin: false });
+    const members = server();
+    await newBot(members.request);
+    expect(members.calls).toEqual([{ method: "POST", path: "/api/bots", body: { name: "Quotes", settings: { color: "teal" } } }]);
+  });
+
+  it("says a failure in the dialog that is still open, and makes the bot from its next answer", async () => {
+    setTeamPeople({ ...team, admin: false });
+    const close = vi.fn(() => true);
+    const again = server();
+    let fails = true;
+    const request = vi.fn(async (path: string, init?: RequestInit) => {
+      if (fails && init?.method === "POST") throw new Error("offline");
+      return (again.request as (path: string, init?: RequestInit) => Promise<unknown>)(path, init);
+    });
+    const retry = vi.fn(async (): Promise<NewBotAnswer | null> => { fails = false; return { name: "Quotes 2", audience: "me", dialog: { close, retry } }; });
+    setNewBotNameAsker(async () => ({ name: "Quotes", audience: "me", dialog: { close, retry } }));
+    const sent = await newBot(request as never);
+    expect(retry).toHaveBeenCalledExactlyOnceWith("Couldn't make a new bot: offline");
+    expect(again.created()).toEqual({ name: "Quotes 2" });
+    expect(sent.map((action) => action.type)).toEqual(["botCreationPending", "botCreationPending", "botCreationPending", "botCreationPending", "botAdded"]);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+
+  it("closed while the bot was being made: the bot joins the list without taking the screen, and a failure is still said", async () => {
+    setTeamPeople({ ...team, admin: false });
+    setTeamChats({ teamId: "acme", member: true, opened: [] });
+    setNewBotNameAsker(async () => ({ name: "Quotes", audience: "me", dialog: { close: () => false, retry: () => null } }));
+    expect((await newBot(server().request)).at(-1)).toMatchObject({ type: "botAdded", preserveSelection: true });
+    expect(fixture.openBot).not.toHaveBeenCalled();
+    expect((await newBot(server({}, { on: "POST", error: "offline" }).request)).at(-1)).toEqual({ type: "error", message: "Couldn't make a new bot: offline" });
+  });
+
+  it("in the team layout never says a failure in the browser's words, and tells when a bot is made but not shared", async () => {
+    setTeamPeople({ ...team, admin: false });
+    setTeamChats({ teamId: "acme", member: true, opened: [], oneList: true });
+    const retry = vi.fn(() => null);
+    setNewBotNameAsker(async () => ({ name: "Quotes", audience: "everyone", dialog: { close: () => true, retry } }));
+    const last = async (on: "POST" | "PUT", error: string) => (await newBot(server({}, { on, error }).request)).at(-1);
+    expect(await last("POST", "Failed to fetch")).toEqual({ type: "error", message: "That didn't work. Try again." });
+    expect(retry).toHaveBeenLastCalledWith("That didn't work. Try again.");
+    expect(await last("POST", "the bot limit is 200")).toEqual({ type: "error", message: "Couldn't make a new bot: the bot limit is 200" });
+    expect(await last("PUT", "Failed to fetch")).toEqual({ type: "error", message: "Quotes is made, but not shared yet. Open Share to try again." });
+  });
+
+  it("in the team layout opens a shared bot on its maker's own conversation, never on a Team side", async () => {
+    setTeamPeople({ ...team, admin: false });
+    setTeamChats({ teamId: "acme", member: true, opened: [], oneList: true });
+    setNewBotNameAsker(async () => ({ name: "Quotes", audience: "everyone" }));
+    await newBot(server().request);
+    expect(fixture.openBot).toHaveBeenCalledWith(expect.any(Function), expect.objectContaining({ id: "created" }), false);
+    expect(teamSide()).toBe("me");
+  });
+
+  it("closes the dialog for the popup that explains the bot limit", async () => {
+    setTeamPeople({ ...team, admin: false });
+    const dialog = { close: vi.fn(() => true), retry: vi.fn(() => null) };
+    setNewBotNameAsker(async () => ({ name: "Quotes", audience: "me", dialog }));
+    const refused = vi.fn(async () => { throw Object.assign(new Error("limit"), { body: { code: "bot_limit" } }); });
+    expect((await newBot(refused as never)).map((action) => action.type)).toEqual(["botCreationPending", "botCreationPending"]);
+    expect([dialog.close.mock.calls.length, dialog.retry.mock.calls.length]).toEqual([1, 0]);
   });
 
   it("off a team, never asks: the bot is made at once with a suggested name", async () => {
-    const ask = vi.fn(async () => "Quotes");
+    const ask = vi.fn(async () => ({ name: "Quotes", audience: "me" as const }));
     setNewBotNameAsker(ask);
     const { request, created } = server();
     await newBot(request);
@@ -177,4 +301,33 @@ describe("New bot", () => {
     expect(calls).toEqual([{ method: "POST", path: "/api/bots", body: { section: "Sales" } }]);
     expect(sent.map((action) => action.type)).toEqual(["botAdded"]);
   });
+});
+
+it("suggests a colour no bot here wears, and any plain one once all are worn", () => {
+  const worn = (["green", "blue", "red", "orange", "purple", "cyan", "pink", "yellow", "teal"] as const).map((color) => ({ color }));
+  expect(suggestedColor(worn)).toBe("coral");
+  expect(["silver", "chrome"]).not.toContain(suggestedColor([...worn, { color: "coral" }], () => 0.999));
+});
+
+it("omits persistent only when seeding the defaults editor", () => {
+  const model = { instanceId: "codex", model: "astra" };
+  const answer: BotDefaultsAnswer = { defaults: { profile: {}, memory: {}, skills: [], routines: [] },
+    modelSelection: { ...model, effort: "persistent" }, suggestedName: "Scout" };
+  expect(startingTemplate(answer, false).profile.modelSelection).toEqual(model);
+  expect(startingTemplate(answer, true).profile.modelSelection).toEqual({ ...model, effort: "persistent" });
+});
+
+it("restores Persistent on creation from the mirrored template without changing the editor", async () => {
+  const model = { instanceId: "codex", model: "astra" };
+  const answer: BotDefaultsAnswer = { defaults: { profile: { modelSelection: model }, memory: {}, skills: [], routines: [] },
+    modelSelection: { ...model, effort: "persistent" }, suggestedName: "Scout" };
+  const { request, created } = server(answer);
+  await newBot(request);
+  expect(created()).toMatchObject({ modelSelection: answer.modelSelection });
+  expect(startingTemplate(answer, false).profile.modelSelection).toEqual(model);
+  for (const override of [{ ...model, effort: "high" as const }, { ...model, variant: "fast" },
+    { ...model, instanceId: "other" }, { ...model, model: "other" }]) {
+    answer.defaults.profile.modelSelection = override;
+    expect(startingTemplate(answer, true).profile.modelSelection).toEqual(override);
+  }
 });

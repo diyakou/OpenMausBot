@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import test from "node:test";
 
 import { createMoveKinds, fileArrived, keptBoth, planFiles } from "./cloud-send-kinds.mjs";
+import { AT_ONCE } from "./cloud-send-together.mjs";
 import { growToFit, moveFit } from "./cloud-space.mjs";
 
 const GB = 1024 ** 3;
@@ -115,12 +116,163 @@ test("the bots' files go once My Cloud has room for them and the attachments sti
   assert.deepEqual(sides.listings, ["/api/cloud-send/files?bot=b1"], "My Cloud lists the files of the bots that go, a bot at a time, never every bot's at once");
 });
 
+for (const otherPath of ["workspaces/b1/report (Mac).txt", "workspaces/b1/report (Mac).md.backup", "workspaces/b1/report (Mac)/copy).md"]) {
+  test(`moves report.md even when its bytes already exist at ${otherPath}`, async () => {
+    const report = { ...file("workspaces/b1/report.md", "report"), text: "report" };
+    const sides = filesSides({ here: [report], there: [file(otherPath, "report")] });
+
+    await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], "Mac");
+
+    assert.equal(sides.stored.get(report.path)?.sha256, report.sha256);
+    assert.equal(sides.stored.get(otherPath)?.sha256, report.sha256);
+    assert.deepEqual(sides.ctx.result.files, { sent: 1, kept: 0 });
+    assert.deepEqual(sides.failed, []);
+  });
+}
+
+test("recognizes actual kept-both names for dotted, extensionless and dotfile names", () => {
+  for (const path of ["workspaces/b1/report.md", "workspaces/b1/Makefile", "workspaces/b1/.env", "task-workspaces/b1/t1/.env.local"]) {
+    const source = file(path, "report");
+    const sibling = file(keptBoth(path, "陈的 Mac"), "report");
+    assert.equal(fileArrived(source, new Map([[sibling.path, sibling]])), true);
+  }
+});
+
+test("does not resend a kept-both copy whose truncated computer label ends in a space", async () => {
+  const report = { ...file("workspaces/b1/report.md", "report"), text: "report" };
+  const label = `${"a".repeat(59)} b`;
+  const copy = file(keptBoth(report.path, label), "report");
+  assert.equal(copy.path, `workspaces/b1/report (${"a".repeat(59)} ).md`);
+  const sides = filesSides({ here: [report], there: [file(report.path, "their own"), copy] });
+
+  await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], label);
+
+  assert.deepEqual(sides.uploads, []);
+  assert.deepEqual(sides.ctx.result.files, { sent: 0, kept: 0 });
+  assert.deepEqual(sides.failed, []);
+  assert.equal(sides.stored.get(report.path).sha256, sha("their own"));
+  assert.equal(sides.stored.get(copy.path).sha256, report.sha256);
+});
+
+test("only accepts a trailing label space when keptBoth can produce it at the truncation boundary", () => {
+  const report = file("workspaces/b1/report.md", "report");
+  for (const label of [`${"a".repeat(58)} `, `${"a".repeat(60)} `, `${"a".repeat(58)}  `]) {
+    const copy = file(`workspaces/b1/report (${label}).md`, "report");
+    assert.equal(fileArrived(report, new Map([[copy.path, copy]])), false);
+  }
+  const copy = file(keptBoth(report.path, "a".repeat(60)), "report");
+  assert.equal(fileArrived(report, new Map([[copy.path, copy]])), true);
+});
+
+test("does not accept replacement characters outside a truncated Unicode label's last position", () => {
+  const report = file("workspaces/b1/report.md", "report");
+  for (const label of [`${"a".repeat(58)}\ufffd`, `${"a".repeat(60)}\ufffd`, `${"a".repeat(29)}\ufffd${"a".repeat(30)}`]) {
+    const copy = file(`workspaces/b1/report (${label}).md`, "report");
+    assert.equal(fileArrived(report, new Map([[copy.path, copy]])), false);
+  }
+});
+
+test("does not resend a kept-both copy whose truncated Unicode label is normalized by the upload URL", async () => {
+  const report = { ...file("workspaces/b1/report.md", "report"), text: "report" };
+  const label = `${"a".repeat(59)}𠮷`;
+  const sides = filesSides({ here: [report], there: [file(report.path, "their own")] });
+
+  await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], label);
+
+  const storedPath = `workspaces/b1/report (${"a".repeat(59)}\ufffd).md`;
+  assert.equal(sides.stored.get(storedPath)?.sha256, report.sha256);
+  assert.deepEqual(sides.ctx.result.files, { sent: 1, kept: 1 });
+  assert.deepEqual(sides.uploads, [[storedPath, 0, report.size]]);
+
+  await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], label);
+
+  assert.deepEqual(sides.uploads, [[storedPath, 0, report.size]]);
+  assert.deepEqual(sides.ctx.result.files, { sent: 0, kept: 0 });
+  assert.deepEqual(sides.failed, []);
+});
+
 test("a file the move put there that conflicts only when it lands goes beside, and a part My Cloud holds already is not sent again", async () => {
   const report = { ...file("workspaces/b1/report.md", "x".repeat(10)), text: "x".repeat(10) };
   const sides = filesSides({ here: [report], conflictAt: ["workspaces/b1/report.md"] });
   await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], "Mac");
   assert.deepEqual(sides.uploads, [["workspaces/b1/report.md", 0, 10], ["workspaces/b1/report (Mac).md", 0, 10], ["workspaces/b1/report (Mac).md", 10, 0]]);
   assert.ok(sides.stored.has("workspaces/b1/report (Mac).md"));
+});
+
+/** `sides`' My Cloud, answering each upload only once nothing else can start: how many were under way together at most, and
+ * the contents that were under way twice at once, which My Cloud would mix. `broken(path)`: this upload gets no answer. */
+function watchUploads(sides, broken = () => false) {
+  const upload = sides.ctx.session.upload, underWay = [], seen = { most: 0, mixed: [], paths: [] };
+  sides.ctx.session.upload = async (route, bytes) => {
+    const query = new URL(`http://x${route}`).searchParams, bytesHash = query.get("sha256");
+    if (underWay.includes(bytesHash)) seen.mixed.push(query.get("path"));
+    underWay.push(bytesHash);
+    seen.most = Math.max(seen.most, underWay.length);
+    seen.paths.push(query.get("path"));
+    await new Promise((resolve) => setImmediate(resolve));
+    underWay.splice(underWay.indexOf(bytesHash), 1);
+    if (broken(query.get("path"))) throw new TypeError("fetch failed");
+    return upload(route, bytes);
+  };
+  return seen;
+}
+const textFile = (path, text) => ({ ...file(path, text), text });
+
+test("small files go several at a time, each once; files of the same bytes, empty ones too, never at the same time", async () => {
+  const here = Array.from({ length: 40 }, (_, i) => textFile(`workspaces/b1/f${i}.md`, i < 10 ? "" : i < 20 ? "the same licence" : `file ${i}`));
+  const sides = filesSides({ here });
+  const seen = watchUploads(sides);
+  await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], "Mac");
+  assert.deepEqual(sides.failed, []);
+  assert.equal(seen.most, AT_ONCE);
+  assert.deepEqual(seen.mixed, []);
+  assert.deepEqual(seen.paths.toSorted(), here.map((entry) => entry.path).toSorted());
+  assert.deepEqual(new Map([...sides.stored].map(([path, held]) => [path, held.sha256])), new Map(here.map((entry) => [entry.path, entry.sha256])));
+  assert.deepEqual(sides.state.files, Object.fromEntries(here.map((entry) => [entry.path, entry.sha256])));
+  assert.deepEqual(sides.ctx.result.files, { sent: 40, kept: 0 });
+});
+
+test("a file kept beside My Cloud's takes that name before the file here that has it as its own; both arrive, in either order", async () => {
+  for (const [name, beside] of [["notes", "notes (Mac)"], ["notes.md", "notes (Mac).md"]]) {
+    const mine = textFile(`workspaces/b1/${name}`, "mine".repeat(50)), other = textFile(`workspaces/b1/${beside}`, "other");
+    const theirs = file(mine.path, "theirs");
+    for (const here of [[mine, other], [other, mine]]) {
+      const sides = filesSides({ here, there: [theirs] });
+      watchUploads(sides);
+      await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], "Mac");
+      assert.deepEqual(sides.failed, []);
+      assert.equal(sides.stored.get(mine.path).sha256, theirs.sha256, "My Cloud's own stays");
+      assert.equal(sides.stored.get(other.path).sha256, mine.sha256);
+      assert.equal(sides.stored.get(keptBoth(other.path, "Mac")).sha256, other.sha256);
+    }
+  }
+});
+
+test("a file My Cloud turns out to have when it lands takes its name beside it before the file here that has that name", async () => {
+  const mine = textFile("workspaces/b1/notes.md", "mine"), other = textFile("workspaces/b1/notes (Mac).md", "other");
+  const sides = filesSides({ here: [other, mine], conflictAt: [mine.path] });
+  watchUploads(sides);
+  await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], "Mac");
+  assert.deepEqual(sides.failed, []);
+  assert.equal(sides.stored.get(other.path).sha256, mine.sha256);
+  assert.equal(sides.stored.get(keptBoth(other.path, "Mac")).sha256, other.sha256);
+});
+
+test("a file that gets no answer fails alone, also among others of its bytes; the next pass sends only the files that did not arrive", async () => {
+  const here = Array.from({ length: 12 }, (_, i) => textFile(`workspaces/b1/f${i}.md`, i < 3 ? "the same" : `file ${i}`));
+  const sides = filesSides({ here });
+  const lost = ["workspaces/b1/f0.md", "workspaces/b1/f7.md"];
+  let down = true;
+  const seen = watchUploads(sides, (path) => down && lost.includes(path));
+  await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], "Mac");
+  assert.deepEqual(sides.failed.map((entry) => entry.key).toSorted(), lost.map((path) => `file:${path}`));
+  assert.deepEqual(sides.ctx.result.files, { sent: 10, kept: 0 });
+  assert.deepEqual(Object.keys(sides.state.files).filter((path) => lost.includes(path)), [], "a file that did not arrive is never recorded as sent");
+  down = false;
+  seen.paths.length = 0;
+  await sides.kinds.moveFiles(sides.ctx, [{ id: "b1", name: "Nova" }], "Mac");
+  assert.deepEqual(seen.paths.toSorted(), lost);
+  assert.equal(sides.stored.size, 12);
 });
 
 test("files My Cloud has no room for are said plainly and none of them goes; a volume that can grow grows first", async () => {
@@ -149,4 +301,19 @@ test("a volume that could not grow is said, and none of the files goes", async (
     assert.deepEqual(sides.failed.map((entry) => [entry.key, entry.error]), [["files", error]]);
     assert.deepEqual(sides.uploads, []);
   }
+});
+
+test("moving a capped routine requires a policy-aware receipt even when the Cloud definition wins", async () => {
+  const local = { id: "r1", maxAiRunsPerDay: 5, checkRunTimes: [10] };
+  const move = createMoveKinds({ localJson: async () => ({ record: local }), entry: () => ({ on: {} }), persist() {} });
+  const row = { kind: "routine", key: "routine:r1" };
+  const ctx = { ownMove: true, localItems: new Map(), cloudItems: new Map([[row.key, { parts: { def: "remote" } }]]),
+    session: { call: async (method, path, body) => {
+      if (method === "GET") return { ok: true, body: { record: { id: "r1", maxAiRunsPerDay: 4, checkRunTimes: [20] } } };
+      assert.equal(body.v, 2);
+      assert.equal(body.record.maxAiRunsPerDay, 4);
+      assert.deepEqual(body.record.checkRunTimes, [10]);
+      return { ok: true, body: { v: 1, ok: true } };
+    } } };
+  await assert.rejects(move.sendKind(ctx, row), /daily AI/i);
 });

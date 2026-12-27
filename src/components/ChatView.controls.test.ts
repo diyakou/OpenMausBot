@@ -2,19 +2,18 @@ import { createElement, type ComponentProps } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { afterAll, describe, expect, it, vi } from "vitest";
 import type { Bot, InstanceInfo } from "@/state/store";
-import type { ApprovalModeSelector } from "./ApprovalModeSelector";
 import type { ModelPicker } from "./ModelPicker";
 import { CODEX_USAGE_LIMIT_REACHED, CODEX_USAGE_URL } from "../../shared/codex-usage-limit";
 import { failedTurnTool } from "../../shared/failed-turn";
-import { PROVIDER_SAFETY_GUIDANCE } from "../../shared/provider-safety";
 import { en } from "@/locales";
 
 const fixture = vi.hoisted(() => {
   vi.stubGlobal("window", {});
   vi.stubGlobal("localStorage", { getItem: () => null, setItem: () => {} });
-  return { showThreads: true, advanced: true, menus: [] as { ariaLabel: string; items: { key: string; disabled?: boolean; heading?: string; active?: boolean }[] }[], dispatch: vi.fn(), canWrite: null as boolean | null, showToolCalls: false, platform: "other", localReasonCode: "cua-driver-unavailable", localMessage: "", model: null as ComponentProps<typeof ModelPicker> | null,
-    approval: null as ComponentProps<typeof ApprovalModeSelector> | null };
+  return { showThreads: true, advanced: true, menus: [] as { ariaLabel: string; items: MenuRow[] }[], dispatch: vi.fn(), canWrite: null as boolean | null, showToolCalls: false, platform: "other", localReasonCode: "cua-driver-unavailable", localMessage: "", model: null as ComponentProps<typeof ModelPicker> | null,
+  };
 });
+type MenuRow = { key: string; disabled?: boolean; heading?: string; active?: boolean; note?: string; submenu?: MenuRow[]; onSelect?: () => void };
 vi.mock("@/state/store", async (importOriginal) => {
   const original = await importOriginal<typeof import("@/state/store")>();
   return { ...original, useStore: () => ({
@@ -42,7 +41,7 @@ vi.mock("./SidebarPopoverMenu", async (importOriginal) => ({
     return props.renderTrigger({ open: false });
   },
 }));
-vi.mock("@/lib/cloud-guest", () => ({ useCanWriteIn: () => fixture.canWrite, useReactor: () => "user" }));
+vi.mock("@/lib/cloud-guest", () => ({ useCanWriteIn: () => fixture.canWrite, useReactor: () => "user", useSpeakerViewer: () => null }));
 vi.mock("./CitationUI", async (importOriginal) => ({
   ...await importOriginal<typeof import("./CitationUI")>(),
   CitationSelectionToolbar: () => createElement("span", { "data-testid": "citation-toolbar" }),
@@ -50,10 +49,6 @@ vi.mock("./CitationUI", async (importOriginal) => ({
 vi.mock("./ModelPicker", () => ({ ModelPicker: (props: ComponentProps<typeof ModelPicker>) => {
   fixture.model = props;
   return createElement("span", { "data-test-model-control": true });
-} }));
-vi.mock("./ApprovalModeSelector", () => ({ ApprovalModeSelector: (props: ComponentProps<typeof ApprovalModeSelector>) => {
-  fixture.approval = props;
-  return createElement("span", { "data-test-approval-control": true });
 } }));
 
 const { ChatView, ErrorRow, FailedTurnRow } = await import("./ChatView");
@@ -85,7 +80,7 @@ describe("the header's right side", () => {
       expect(controls).toContain("data-test-model-control");
       expect(fixture.model).toMatchObject({ threadId: "selected" });
       const computer = controls.match(/<button[^>]*data-tour="computer"[^>]*>/)?.[0] ?? "";
-      expect(computer.split(" ")).toEqual(expect.arrayContaining(["rounded-full", "size-8"]));
+      expect(computer.split(" ")).toEqual(expect.arrayContaining(["rounded-full", "size-9", "shadow-(--shadow-float)"]));
       expect(markup).not.toContain('data-testid="chat-more"');
       expect(fixture.menus.find((menu) => menu.ariaLabel === "More")).toBeUndefined();
       expect(markup).toContain("data-chathead-pill");
@@ -105,14 +100,14 @@ describe("the header's right side", () => {
       expect(markup).toContain('data-tour="computer"');
       expect(markup).toContain('data-testid="chat-more"');
       const more = fixture.menus.find((menu) => menu.ariaLabel === "More")!;
-      expect(more.items.map((item) => item.key)).toEqual(["find", "new-thread", "start-fresh", "as-template", "copy", "download"]);
+      expect(more.items.map((item) => item.key)).toEqual(["find", "new-thread", "start-fresh", "pin-thread", "publish", "copy", "download"]);
     } finally {
       delete window.ogb;
       fixture.advanced = true;
     }
   });
 
-  it("moves Stop out of the Simple header into the composer's round button while a turn runs", () => {
+  it("moves Stop out of the Simple header into the composer's round button while a turn runs, Call beside it", () => {
     fixture.advanced = false;
     try {
       const busy = { ...bot, busy: true, tasks: (bot.tasks ?? []).map((task) => ({ ...task, busy: true })) };
@@ -120,7 +115,7 @@ describe("the header's right side", () => {
       expect(controls).not.toContain("Stop this turn");
       const stop = markup.match(/<button[^>]*data-composer-stop="slot"[^>]*>/)?.[0] ?? "";
       expect(stop).toContain('aria-label="Stop this turn"');
-      expect(markup).not.toContain('data-call-button="composer"');
+      expect(markup).toContain('data-call-button="composer"');
       expect(header({ ...busy, waitingForTeammates: true, busy: false, tasks: (bot.tasks ?? []).map((task) => ({ ...task, busy: false, waitingForTeammates: true })) }).markup)
         .toContain('data-composer-stop="slot"');
     } finally {
@@ -140,7 +135,7 @@ describe("the header's right side", () => {
     expect(markup).toContain('data-tour="computer"');
     expect(markup).toContain('data-testid="chat-more"');
     const more = fixture.menus.find((menu) => menu.ariaLabel === "More")!;
-    expect(more.items.map((item) => item.key)).toEqual(["find", "start-fresh", "as-template", "copy", "download", "activity", "inspector"]);
+    expect(more.items.map((item) => item.key)).toEqual(["find", "start-fresh", "pin-thread", "publish", "copy", "download", "activity", "inspector"]);
     const inspector = more.items.find((item) => item.key === "inspector")!;
     expect(inspector.disabled).toBeFalsy();
     expect(inspector.heading).toBeUndefined();
@@ -148,25 +143,34 @@ describe("the header's right side", () => {
 });
 
 describe("the Simple header", () => {
-  it("is one pill: the avatar and name, with a dot for another busy conversation and no title, role or way back", () => {
+  it("is one pill: the avatar and name, the conversation away from the main one, a dot for another busy conversation, and a menu of its conversations, with no title, role or way back", () => {
     const busyElsewhere: Bot = { ...bot, title: "Research", mainThreadId: "other", tasks: [...bot.tasks!, { threadId: "other", title: "Other", createdAt: 0, busy: true, activity: "working" }] };
     fixture.advanced = false;
+    fixture.menus = [];
     try {
       const simple = renderToStaticMarkup(createElement(ChatView, { bot: busyElsewhere }));
       const identity = simple.slice(simple.indexOf("data-chathead-identity"), simple.indexOf("data-chathead-controls"));
-      const pill = identity.match(/<button[^>]*data-chathead-pill="true"[^>]*>([\s\S]*?)<\/button>/)!;
-      expect(identity.replace(pill[0], "").replace(/<span role="status"[^>]*>[^<]*<\/span>/, "")).not.toMatch(/<(button|a|span)[\s>]/);
-      expect(pill[1]).toContain(">Pepper</span>");
-      expect(pill[1]).toContain('data-chathead-elsewhere="true"');
-      expect(pill[0].match(/class="([^"]*)"/)![1]!.split(" ")).toEqual(expect.arrayContaining(["rounded-full", "bg-composer", "ring-[0.5px]", "py-[7.5px]", "pr-[13.5px]"]));
-      // Away from the bot's main conversation, the pill names the one on screen.
-      expect(pill[1]).toContain("data-chathead-conversation");
+      const pill = identity.slice(identity.indexOf('data-chathead-pill="true"'), identity.indexOf("data-chathead-status"));
+      expect(pill).toContain(">Pepper</span>");
+      expect(pill).toContain('data-chathead-elsewhere="true"');
+      expect(pill).toContain("lucide-chevron-down");
+      expect(pill).toMatch(/data-chathead-conversation="true"[^>]*>Selected<\/span>/);
+      for (const gone of ["data-chathead-switch", "data-chathead-threads"]) expect(pill, gone).not.toContain(gone);
+      // The pill's menu lists the bot's conversations, then pinning and archiving the open side one, a new one and the bot panel.
+      const switcher = fixture.menus.find((menu) => menu.ariaLabel === "Conversations")!;
+      expect(switcher.items.map((item) => item.key)).toEqual(busyElsewhere.tasks!.map((task) => `thread:${task.threadId}`).concat("pin-thread", "archive-thread", "new-thread", "about"));
+      expect(switcher.items[0]!.heading).toBe("Conversations");
+      // The one real button beside the (mocked) menu is the face, which opens the bot panel.
+      expect(identity.match(/<(button|a)[\s>]/g)).toHaveLength(1);
+      expect(identity).toContain("data-chathead-avatar");
       for (const gone of ["data-chathead-role", "data-background-activity", "data-chathead-back", 'data-testid="chat-more"']) {
         expect(simple, gone).not.toContain(gone);
       }
       window.ogb = { remoteClient: { active: true } } as NonNullable<Window["ogb"]>;
       try {
         const remote = renderToStaticMarkup(createElement(ChatView, { bot: busyElsewhere }));
+        // The same pill, its face and its menu, on a remote client: the activity row below stands in for the dot.
+        expect(remote).toContain("data-chathead-avatar");
         expect(remote).not.toContain("data-chathead-elsewhere");
         expect(remote).toContain("data-background-activity");
       } finally {
@@ -177,6 +181,7 @@ describe("the Simple header", () => {
     }
     fixture.showThreads = false;
     const advanced = renderToStaticMarkup(createElement(ChatView, { bot: busyElsewhere }));
+    expect(advanced, "Advanced draws the same pill").toContain("data-chathead-avatar");
     expect(advanced).not.toContain("data-chathead-elsewhere");
     expect(advanced).toContain("data-background-activity");
     expect(advanced).toContain("data-chathead-back");
@@ -184,12 +189,14 @@ describe("the Simple header", () => {
     fixture.showThreads = true;
   });
 
-  it("opens the bot panel from the pill", () => {
+  it("opens the bot panel from the pill's menu", () => {
     fixture.advanced = false;
+    fixture.menus = [];
     fixture.dispatch.mockClear();
     try {
-      const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
-      expect(markup).toMatch(/<button[^>]*data-chathead-pill="true"[^>]*aria-label="Open Pepper&#x27;s profile"/);
+      renderToStaticMarkup(createElement(ChatView, { bot }));
+      fixture.menus.find((menu) => menu.ariaLabel === "Conversations")!.items.find((item) => item.key === "about")!.onSelect!();
+      expect(fixture.dispatch).toHaveBeenCalledWith(expect.objectContaining({ type: "toggleSettings", open: true }));
     } finally {
       fixture.advanced = true;
     }
@@ -197,18 +204,18 @@ describe("the Simple header", () => {
 });
 
 describe("header name", () => {
-  it("renames only from the bot's settings in Simple mode: no pencil, and the whole pill opens them", () => {
+  it("renames only from the bot's settings in Simple mode: no pencil in the pill", () => {
     fixture.advanced = false;
-    const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
-    expect(markup).not.toContain('aria-label="Rename Pepper"');
-    const pill = markup.match(/<button[^>]*data-chathead-pill="true"[^>]*>([\s\S]*?)<\/button>/);
-    expect(pill?.[0]).toContain('aria-label="Open Pepper&#x27;s profile"');
-    expect(pill?.[1]).toContain(">Pepper</span>");
-    expect(pill?.[0]).toContain("rounded-full");
-    fixture.advanced = true;
+    try {
+      const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
+      expect(markup).not.toContain('aria-label="Rename Pepper"');
+      expect(markup.slice(markup.indexOf('data-chathead-pill="true"'), markup.indexOf("data-chathead-status"))).toContain(">Pepper</span>");
+    } finally {
+      fixture.advanced = true;
+    }
   });
 
-  it("keeps the rename pencil in Advanced mode, inside the same pill as the avatar and name", () => {
+  it("keeps the rename pencil in Advanced mode, right beside the pill with the avatar and name", () => {
     fixture.advanced = true;
     const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
     const start = markup.indexOf('<div data-chathead-pill="true"');
@@ -216,6 +223,8 @@ describe("header name", () => {
     const pill = markup.slice(start, markup.indexOf("data-chathead-controls"));
     expect(pill).toContain('aria-label="Open Pepper&#x27;s profile"');
     expect(pill).toContain("Rename Pepper");
+    // The pencil is a button of its own beside the pill's menu button, never inside it.
+    expect(pill.indexOf('aria-label="Rename Pepper"')).toBeGreaterThan(pill.indexOf("lucide-chevron-down"));
   });
 
   it("shows the bot's role beside the pill in Advanced mode, taking only the room the name leaves, and leaves it to the bot panel in Simple", () => {
@@ -242,7 +251,7 @@ describe("header name", () => {
     expect(renderToStaticMarkup(createElement(ChatView, { bot: { ...bot, title: "Chief of Staff" } }))).toContain("data-chathead-role");
   });
 
-  it("draws no working dots in the header pill, keeping one width, while a status still tells a screen reader", () => {
+  it("draws no working dots in the header pill, which says it in words in both modes, while a status still tells a screen reader", () => {
     for (const advanced of [true, false]) {
       fixture.advanced = advanced;
       const busyMarkup = renderToStaticMarkup(createElement(ChatView, { bot: { ...bot, busy: true, tasks: (bot.tasks ?? []).map((task) => ({ ...task, busy: true })) } }));
@@ -252,7 +261,8 @@ describe("header name", () => {
         return markup.slice(start, markup.indexOf("data-chathead-status", start));
       };
       expect(pillOf(busyMarkup)).not.toContain("animate-status-pulse");
-      expect(pillOf(busyMarkup)).toBe(pillOf(idleMarkup));
+      expect(pillOf(busyMarkup).replace(/<span data-chathead-working[^>]*>· Working<\/span>/, "")).toBe(pillOf(idleMarkup));
+      expect(/<span data-chathead-working="true" class="[^"]*lowercase text-ink-secondary">· Working<\/span>/.test(pillOf(busyMarkup))).toBe(true);
       expect(busyMarkup).toMatch(/<span role="status" class="sr-only" data-chathead-status="true">Working…<\/span>/);
       expect(idleMarkup).toMatch(/<span role="status" class="sr-only" data-chathead-status="true"><\/span>/);
       expect(busyMarkup).toContain(advanced ? 'title="Stop this turn"' : 'aria-label="Stop this turn"');
@@ -290,14 +300,42 @@ describe("header name", () => {
     expect(watch(working("Bash"))).toBe("");
     expect(watch(working("screenshot", true, "auto"))).toBe("");
     expect(watch(working("mcp__browser__browser_snapshot", true, "cloud", true))).toBe("");
+    fixture.advanced = false;
+    try {
+      // Simple: one round monitor button, on the model's inline-start side. It is Watch while a screen is live.
+      const monitors = (markup: string) => markup.match(/<button[^>]*data-tour="computer"[^>]*>/g) ?? [];
+      const live = working("mcp__computer__click"), idle = working("Bash");
+      expect(monitors(live)).toHaveLength(1);
+      expect(watch(live)).toContain('aria-label="Watch"');
+      expect(watch(live).split(" ")).toEqual(expect.arrayContaining(["size-9", "rounded-full"]));
+      expect(watch(live)).not.toContain(">Watch<");
+      expect(monitors(idle)).toHaveLength(1);
+      expect(monitors(idle)[0]).toContain('aria-label="Bot&#x27;s screen"');
+      for (const markup of [live, idle]) expect(markup.indexOf('data-tour="computer"')).toBeGreaterThan(markup.indexOf("data-test-model-control"));
+    } finally {
+      fixture.advanced = true;
+    }
   });
 
-  it("centres the bot in the header's middle column, with the controls in the last", () => {
+  it("opens an empty chat in Simple mode on the welcome, and keeps Advanced mode's plain empty chat", () => {
+    const markup = () => renderToStaticMarkup(createElement(ChatView, { bot: { ...bot, busy: false } }));
+    expect(markup()).not.toContain("data-chat-welcome");
+    fixture.advanced = false;
+    try {
+      expect(markup()).toContain(">I can help you do anything.</h2>");
+      expect(markup()).toContain("Just say what you need. Pepper sets itself up for the job.");
+      expect(markup().match(/<button[^>]*data-starter=/g)).toHaveLength(4);
+    } finally {
+      fixture.advanced = true;
+    }
+  });
+
+  it("centres the bot in the header's middle column, which gives way before the controls on either side", () => {
     const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
     const row = markup.match(/data-chathead-row="true" class="([^"]*)"/)?.[1] ?? "";
-    expect(row).toContain("@min-[30rem]/chathead:grid-cols-[minmax(0,1fr)_minmax(0,auto)_minmax(max-content,1fr)]");
-    expect(markup).toMatch(/data-chathead-identity="true" class="[^"]*@min-\[30rem\]\/chathead:col-start-2[^"]*justify-self-center/);
-    expect(markup).toMatch(/data-chathead-controls="true" class="[^"]*@min-\[30rem\]\/chathead:col-start-3/);
+    expect(row.split(" ")).toEqual(expect.arrayContaining(["grid", "grid-cols-[minmax(max-content,1fr)_minmax(0,auto)_minmax(max-content,1fr)]", "gap-x-6"]));
+    expect(markup).toMatch(/data-chathead-identity="true" class="[^"]*min-w-0[^"]*col-start-2 justify-center-safe/);
+    expect(markup).toMatch(/data-chathead-controls="true" class="[^"]*shrink-0[^"]*col-start-3 justify-self-end/);
   });
 });
 
@@ -318,13 +356,20 @@ describe("glass header", () => {
 
   it("fades the transcript into the canvas under the header in both modes", () => {
     const bar = (markup: string) => markup.match(/<div data-glass-bar="top"[^>]*>/)?.[0] ?? "";
-    expect(bar(renderToStaticMarkup(createElement(ChatView, { bot })))).toContain('data-glass-fade=""');
+    const advanced = renderToStaticMarkup(createElement(ChatView, { bot }));
+    expect(bar(advanced)).toContain('data-glass-fade=""');
+    // Advanced keeps its band: no floating header, no mask on the transcript.
+    expect(bar(advanced)).not.toContain("data-chathead-float");
+    expect(advanced).not.toContain("data-top-fade");
+    expect(advanced).toMatch(/class="glass-scroller [^"]*" data-composer-cut="" style="--composer-top:\d+px;scroll-padding-bottom:calc\(/);
     fixture.advanced = false;
     try {
       const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
       expect(bar(markup)).toContain('data-glass-fade=""');
       expect(bar(markup)).not.toContain("before:hidden");
-      expect(markup).toMatch(/class="glass-scroller [^"]*" style="scroll-padding-bottom:calc\(/);
+      // Simple has no band: its controls float, and the transcript runs to the top edge under them and fades in.
+      expect(bar(markup)).toContain('data-chathead-float=""');
+      expect(markup).toMatch(/class="glass-scroller [^"]*" data-top-fade="" data-composer-cut="" style="--composer-top:\d+px;scroll-padding-bottom:calc\(/);
     } finally {
       fixture.advanced = true;
     }
@@ -338,6 +383,10 @@ describe("glass header", () => {
     expect(transcript.split(" ")).toContain("relative");
   });
 });
+
+/** The approval levels in the composer's + menu, from the newest render. */
+const levelRows = () => fixture.menus.findLast((menu) => menu.ariaLabel === "Add")!.items.find((row) => row.key === "approval")!.submenu!;
+const pickLevel = (mode: string) => levelRows().find((row) => row.key === `approval:${mode}`)!.onSelect!();
 
 describe("thread control placement", () => {
   it.each([true, false])("leaves All threads out of the header in both modes (advanced: %s)", (advanced) => {
@@ -360,15 +409,13 @@ describe("thread control placement", () => {
     fixture.advanced = true;
   });
 
-  it("keeps the editor and its controls on one line, wrapping only in a narrow composer", () => {
+  it("gives the editor its own line above the composer's footer of controls", () => {
     const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
     expect(markup).toContain("@container/composer");
     const row = /data-composer-row="[^"]*" class="([^"]*)"/.exec(markup)!.at(1)!.split(" ");
-    expect(row).toContain("@max-[30rem]/composer:flex-wrap");
-    expect(row).not.toContain("flex-wrap");
+    expect(row).toContain("flex-wrap");
     const editor = /class="mention-editor ([^"]*)"/.exec(markup)!.at(1)!.split(" ");
-    expect(editor).toEqual(expect.arrayContaining(["min-w-0", "flex-1", "@max-[30rem]/composer:order-first", "@max-[30rem]/composer:basis-full"]));
-    expect(editor).not.toContain("basis-full");
+    expect(editor).toEqual(expect.arrayContaining(["min-w-0", "flex-1", "basis-full"]));
     const textarea = /<textarea[^>]*class="([^"]*)"/.exec(markup)!.at(1)!.split(" ");
     expect(textarea).toContain("min-h-6");
     expect(textarea).not.toContain("min-h-14");
@@ -385,8 +432,7 @@ describe("thread control placement", () => {
     window.ogb = { approvals: { setMode: vi.fn() } } as unknown as NonNullable<Window["ogb"]>;
     expect(renderToStaticMarkup(createElement(ChatView, { bot: fullBot }))).not.toContain("Use bot’s Full access for this thread");
     renderToStaticMarkup(createElement(ChatView, { bot }));
-    expect(fixture.approval?.trustedModesAvailable).toBe(true);
-    fixture.approval!.onSelect("custom");
+    pickLevel("custom");
     expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "updateTask", botId: "bot", threadId: "selected", patch: { approvalMode: "custom" } });
     delete window.ogb;
   });
@@ -396,16 +442,12 @@ describe("thread control placement", () => {
       if (bridge) window.ogb = { approvals: { setMode: vi.fn() } } as unknown as NonNullable<Window["ogb"]>;
       fixture.dispatch.mockClear();
       const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
-      expect(fixture.approval?.trustedModesAvailable).toBe(bridge);
-      fixture.approval!.onSelect("full");
+      expect(levelRows().some((row) => row.key === "approval:custom")).toBe(bridge);
+      pickLevel("full");
       expect(fixture.dispatch).toHaveBeenCalledExactlyOnceWith({ type: "updateTask", botId: "bot", threadId: "selected", patch: { approvalMode: "full" } });
       expect(markup).not.toContain('role="alertdialog"');
       delete window.ogb;
     }
-    fixture.dispatch.mockClear();
-    renderToStaticMarkup(createElement(ChatView, { bot }));
-    fixture.approval!.onSelect("custom");
-    expect(fixture.dispatch).not.toHaveBeenCalled();
   });
 
   it("explains provider safety errors without offering an ineffective Retry", () => {
@@ -414,8 +456,14 @@ describe("thread control placement", () => {
     expect(markup).not.toContain("<button");
     expect(renderToStaticMarkup(createElement(ErrorRow, { message: "Network timeout", onRetry: () => {} }))).toContain("<button");
   });
-  it("shows the provider safety guidance from the catalog, word for word", () => {
-    expect(en["chat.providerSafety.guidance"]).toBe(PROVIDER_SAFETY_GUIDANCE);
+  it("draws a failure that a later message followed as a grey note with its details, and only the current one in red", () => {
+    const row = (quiet: boolean) => renderToStaticMarkup(createElement(FailedTurnRow, { tool: { name: "error: process exited with code 1", ok: false }, engine: undefined, quiet }));
+    expect(row(false)).toContain('data-error-row="current"');
+    expect(row(false)).toContain("bg-danger/10");
+    expect(row(true)).toContain('data-error-row="past"');
+    expect(row(true)).not.toContain("danger");
+    expect(row(true)).toContain("text-ink-secondary");
+    expect(row(true).includes("<details")).toBe(row(false).includes("<details"));
   });
   it("draws Retry and the next action on the 28px control step", () => {
     const retry = renderToStaticMarkup(createElement(ErrorRow, { message: "Network timeout", onRetry: () => {} }));
@@ -487,7 +535,7 @@ describe("thread control placement", () => {
     } as InstanceInfo;
     const markup = renderToStaticMarkup(createElement(FailedTurnRow, { tool: { name: "error: Not logged in · Please run /login", ok: false, setup: true }, engine: claude, onRetry: () => {} }));
     expect(markup).toContain(">Claude isn&#x27;t signed in yet. Sign in below, then send your message again.</span>");
-    expect(markup).toContain("Sign in to Claude</button>");
+    expect(markup).toContain("Open Claude sign-in</button>");
     expect(markup).toMatch(/<summary[^>]*>Details<\/summary><p[^>]*>Not logged in · Please run \/login<\/p>/);
     expect(markup).not.toContain(">Retry<");
     const update = { name: "error: Claude Code 2.1.268 does not support this model", ok: false, setup: true, claudeUpdate: true };
@@ -594,6 +642,22 @@ describe("thread control placement", () => {
     }
   });
 
+  it.each([false, true])("draws an answered skill card only with tool calls, and always one the bot applied on its own (tool calls: %s)", (showToolCalls) => {
+    fixture.showToolCalls = showToolCalls;
+    const card = (id: string, name: string, more: object = {}): Bot["messages"][number] => ({
+      id, role: "bot", kind: "options", at: 1,
+      card: { title: "Update a skill?", subtitle: name, options: ["Allow", "Deny"], requestId: id, tool: "stage_skill", answered: "allow",
+        skillRequest: { version: 1, requestId: id, botId: "bot", threadId: "selected", stagedId: id, action: "update", name, gist: "", warnings: [], createdAt: 1 }, ...more },
+    });
+    try {
+      const markup = renderToStaticMarkup(createElement(ChatView, { bot: { ...bot, busy: false, messages: [card("a", "weekly-report"), card("b", "invoice-check", { autoApplied: true })] } }));
+      expect(markup.includes("weekly-report")).toBe(showToolCalls);
+      expect(markup).toContain("invoice-check");
+    } finally {
+      fixture.showToolCalls = false;
+    }
+  });
+
   it("offers the matching macOS Settings and relaunch actions only for a named CUA permission failure", () => {
     fixture.platform = "darwin";
     fixture.localMessage = "Screen Recording required";
@@ -635,15 +699,18 @@ describe("thread control placement", () => {
     expect(markup).not.toMatch(/class="[^"]*chat-text[^"\n]*bg-bubble-user/);
   });
 
-  it("wraps the header into a name line and a chip line when the column is narrow", () => {
-    const markup = renderToStaticMarkup(createElement(ChatView, { bot: { ...bot, busy: false } }));
-    expect(markup).toContain("@container/chathead");
-    const row = /data-chathead-row="[^"]*" class="([^"]*)"/.exec(markup)!;
-    expect(row[1].split(" ")).toContain("@max-[30rem]/chathead:flex-wrap");
-    const identity = /data-chathead-identity="[^"]*" class="([^"]*)"/.exec(markup)!;
-    expect(identity[1].split(" ")).toEqual(expect.arrayContaining(["min-w-0", "@max-[30rem]/chathead:basis-full"]));
-    const controls = /data-chathead-controls="[^"]*" class="([^"]*)"/.exec(markup)!;
-    expect(controls[1].split(" ")).toEqual(expect.arrayContaining(["shrink-0", "@max-[30rem]/chathead:ml-auto", "@max-[30rem]/chathead:flex-wrap"]));
+  it("keeps the header on one row however narrow the column: the name gives way, the controls never wrap under it", () => {
+    for (const advanced of [true, false]) {
+      fixture.advanced = advanced;
+      const markup = renderToStaticMarkup(createElement(ChatView, { bot: { ...bot, busy: false } }));
+      const row = /data-chathead-row="[^"]*" class="([^"]*)"/.exec(markup)!;
+      const identity = /data-chathead-identity="[^"]*" class="([^"]*)"/.exec(markup)!;
+      const controls = /data-chathead-controls="[^"]*" class="([^"]*)"/.exec(markup)!;
+      for (const classes of [row[1], identity[1], controls[1]]) expect(classes).not.toMatch(/wrap|basis-full/);
+      expect(identity[1].split(" ")).toContain("min-w-0");
+      expect(controls[1].split(" ")).toContain("shrink-0");
+    }
+    fixture.advanced = true;
   });
 
   it("keeps the Chief of Staff badge on one line instead of stacking a word per line", () => {
@@ -653,24 +720,37 @@ describe("thread control placement", () => {
     expect(badge[2].split(" ")).toContain("@max-4xl/chathead:sr-only");
   });
 
-  it("keeps the selected thread's model in the header and permissions inside the composer pill", () => {
+  it("shows the selected thread's model and its level under the composer's field in Advanced", () => {
+    fixture.menus = [];
     const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
     expect(markup.match(/data-test-model-control/g)).toHaveLength(1);
-    expect(markup.indexOf("data-test-model-control")).toBeLessThan(markup.indexOf('role="log"'));
-    expect(markup.indexOf('data-tour="composer"')).toBeGreaterThan(-1);
-    expect(markup.indexOf("data-test-approval-control")).toBeGreaterThan(markup.indexOf('data-tour="composer"'));
-    expect(markup.indexOf("data-test-approval-control")).toBeLessThan(markup.indexOf("<textarea"));
+    expect(markup.indexOf("data-test-model-control")).toBeGreaterThan(markup.indexOf("<textarea"));
+    expect(markup.slice(markup.indexOf("data-chathead-controls"), markup.indexOf('role="log"'))).not.toContain("data-test-model-control");
     expect(markup).not.toContain('aria-label="Thread settings"');
-    expect(fixture.model).toMatchObject({ threadId: "selected", bot: { busy: false, modelSelection: { model: "thread-model" } } });
-    expect(fixture.approval).toMatchObject({ approvalMode: "ask", busy: false, trustedModesAvailable: false });
-    fixture.approval!.onSelect("auto");
+    expect(fixture.model).toMatchObject({ threadId: "selected", quiet: true, bot: { busy: false, modelSelection: { model: "thread-model" } } });
+    expect(levelRows().find((row) => row.key === "approval:ask")?.active).toBe(true);
+    pickLevel("auto");
     expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "updateTask", botId: "bot", threadId: "selected", patch: { approvalMode: "auto" } });
   });
 
+  it("keeps the model in Simple mode's header", () => {
+    fixture.advanced = false;
+    try {
+      const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
+      expect(markup.match(/data-test-model-control/g)).toHaveLength(1);
+      expect(markup.indexOf("data-test-model-control")).toBeLessThan(markup.indexOf('role="log"'));
+      expect(fixture.model?.quiet).toBeUndefined();
+    } finally {
+      fixture.advanced = true;
+    }
+  });
+
   it("changes a working thread's level from the composer, saying the bot is working", () => {
+    fixture.menus = [];
     renderToStaticMarkup(createElement(ChatView, { bot: { ...bot, busy: true, tasks: (bot.tasks ?? []).map((task) => ({ ...task, busy: true })) } }));
-    expect(fixture.approval).toMatchObject({ approvalMode: "ask", busy: true });
-    fixture.approval!.onSelect("full");
+    const level = fixture.menus.findLast((menu) => menu.ariaLabel === "Add")!.items.find((row) => row.key === "approval")!;
+    expect(level.note).toBe(en["approvalMode.whileWorking"]);
+    pickLevel("full");
     expect(fixture.dispatch).toHaveBeenLastCalledWith({ type: "updateTask", botId: "bot", threadId: "selected", patch: { approvalMode: "full" } });
   });
 
@@ -678,10 +758,11 @@ describe("thread control placement", () => {
     window.ogb = { remoteClient: { active: true } } as NonNullable<Window["ogb"]>;
     try {
       fixture.model = null;
+      fixture.menus = [];
       const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
       expect(markup).toContain("data-test-model-control");
       expect(fixture.model).toMatchObject({ bot: { id: "bot" }, threadId: "selected" });
-      expect(markup).not.toContain("data-test-approval-control");
+      expect(fixture.menus.findLast((menu) => menu.ariaLabel === "Add")!.items.map((row) => row.key)).not.toContain("approval");
     } finally {
       delete window.ogb;
     }
@@ -689,10 +770,13 @@ describe("thread control placement", () => {
 
   it.each([true, false])("pins a place per conversation from the composer only in Advanced (advanced: %s)", (advanced) => {
     fixture.advanced = advanced;
+    fixture.menus = [];
     const markup = renderToStaticMarkup(createElement(ChatView, { bot }));
-    const pill = markup.slice(markup.indexOf('data-tour="composer"'), markup.indexOf("<textarea"));
-    expect(pill.match(/data-testid="place-chip"/g) ?? []).toHaveLength(advanced ? 1 : 0);
-    expect(markup.includes("Where this conversation works")).toBe(advanced);
+    const plus = fixture.menus.findLast((menu) => menu.ariaLabel === "Add");
+    expect(plus?.items.some((row) => row.key === "place") ?? false).toBe(advanced);
+    expect(markup).not.toContain('data-testid="place-chip"');
+    const pinned = renderToStaticMarkup(createElement(ChatView, { bot: { ...bot, tasks: (bot.tasks ?? []).map((task) => ({ ...task, surface: "browser" as const })) } }));
+    expect(pinned.match(/data-testid="place-chip"/g) ?? []).toHaveLength(advanced ? 1 : 0);
     fixture.advanced = true;
   });
 });

@@ -7,6 +7,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { build } from "esbuild";
+import { probeCuaVersion, windowsRunnerFacts } from "./cua-binary-version.mjs";
 import { createBackgroundExecutable } from "./cua-windows-background.mjs";
 
 if (process.platform !== "win32" || process.arch !== "x64") throw new Error("prepare-cua-win requires Windows x64");
@@ -21,10 +22,10 @@ const sdkPackage = JSON.parse(await readFile(join(sdkRoot, "package.json"), "utf
 const expectedVersion = String(sdkPackage.version);
 
 const release = {
-  version: "0.45.4",
-  exeSha256: "f87066ca41e6f8437923a372a2d3556c6131463f19d51a4be510f7e7c13eb4c5",
-  file: "cua-driver-rs-0.45.4-windows-x86_64-binary.zip",
-  sha256: "949927b4cb0519c6fb1377878d67d79a8d6fae7bc56cbed17c7aa26448d82cb5",
+  version: "0.63.3",
+  exeSha256: "8cb8b6c2a1056d2d6baa5bf6b70d097b173335e938cbb89807597a3bbff48d08",
+  file: "cua-driver-rs-0.63.3-windows-x86_64-binary.zip",
+  sha256: "8396507389f65ba446cf49a7680e6019b05cd8f39463711ce3b411664e1fb150",
 };
 
 if (expectedVersion !== release.version) {
@@ -33,19 +34,8 @@ if (expectedVersion !== release.version) {
   );
 }
 
-async function binaryVersion(candidate) {
-  if (!candidate || !existsSync(candidate)) return null;
-  try {
-    const { stdout, stderr } = await run(candidate, ["--version"], { timeout: 30_000, windowsHide: true });
-    const output = `${stdout}\n${stderr}`.trim();
-    const version = output.match(/cua-driver\s+([\d.]+)/)?.[1];
-    if (!version) console.warn(`${candidate} --version returned ${JSON.stringify(output)}`);
-    return version ?? null;
-  } catch (error) {
-    console.warn(`${candidate} --version failed (code=${error.code}, signal=${error.signal}): ${error.message}`);
-    return null;
-  }
-}
+/** What the executable says, or why it says nothing (`why`), in the words of the failure itself. */
+const reported = ({ version, why }) => (version ? `it reports ${version}` : why);
 
 async function officialBinary() {
   const cache = join(root, "node_modules", ".cache", "openmausbot", `cua-driver-${release.version}-win`);
@@ -69,11 +59,22 @@ async function officialBinary() {
   }
   const archive = join(cache, release.file);
   await writeFile(archive, bytes);
-  await run("tar.exe", ["-xf", archive, "-C", cache, "cua-driver.exe"], {
-    timeout: 60_000,
-    windowsHide: true,
-  });
+  // Windows' own bsdtar reads zip archives, and says so when it cannot. PowerShell's Expand-Archive, run from here,
+  // exited 0 on the windows-2025 runner image of 2026-11-16 while extracting nothing; the Git tar first on a runner's
+  // PATH cannot read zip, hence the full path.
+  const tar = join(process.env.SystemRoot ?? "C:\\Windows", "System32", "tar.exe");
+  try {
+    await run(tar, ["-xf", archive, "-C", cache, "cua-driver.exe"], { timeout: 120_000, windowsHide: true });
+  } catch (error) {
+    console.error(windowsRunnerFacts(cache));
+    throw new Error(`extracting ${release.file} with ${tar} failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  if (!existsSync(cachedBinary)) {
+    console.error(windowsRunnerFacts(cache));
+    throw new Error(`extracting ${release.file} with ${tar} exited 0 but left no cua-driver.exe in ${cache}`);
+  }
   if (!await matchesRelease()) {
+    console.error(windowsRunnerFacts(cache));
     throw new Error(`extracted cua-driver.exe checksum does not match release ${expectedVersion}`);
   }
   return cachedBinary;
@@ -81,11 +82,9 @@ async function officialBinary() {
 
 let binary;
 if (process.env.CUA_DRIVER_PATH) {
-  const suppliedVersion = await binaryVersion(process.env.CUA_DRIVER_PATH);
-  if (suppliedVersion !== expectedVersion) {
-    throw new Error(
-      `CUA_DRIVER_PATH must point to cua-driver ${expectedVersion}; found ${suppliedVersion ?? "an unreadable binary"}`,
-    );
+  const supplied = await probeCuaVersion(process.env.CUA_DRIVER_PATH);
+  if (supplied.version !== expectedVersion) {
+    throw new Error(`CUA_DRIVER_PATH must point to cua-driver ${expectedVersion}; ${reported(supplied)}`);
   }
   binary = process.env.CUA_DRIVER_PATH;
 } else {
@@ -99,8 +98,9 @@ if (process.env.CUA_DRIVER_PATH) {
   if (!existsSync(candidate)) {
     binary = await officialBinary();
   } else {
-    if ((await binaryVersion(candidate)) !== expectedVersion) {
-      throw new Error(`CUA executable must match SDK ${expectedVersion}`);
+    const staged = await probeCuaVersion(candidate);
+    if (staged.version !== expectedVersion) {
+      throw new Error(`CUA executable must match SDK ${expectedVersion}: ${reported(staged)}`);
     }
     binary = candidate;
   }

@@ -2,7 +2,6 @@ import { describe, expect, it } from "vitest";
 import en from "@/locales/en.json";
 import type { Bot, InstanceInfo } from "@/state/store";
 import {
-  autoSelectsLocalComputer,
   busyBoatView,
   instanceSupportsLocalComputer,
   localComputerDisabledReason,
@@ -16,7 +15,8 @@ describe("local computer UI eligibility", () => {
   it("requires the selected instance to advertise approval-capable local MCP", () => {
     const bot = {
       modelSelection: { instanceId: "claude", model: "test" },
-    } satisfies Pick<Bot, "modelSelection">;
+      approvalMode: "ask" as const,
+    } satisfies Pick<Bot, "modelSelection" | "approvalMode">;
     const instances = [
       {
         instanceId: "claude",
@@ -34,6 +34,24 @@ describe("local computer UI eligibility", () => {
       instanceSupportsLocalComputer(
         [{ ...instances[0], capabilities: { computerMcp: true } }] as InstanceInfo[],
         bot,
+      ),
+    ).toBe(true);
+    expect(
+      instanceSupportsLocalComputer(
+        [{ ...instances[0], capabilities: { localComputerMcp: "full-access" } }] as InstanceInfo[],
+        bot,
+      ),
+    ).toBe(false);
+    expect(
+      instanceSupportsLocalComputer(
+        [{ ...instances[0], capabilities: { localComputerMcp: "full-access", computerMcp: true } }] as InstanceInfo[],
+        bot,
+      ),
+    ).toBe(false);
+    expect(
+      instanceSupportsLocalComputer(
+        [{ ...instances[0], capabilities: { localComputerMcp: "full-access" } }] as InstanceInfo[],
+        { ...bot, approvalMode: "full" },
       ),
     ).toBe(true);
   });
@@ -63,7 +81,7 @@ describe("local computer UI eligibility", () => {
         localComputer: { available: false, reasonCode: "remote-server" },
       } as DesktopCapabilities;
       expect(localComputerSelectable({ capabilities, providerSupportsLocal: true })).toBe(false);
-      expect(localComputerDisabledReason({ capabilities, providerSupportsLocal: true })).toBe(en["computer.problem.localRemoteServer"]);
+      expect(localComputerDisabledReason({ capabilities, providerSupportsLocal: true })).toBe(en["computer.problem.lendRemoteServer"]);
     }
   });
 
@@ -77,17 +95,6 @@ describe("local computer UI eligibility", () => {
     expect(localComputerDisabledReason({ capabilities, providerSupportsLocal: true })).toBe(
       "Bots can't use this PC right now. Restart MausBot, and if that doesn't help, open Settings → This app → Help.",
     );
-  });
-
-  it("states that Linux Auto never selects this computer", () => {
-    expect(
-      autoSelectsLocalComputer({
-        platform: "linux",
-        computer: undefined,
-        capabilitiesReady: true,
-        localSelectable: true,
-      }),
-    ).toBe(false);
   });
 
   it("explains the Wayland seat-safety block and names the supported session", () => {
@@ -107,23 +114,33 @@ describe("local computer UI eligibility", () => {
     );
   });
 
-  it("preserves the ready local fallback on supported non-Linux hosts", () => {
+  it("doesn't send Fedora and other non-Ubuntu Wayland desktops to Ubuntu on Xorg", () => {
+    const capabilities = {
+      host: { platform: "linux" as const },
+      localComputer: {
+        available: false,
+        enabled: false,
+        reasonCode: "linux-wayland-seat-safety-blocked",
+        ubuntuDesktop: false,
+      },
+    } as DesktopCapabilities;
+
     expect(
-      autoSelectsLocalComputer({
-        platform: "darwin",
-        computer: undefined,
-        capabilitiesReady: true,
-        localSelectable: true,
-      }),
-    ).toBe(true);
-    expect(
-      autoSelectsLocalComputer({
-        platform: "darwin",
-        computer: "cloud",
-        capabilitiesReady: true,
-        localSelectable: true,
-      }),
-    ).toBe(false);
+      localComputerDisabledReason({ capabilities, providerSupportsLocal: true }),
+    ).toBe(
+      "Bots can't use this computer in this kind of desktop session yet. If your sign-in screen offers an Xorg session, sign out and choose it. On a desktop without one, such as Fedora, use Cloud desktop or Private desktop instead.",
+    );
+  });
+
+  it("tells a Mac older than macOS 15 to update, not to grant permissions", () => {
+    const capabilities = {
+      host: { platform: "darwin" as const, label: "Mac" },
+      localComputer: { available: false, enabled: false, status: "unavailable", reasonCode: "macos-version-unsupported" },
+    } as DesktopCapabilities;
+    expect(localComputerDisabledReason({ capabilities, providerSupportsLocal: true })).toBe(
+      "Bots can't use this Mac: local desktop control needs macOS 15 Sequoia or later. Update macOS to use it.",
+    );
+    expect(localComputerSelectable({ capabilities, providerSupportsLocal: true })).toBe(false);
   });
 
   it("reports an inherited team Boat without choosing a private Boat or local fallback", () => {
@@ -301,6 +318,12 @@ describe("what the person reads about using this computer", () => {
     for (const reason of reasons) expect(reason, reason!).not.toMatch(JARGON);
     expect(reasons[3]).toBe("Only the MausBot app on this computer can let a bot use it. Open the app here to use it.");
     expect(reasons[6]).toBe("Bots can use this computer on Omarchy once its Hyprland add-on is installed and turned on. Open Local control for the steps.");
+    const abi = localComputerDisabledReason({
+      capabilities: { host: host("linux"), localComputer: { available: false, enabled: true, reasonCode: "linux-hyprland-plugin-abi" } } as DesktopCapabilities,
+      providerSupportsLocal: true,
+    });
+    expect(abi).toBe("The installed Hyprland add-on does not match this desktop, and loading it stops the desktop. Update that add-on before turning it on. This computer cannot run without the matching add-on. Open Local control for the steps.");
+    expect(abi).not.toMatch(JARGON);
   });
 
   it("keeps the same plain words in the questions and the place lines the app shows", () => {

@@ -1,16 +1,28 @@
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs, type ParseArgsOptionsConfig } from "node:util";
 
-/** What the process exits with. Scripts and CI branch on these. */
+import { didYouMean } from "./closest.ts";
+
+/** What the process exits with. Scripts and CI branch on these. A refusal from the server maps the same way for every verb:
+ * needsLogin (401), notAllowed (403), conflict (409, busy) and notFound (404). `run`/`wait` keep 4 for a timeout,
+ * `team apply --check` 6 for changes and `doctor --host` 7, as they always have. */
 export const EXIT = {
   done: 0,
   failed: 1,
   usage: 2,
   needsInput: 3,
   timeout: 4,
+  needsLogin: 4,
   unreachable: 5,
+  notAllowed: 5,
   changes: 6,
+  conflict: 6,
+  notFound: 7,
   /** `doctor --host`: this machine is missing something the server needs. */
   hostMissing: 7,
+  /** `doctor --data`: the data folder has a problem left (after --fix, one it could not repair). */
+  dataProblems: 8,
   interrupted: 130,
 } as const;
 
@@ -55,11 +67,45 @@ const WAITING = {
   strict: { type: "boolean" },
 } satisfies ParseArgsOptionsConfig;
 
+/** Which bots a verb acts on: names or ids, a team, or every bot. */
+const SELECT = {
+  team: { type: "string" },
+  all: { type: "boolean" },
+} satisfies ParseArgsOptionsConfig;
+
+const CAREFUL = {
+  yes: { type: "boolean", short: "y" },
+  "dry-run": { type: "boolean" },
+} satisfies ParseArgsOptionsConfig;
+
+const MANY = 200;
+
 const VERBS: Record<string, { options: ParseArgsOptionsConfig; positionals: number }> = {
-  doctor: { options: { wait: { type: "string" }, host: { type: "boolean" }, "data-dir": { type: "string" }, domain: { type: "string" } }, positionals: 0 },
+  login: { options: { scope: { type: "string" }, name: { type: "string" } }, positionals: 1 },
+  logout: { options: {}, positionals: 1 },
+  whoami: { options: {}, positionals: 0 },
+  use: { options: {}, positionals: 1 },
+  servers: { options: {}, positionals: 0 },
+  status: { options: { watch: { type: "boolean", short: "w" } }, positionals: 0 },
+  "bots list": { options: {}, positionals: 0 },
+  "bots get": { options: {}, positionals: 1 },
+  "bots delete": { options: { ...SELECT, ...CAREFUL }, positionals: MANY },
+  "bots pause": { options: { ...SELECT, "dry-run": { type: "boolean" } }, positionals: MANY },
+  "bots resume": { options: { ...SELECT, "dry-run": { type: "boolean" } }, positionals: MANY },
+  "bots stop": { options: { ...SELECT, ...CAREFUL }, positionals: MANY },
+  stop: { options: { ...SELECT, ...CAREFUL }, positionals: MANY },
+  "threads list": { options: {}, positionals: 1 },
+  "threads clear": { options: CAREFUL, positionals: 1 },
+  "threads delete": { options: CAREFUL, positionals: MANY },
+  "threads archive": { options: {}, positionals: MANY },
+  "threads unarchive": { options: {}, positionals: MANY },
+  "computers list": { options: {}, positionals: 0 },
+  "computers start": { options: { "dry-run": { type: "boolean" } }, positionals: 1 },
+  "computers sleep": { options: { "dry-run": { type: "boolean" } }, positionals: 1 },
+  doctor: { options: { bot: TARGET.bot, thread: TARGET.thread, wait: { type: "string" }, host: { type: "boolean" }, data: { type: "boolean" }, fix: { type: "boolean" }, recover: { type: "string" }, "data-dir": { type: "string" }, domain: { type: "string" } }, positionals: 0 },
   bots: { options: {}, positionals: 0 },
   channels: { options: {}, positionals: 0 },
-  models: { options: {}, positionals: 0 },
+  models: { options: {}, positionals: 1 },
   messages: { options: { ...TARGET, limit: { type: "string" } }, positionals: 1 },
   send: { options: { ...TARGET, ...TEXT, title: { type: "string" }, "send-id": { type: "string" }, "dry-run": { type: "boolean" } }, positionals: 2 },
   "send-channel": { options: { ...TARGET, ...TEXT, title: { type: "string" }, "send-id": { type: "string" }, "dry-run": { type: "boolean" } }, positionals: 2 },
@@ -98,7 +144,7 @@ const VERBS: Record<string, { options: ParseArgsOptionsConfig; positionals: numb
   "team export": { options: { team: { type: "string", multiple: true }, out: { type: "string" } }, positionals: 0 },
   "engine set": {
     options: { "key-env": { type: "string" }, "key-file": { type: "string" }, "base-url": { type: "string" },
-      "only-claude-api": { type: "boolean" }, install: { type: "boolean" }, rotate: { type: "boolean" }, "dry-run": { type: "boolean" } },
+      "only-claude-api": { type: "boolean" }, install: { type: "boolean" }, rotate: { type: "boolean" }, "no-check": { type: "boolean" }, "dry-run": { type: "boolean" } },
     positionals: 1,
   },
   "engine list": { options: {}, positionals: 0 },
@@ -106,17 +152,33 @@ const VERBS: Record<string, { options: ParseArgsOptionsConfig; positionals: numb
     options: { code: { type: "string" }, out: { type: "string" }, label: { type: "string" }, client: { type: "boolean" }, force: { type: "boolean" } },
     positionals: 1,
   },
+  chat: { options: { bot: TARGET.bot, channel: TARGET.channel, thread: TARGET.thread }, positionals: 1 },
   mcp: { options: {}, positionals: 0 },
+  completion: { options: {}, positionals: 1 },
   "token create": { options: { out: { type: "string" }, scope: { type: "string" }, expires: { type: "string" }, force: { type: "boolean" } }, positionals: 1 },
+  "platform provision": {
+    options: { tenant: { type: "string" }, out: { type: "string" }, force: { type: "boolean" }, name: { type: "string" }, title: { type: "string" },
+      instructions: { type: "string" }, model: { type: "string" }, "no-test": { type: "boolean" } },
+    positionals: 1,
+  },
+  "platform install": { options: { tenant: { type: "string" }, out: { type: "string" }, force: { type: "boolean" } }, positionals: 1 },
+  "platform rotate": { options: { tenant: { type: "string" }, out: { type: "string" }, force: { type: "boolean" } }, positionals: 1 },
+  "platform recover": { options: { tenant: { type: "string" }, out: { type: "string" }, force: { type: "boolean" } }, positionals: 1 },
+  "platform disable": { options: { tenant: { type: "string" } }, positionals: 1 },
   "token list": { options: {}, positionals: 0 },
   "token revoke": { options: {}, positionals: 1 },
 };
 
-export const HEADLESS_VERBS: ReadonlySet<string> = new Set(Object.keys(VERBS).map((verb) => verb.split(" ")[0]!));
+export const COMMAND_NAMES: readonly string[] = Object.keys(VERBS);
+/** The options a command takes, each with whether a value follows it. */
+export const optionsOf = (verb: string): ReadonlyMap<string, boolean> => new Map(VERBS[verb] ? Object.entries({ ...VERBS[verb].options, ...GLOBAL }).map(([name, option]) => [name, option.type === "string"]) : []);
+export const HEADLESS_VERBS: ReadonlySet<string> = new Set(COMMAND_NAMES.map((verb) => verb.split(" ")[0]!));
 
 /** Verbs that change something; control-omb refuses them on a discovered server. */
 export const MUTATING_VERBS: ReadonlySet<string> = new Set([
-  "send", "send-channel", "run", "interrupt", "new-bot", "new-channel", "set-model", "edit", "team apply", "engine set", "token create", "token revoke",
+  "chat", "send", "send-channel", "run", "interrupt", "new-bot", "new-channel", "set-model", "edit", "team apply", "engine set", "token create", "token revoke",
+  "platform provision", "platform install", "platform rotate", "platform recover", "platform disable",
+  "bots delete", "bots pause", "bots resume", "bots stop", "stop", "threads clear", "threads delete", "threads archive", "threads unarchive", "computers start", "computers sleep",
 ]);
 
 export type Flags = Record<string, string | boolean | string[] | undefined>;
@@ -127,7 +189,11 @@ export interface ParsedCommand {
   positionals: string[];
 }
 
-const SUBCOMMANDS = new Map([["team", ["apply", "export"]], ["engine", ["set", "list"]], ["token", ["create", "list", "revoke"]]]);
+const SUBCOMMANDS = new Map([["team", ["apply", "export"]], ["engine", ["set", "list"]], ["token", ["create", "list", "revoke"]],
+  ["platform", ["provision", "install", "rotate", "recover", "disable"]],
+  ["threads", ["list", "clear", "delete", "archive", "unarchive"]], ["computers", ["list", "start", "sleep"]]]);
+/** `bots` alone still lists them, as it always has. */
+const OPTIONAL_SUBCOMMANDS = new Map([["bots", ["list", "get", "delete", "pause", "resume", "stop"]]]);
 
 /** Strict: an unknown flag or a missing value is a usage error (exit 2). */
 export function parseCommand(argv: readonly string[]): ParsedCommand {
@@ -135,27 +201,39 @@ export function parseCommand(argv: readonly string[]): ParsedCommand {
   if (!head) throw usageError("name a verb", "run openmausbot help");
   let verb = head;
   let args = rest;
+  const optional = OPTIONAL_SUBCOMMANDS.get(head);
+  if (optional?.includes(rest[0] ?? "")) {
+    verb = `${head} ${rest[0]}`;
+    args = rest.slice(1);
+  } else if (optional && rest[0] && !rest[0].startsWith("-")) {
+    throw usageError(`${head} takes one of: ${optional.join(", ")}`, didYouMean(rest[0], optional, `run openmausbot help ${head}`, (action) => `openmausbot ${head} ${action}`));
+  }
   const actions = SUBCOMMANDS.get(head);
   if (actions) {
     const action = rest[0];
     if (!action || !actions.includes(action)) {
       if (action === "--help" || action === "-h") return { verb: head, flags: { help: true }, positionals: [] };
-      throw usageError(`${head} needs one of: ${actions.join(", ")}`, `run openmausbot help ${head}`);
+      throw usageError(`${head} needs one of: ${actions.join(", ")}`, didYouMean(action ?? "", actions, `run openmausbot help ${head}`, (known) => `openmausbot ${head} ${known}`));
     }
     verb = `${head} ${action}`;
     args = rest.slice(1);
   }
   const spec = VERBS[verb];
-  if (!spec) throw usageError(`unknown verb "${head}"`, "run openmausbot help");
+  if (!spec) throw usageError(`unknown verb "${head}"`, didYouMean(head, HEADLESS_VERBS, "run openmausbot help", (known) => `openmausbot ${known}`));
+  const options = { ...GLOBAL, ...spec.options };
   let parsed: { values: Flags; positionals: string[] };
   try {
-    parsed = parseArgs({ args: [...args], options: { ...GLOBAL, ...spec.options }, strict: true, allowPositionals: true }) as typeof parsed;
+    parsed = parseArgs({ args: [...args], options, strict: true, allowPositionals: true }) as typeof parsed;
   } catch (error) {
-    throw usageError(error instanceof Error ? error.message.replace(/^Unknown option/, "unknown option") : String(error), `run openmausbot help ${head}`);
+    const message = error instanceof Error ? error.message : String(error);
+    const unknown = /^Unknown option '(-+)([^']*)'/.exec(message);
+    if (!unknown) throw usageError(message.replace(/^Option '(--[\w-]+) <value>' argument missing$/, "$1 needs a value"), `run openmausbot help ${verb}`);
+    throw usageError(`${verb} has no option ${unknown[1]}${unknown[2]}`,
+      didYouMean(unknown[2]!, Object.keys(options), `run openmausbot help ${verb}, or put -- before text that starts with a dash`, (known) => `--${known}`));
   }
   if (!parsed.values.help && parsed.positionals.length > spec.positionals) {
-    throw usageError(`${verb} takes at most ${spec.positionals} value${spec.positionals === 1 ? "" : "s"} besides its flags; put text with spaces in quotes`,
-      `run openmausbot help ${head}`);
+    throw usageError(spec.positionals ? `${verb} takes at most ${spec.positionals} value${spec.positionals === 1 ? "" : "s"} besides its flags; put text with spaces in quotes` : `${verb} takes no values, only flags`,
+      `run openmausbot help ${verb}`);
   }
   return { verb, flags: parsed.values, positionals: parsed.positionals };
 }
@@ -213,4 +291,29 @@ export function oneOf<T extends string>(raw: string | undefined, name: string, a
   if (raw === undefined) return fallback;
   if (!(allowed as readonly string[]).includes(raw)) throw usageError(`${name} must be one of: ${allowed.join(", ")}`);
   return raw as T;
+}
+
+/** A backup being restored is checked and copied in one go before the server listens, and a server stopped part-way starts
+ * that over: the desktop app waits as long (SERVER_RESTORE_BOOT_TIMEOUT_MS in electron/server-boot-probe.mjs). */
+const RESTORE_READY_TIMEOUT_MS = 30 * 60_000;
+
+/** How long `serve` waits for the server's HTTP health before giving up: `OMB_SERVE_READY_TIMEOUT_MS`,
+ * else 60s. A bare number is milliseconds, as the name says; `5m` and the like also read. An unreadable value keeps
+ * the default; a machine with a cold start needs this without a rebuild. At least RESTORE_READY_TIMEOUT_MS while a
+ * restore waits in the data folder. */
+export function serveReadyTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const restoring = env.OMB_DATA_DIR && existsSync(join(env.OMB_DATA_DIR, ".backups", "pending-restore.json"));
+  return Math.max(configuredReadyTimeoutMs(env), restoring ? RESTORE_READY_TIMEOUT_MS : 0);
+}
+
+function configuredReadyTimeoutMs(env: NodeJS.ProcessEnv): number {
+  const raw = env.OMB_SERVE_READY_TIMEOUT_MS?.trim();
+  if (!raw) return 60_000;
+  try { return parseDuration(/^\d+$/.test(raw) ? `${raw}ms` : raw, "OMB_SERVE_READY_TIMEOUT_MS", { min: 5_000, max: 3_600_000 }); }
+  catch { return 60_000; }
+}
+
+/** The UI folder `serve` hands the server: a pre-set OMB_STATIC_DIR, else the bundled one. */
+export function uiDirectory(bundled: string | null, env: NodeJS.ProcessEnv = process.env): string | null {
+  return env.OMB_STATIC_DIR || bundled;
 }

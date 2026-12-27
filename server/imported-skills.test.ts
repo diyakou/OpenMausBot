@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -8,7 +8,8 @@ import { DATA_DIR, type AppConfig } from "./config.ts";
 import { createSkillsLibraryHost } from "./host/skills-library.ts";
 import {
   FIT_MAX_SKILLS, IMPORTED_CHANGED_WARNING, IMPORTED_SKILLS_DIR, importedSkillListings, importedSkillsFor, importedSkillsPrompt,
-  listedImportedSkills, nativeSkillFolders, readImportedSkillFile, setImportedSkillEnabled, storeImportedSkills, syncImportedSkillLinks, type ImportedSkillInput,
+  listedImportedSkills, nativeSkillFolders, purgeImportedSkill, readImportedSkillFile, readImportedSkills, removeImportedSkillForBot,
+  setImportedSkillEnabled, storeImportedSkills, syncImportedSkillLinks, type ImportedSkillInput,
 } from "./imported-skills.ts";
 import { skillCommandTurnText } from "../shared/skill-command.ts";
 import { ensureTaskWorkspaceWithSkills } from "./skill-task-links.ts";
@@ -125,8 +126,8 @@ describe("skills brought in from this computer", () => {
     const bot = newBot();
     const claude = (claudeUserSkills: boolean, environment?: Record<string, string>) =>
       names(importedSkillsFor(bot, new Set(), nativeSkillFolders({ driverKind: "claudeAgent", ...(environment ? { environment } : {}) }, { claudeUserSkills, home: HOME, env: {} })));
-    const codex = (config?: unknown, environment?: Record<string, string>) =>
-      names(importedSkillsFor(bot, new Set(), nativeSkillFolders({ driverKind: "codex", config, ...(environment ? { environment } : {}) }, { claudeUserSkills: true, home: HOME, env: {} })));
+    const codex = (config?: unknown, environment?: Record<string, string>, codexUserSkills = true) =>
+      names(importedSkillsFor(bot, new Set(), nativeSkillFolders({ driverKind: "codex", config, ...(environment ? { environment } : {}) }, { claudeUserSkills: true, codexUserSkills, home: HOME, env: {} })));
     // "Also use my Claude Code skills" already hands Claude ~/.claude/skills: the copy would be a second pdf.
     expect(claude(true)).toEqual(["review"]);
     expect(claude(false)).toEqual(["pdf", "review"]);
@@ -135,10 +136,25 @@ describe("skills brought in from this computer", () => {
     expect(codex()).toEqual(["pdf"]);
     expect(codex({ authMode: "chatgpt-plan" })).toEqual(["pdf"]);
     expect(codex(undefined, { CODEX_HOME: join(DATA_DIR, "providers", "company", "codex") })).toEqual(["pdf", "review"]);
+    // "Also use my Codex skills" off: personal Codex folders stay out (admin /etc may remain), so imported copies remain.
+    expect(codex(undefined, undefined, false)).toEqual(["pdf", "review"]);
+    expect(nativeSkillFolders({ driverKind: "codex" }, { claudeUserSkills: true, codexUserSkills: false, home: HOME, env: {} }))
+      .toEqual(process.platform === "win32" ? [] : ["/etc/codex/skills"]);
     expect(names(importedSkillsFor(bot, new Set(), nativeSkillFolders({ driverKind: "geminiAgent" }, { claudeUserSkills: true, home: HOME, env: {} })))).toEqual(["pdf", "review"]);
     // Gone from ~/.claude/skills: Claude no longer has it, so the copy stays in.
     rmSync(join(HOME, ".claude", "skills", "pdf"), { recursive: true });
     expect(claude(true)).toEqual(["pdf", "review"]);
+  });
+
+  it("stays out of an Antigravity turn the engine loads from the person's ~/.agents/skills itself", () => {
+    store([input("agents", { source: "codex", root: join(HOME, ".agents", "skills") }), input("pdf")]);
+    mkdirSync(join(HOME, ".agents", "skills", "agents"), { recursive: true });
+    const bot = newBot();
+    const folders = (driverKind: string) => nativeSkillFolders({ driverKind }, { claudeUserSkills: true, home: HOME, env: {} });
+    // An Antigravity child loads ~/.agents/skills by itself, so "agents" needs no copy; "pdf" comes from
+    // ~/.claude/skills, which it does not read.
+    expect(names(importedSkillsFor(bot, new Set(), folders("antigravityAgent")))).toEqual(["pdf"]);
+    expect(names(importedSkillsFor(bot, new Set(), folders("geminiAgent")))).toEqual(["agents", "pdf"]);
   });
 
   it("keeps the links of a task folder to what the turn uses, and never touches a bot's own link or folder", () => {
@@ -256,5 +272,71 @@ describe("skills brought in from this computer", () => {
     expect(listedImportedSkills(older, importedSkillsFor(older, new Set()), "sales")).toHaveLength(20);
     setImportedSkillEnabled(older, "tool-02", false);
     expect(listedImportedSkills(older, importedSkillsFor(older, new Set()), "sales")).toHaveLength(19);
+  });
+});
+
+describe("removing a skill brought in from this computer", () => {
+  const sourceFolder = (name: string) => join(HOME, ".claude", "skills", name);
+  const writeSource = (name: string) => {
+    mkdirSync(sourceFolder(name), { recursive: true });
+    writeFileSync(join(sourceFolder(name), "SKILL.md"), skillMd(name));
+  };
+
+  it("takes it out of one bot, leaving the shared copy, the source and every other bot alone", () => {
+    const [first, second] = [newBot(), newBot()];
+    store([input("pdf")]);
+    writeSource("pdf");
+    expect(importedSkillListings(first, new Set())[0]).toMatchObject({ name: "pdf", sourceGone: false });
+
+    expect(removeImportedSkillForBot(first, "pdf")).toEqual({ removed: true });
+    expect(names(importedSkillListings(first, new Set()))).not.toContain("pdf");
+    expect(names(importedSkillsFor(first, new Set()))).not.toContain("pdf");
+    expect(names(importedSkillListings(second, new Set()))).toContain("pdf");
+    expect(names(importedSkillsFor(second, new Set()))).toContain("pdf");
+    expect(readImportedSkillFile("pdf")).toBe(skillMd("pdf"));
+    expect(readFileSync(join(IMPORTED_SKILLS_DIR, "pdf", "SKILL.md"), "utf8")).toBe(skillMd("pdf"));
+    expect(readFileSync(join(sourceFolder("pdf"), "SKILL.md"), "utf8")).toBe(skillMd("pdf"));
+
+    // The switch still works for another bot.
+    expect(setImportedSkillEnabled(second, "pdf", false)).toMatchObject({ name: "pdf", enabled: false });
+    expect(names(importedSkillsFor(second, new Set()))).not.toContain("pdf");
+    expect(setImportedSkillEnabled(second, "pdf", true)).toMatchObject({ name: "pdf", enabled: true });
+    expect(names(importedSkillsFor(second, new Set()))).toContain("pdf");
+
+    // A copy brought in again stays out of the bot it was removed from until it is switched on there.
+    store([input("pdf")]);
+    expect(names(importedSkillListings(first, new Set()))).not.toContain("pdf");
+    expect(setImportedSkillEnabled(first, "pdf", true)).toMatchObject({ name: "pdf", enabled: true });
+    expect(names(importedSkillListings(first, new Set()))).toContain("pdf");
+    expect(removeImportedSkillForBot(first, "not a name")).toHaveProperty("error");
+  });
+
+  it("clears a stale entry only when its source folder no longer holds a skill", () => {
+    store([input("pdf")]);
+    writeSource("pdf");
+    expect(purgeImportedSkill("pdf")).toHaveProperty("error");
+    expect(readImportedSkills()["pdf"]).toBeDefined();
+    expect(existsSync(join(IMPORTED_SKILLS_DIR, "pdf"))).toBe(true);
+
+    rmSync(sourceFolder("pdf"), { recursive: true });
+    expect(importedSkillListings(newBot(), new Set())[0]).toMatchObject({ name: "pdf", sourceGone: true });
+    const bot = newBot();
+    expect(removeImportedSkillForBot(bot, "pdf")).toEqual({ removed: true });
+    expect(names(importedSkillListings(bot, new Set()))).not.toContain("pdf");
+    expect(names(importedSkillListings(newBot(), new Set()))).toContain("pdf");
+    expect(purgeImportedSkill("pdf")).toEqual({ removed: true });
+    expect(readImportedSkills()["pdf"]).toBeUndefined();
+    expect(existsSync(join(IMPORTED_SKILLS_DIR, "pdf"))).toBe(false);
+    expect(importedSkillListings(newBot(), new Set())).toEqual([]);
+    expect(purgeImportedSkill("pdf")).toHaveProperty("error");
+  });
+
+  it("never calls a source gone when the folder it was read from is not on this computer, as after a move to a Cloud", () => {
+    const root = join(HOME, `elsewhere-${randomUUID()}`);
+    store([input("pdf", { root })]);
+    expect(existsSync(root)).toBe(false);
+    expect(importedSkillListings(newBot(), new Set())[0]).toMatchObject({ name: "pdf", sourceGone: false });
+    expect(purgeImportedSkill("pdf")).toHaveProperty("error");
+    expect(readImportedSkills()["pdf"]).toBeDefined();
   });
 });

@@ -1,4 +1,6 @@
+import type { SkillFile } from "../shared/skill-files.ts";
 import { parseBotPackage, type BotPackageDefinition, type BotPackagePlaybook, type BotPackageSkill, type ParsedBotPackage } from "./bot-package.ts";
+import { productName } from "./brand.ts";
 import type { DefaultsPreset, PublishedLibrary } from "./presets.ts";
 import type { PublishedTeam } from "./published-teams.ts";
 import { nextPatchRelease } from "./published-teams.ts";
@@ -70,11 +72,14 @@ export interface ExportablePackageSkill extends Omit<BotPackageSkill, "name" | "
   name: string;
   description: string;
   enabled?: boolean;
+  /** The text files beside SKILL.md that travel with it. */
+  files?: SkillFile[];
 }
 
 function sameSkill(a: ExportablePackageSkill, b: ExportablePackageSkill): boolean {
   return a.instructions === b.instructions && a.description === b.description &&
-    a.source === b.source && a.license === b.license && a.compatibility === b.compatibility;
+    a.source === b.source && a.license === b.license && a.compatibility === b.compatibility &&
+    JSON.stringify(a.files ?? []) === JSON.stringify(b.files ?? []);
 }
 
 function assignPlaybooks(bots: readonly BotRecord[], idToKey: ReadonlyMap<string, string>) {
@@ -126,16 +131,18 @@ function requiredApps(bots: readonly BotRecord[]) {
   const requirements = new Map<string, { slug: string; label: string; reason: string; optional?: boolean }>();
   for (const bot of bots) {
     for (const app of bot.installedPackage?.requiredApps ?? []) {
-      if (!requirements.has(app.slug)) requirements.set(app.slug, { ...app });
+      const existing = requirements.get(app.slug);
+      if (!existing || (existing.optional === true && app.optional !== true)) requirements.set(app.slug, { ...app });
     }
   }
   return requirements;
 }
 
 /** A limit-reset schedule waits for this computer's engine sign-in, so it never travels in a package. */
-const portable = (routine: Routine) => routine.schedule.type !== "limit_reset";
+const portable = (routine: Routine) => routine.schedule.type !== "limit_reset" && routine.schedule.type !== "event";
 
 function portableSchedule(schedule: Routine["schedule"]): PackageRoutineSchedule {
+  if (schedule.type === "event") throw new Error("Event automations must be set up and approved at their destination");
   if (schedule.type === "limit_reset") throw new Error("A limit-reset schedule is not portable");
   if (schedule.type === "once") return { type: "once", at: schedule.at };
   if (schedule.type === "cron") return { ...schedule };
@@ -191,7 +198,7 @@ export function createBotPackageExport(input: {
 
   const routineKeys = new Set<string>();
   const routines: NonNullable<BotPackageDefinition["routines"]> = input.routines.flatMap((routine, index) => {
-    if (routine.target === "room-goal" || !portable(routine)) return [];
+    if (routine.target !== "bot" || !portable(routine)) return [];
     const agent = idToKey.get(routine.botId);
     if (!agent) return [];
     return [{
@@ -231,10 +238,10 @@ export function createBotPackageExport(input: {
     id,
     release: "1.0.0",
     name: input.name,
-    tagline: `A portable OpenMausBot setup with ${bots.length} ${bots.length === 1 ? "bot" : "bots"}.`,
-    summary: "Exported from OpenMausBot. Review the roles, rooms, playbooks, connector requirements, and paused routines before sharing or publishing.",
+    tagline: `A portable ${productName()} setup with ${bots.length} ${bots.length === 1 ? "bot" : "bots"}.`,
+    summary: `Exported from ${productName()}. Review the roles, rooms, playbooks, connector requirements, and paused routines before sharing or publishing.`,
     category: "Community",
-    author: { name: input.authorName?.trim() || "OpenMausBot user" },
+    author: { name: input.authorName?.trim() || `${productName()} user` },
     license: "Unspecified",
     outcomes: ["Recreate this bot setup without copying private runtime state."],
     setupMinutes: Math.min(240, Math.max(2, bots.length + requirements.size * 2)),
@@ -271,6 +278,7 @@ export type TeamExportSkipReason =
   | "skill_conflict"
   | "bot_skill_limit"
   | "team_skill_limit"
+  | "skill_off"
   | "preset_empty"
   | "preset_skill_conflict";
 
@@ -307,6 +315,8 @@ export interface TeamExportInput {
   mcpServers?: Readonly<Record<string, unknown>>;
   skipped?: readonly TeamExportSkip[];
   preset?: DefaultsPreset | null;
+  /** Sees the package before key- and password-shaped values are replaced, so a caller can refuse one instead. */
+  beforeRedaction?(definition: Readonly<PackageDefinition>): void;
 }
 
 export interface TeamExportResult {
@@ -629,7 +639,7 @@ export function createTeamPackageExport(input: TeamExportInput): TeamExportResul
   }
 
   const owned = input.routines.filter((routine) => botKeys.has(routine.botId) && portable(routine) &&
-    (routine.target !== "room-goal" || (routine.groupId !== undefined && roomMembers.has(routine.groupId))));
+    routine.target !== "room-message" && (routine.target !== "room-goal" || (routine.groupId !== undefined && roomMembers.has(routine.groupId))));
   const routineKeys = stableKeys(owned, recorded?.routines, () => undefined, "routine");
   const routines: PackageRoutine[] = owned.flatMap((routine) => {
     const key = routineKeys.get(routine.id)!;
@@ -663,12 +673,12 @@ export function createTeamPackageExport(input: TeamExportInput): TeamExportResul
     id: packageId,
     release,
     name: displayName,
-    tagline: input.tagline?.trim() || `A portable OpenMausBot team with ${bots.length} ${bots.length === 1 ? "bot" : "bots"}.`,
+    tagline: input.tagline?.trim() || `A portable ${productName()} team with ${bots.length} ${bots.length === 1 ? "bot" : "bots"}.`,
     summary: input.summary?.trim() ||
-      "Shared from OpenMausBot. Bots, skills, group chats and routines arrive as new copies; routines start paused and chat history never travels.",
+      `Shared from ${productName()}. Bots, skills, group chats and routines arrive as new copies; routines start paused and chat history never travels.`,
     ...(notes ? { notes } : {}),
     category: "Community",
-    author: { name: input.authorName?.trim() || "OpenMausBot user" },
+    author: { name: input.authorName?.trim() || `${productName()} user` },
     license: "Unspecified",
     outcomes: ["Recreate this team without copying chat history or private settings."],
     setupMinutes: Math.min(240, Math.max(2, bots.length + requirements.size * 2 + connections.length * 2)),
@@ -687,6 +697,7 @@ export function createTeamPackageExport(input: TeamExportInput): TeamExportResul
   if (packageSkills.size) definition.skills = { version: 1, entries: [...packageSkills.values()].map((skill) => ({ ...skill })) };
   if (connections.length) definition.connections = connections;
 
+  input.beforeRedaction?.(definition);
   const { document: redactedDocument, redacted } = redactPackageSecrets({
     format: PACKAGE_FORMAT, version: packageVersionFor(definition), package: definition,
   } as PackageDocument);
@@ -782,12 +793,12 @@ export function createLibraryPackageExport(input: LibraryExportInput): LibraryEx
     id: packageId,
     release,
     name: displayName,
-    tagline: input.tagline?.trim() || "A preset bot for OpenMausBot's New bot dialog.",
+    tagline: input.tagline?.trim() || `A preset bot for ${productName()}'s New bot dialog.`,
     summary: input.summary?.trim() ||
-      "Shared from OpenMausBot. Adds a preset bot to New bot. Its skills arrive switched off; model choices, computers, approval levels and connected apps never travel.",
+      `Shared from ${productName()}. Adds a preset bot to New bot. Its skills arrive switched off; model choices, computers, approval levels and connected apps never travel.`,
     ...(notes ? { notes } : {}),
     category: "Community",
-    author: { name: input.authorName?.trim() || "OpenMausBot user" },
+    author: { name: input.authorName?.trim() || `${productName()} user` },
     license: "Unspecified",
     outcomes: ["Start new bots from a shared preset."],
     setupMinutes: 2,

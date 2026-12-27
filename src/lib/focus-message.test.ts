@@ -14,15 +14,18 @@ import { useFocusMessage } from "./focus-message";
 let cleanup: (() => void) | undefined;
 let ranges: Array<{ start: number; end: number }>;
 let highlights: Map<string, unknown>;
-let target: { scrollIntoView: ReturnType<typeof vi.fn>; classList: { add: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> }; querySelector: () => unknown; querySelectorAll: () => { item: () => unknown; length: number } };
+let scroller: { parentElement: null; scrollTop: number; scrollHeight: number; clientHeight: number; getBoundingClientRect: () => { top: number }; scrollTo: ReturnType<typeof vi.fn> };
+let target: { parentElement: typeof scroller; offsetHeight: number; getBoundingClientRect: () => { top: number }; scrollIntoView: ReturnType<typeof vi.fn>; classList: { add: ReturnType<typeof vi.fn>; remove: ReturnType<typeof vi.fn> }; querySelector: () => unknown; querySelectorAll: () => { item: () => unknown; length: number } };
 beforeEach(() => {
   vi.useFakeTimers();
   fixture.dispatch.mockClear();
   ranges = [];
   highlights = new Map();
   const node = { data: "alpha\nbeta a.b", length: 14 };
-  target = { scrollIntoView: vi.fn(), classList: { add: vi.fn(), remove: vi.fn() }, querySelector: () => target, querySelectorAll: () => ({ item: () => target, length: 1 }) };
+  scroller = { parentElement: null, scrollTop: 1000, scrollHeight: 4000, clientHeight: 800, getBoundingClientRect: () => ({ top: 100 }), scrollTo: vi.fn() };
+  target = { parentElement: scroller, offsetHeight: 40, getBoundingClientRect: () => ({ top: 300 }), scrollIntoView: vi.fn(), classList: { add: vi.fn(), remove: vi.fn() }, querySelector: () => target, querySelectorAll: () => ({ item: () => target, length: 1 }) };
   vi.stubGlobal("window", { matchMedia: () => ({ matches: true }) });
+  vi.stubGlobal("getComputedStyle", (node: unknown) => ({ overflowY: node === scroller ? "auto" : "visible" }));
   vi.stubGlobal("NodeFilter", { SHOW_TEXT: 4 });
   vi.stubGlobal("CSS", { escape: (value: string) => value, highlights });
   vi.stubGlobal("Highlight", class { constructor(readonly range: unknown) {} });
@@ -43,9 +46,9 @@ beforeEach(() => {
 });
 afterEach(() => { cleanup?.(); cleanup = undefined; vi.useRealTimers(); vi.unstubAllGlobals(); });
 
-function focus(text: string) {
+function focus(text: string, onStayed?: () => void) {
   fixture.text = text;
-  useFocusMessage("thread", true);
+  useFocusMessage("thread", true, undefined, onStayed);
   cleanup = fixture.effect!() as () => void;
 }
 
@@ -56,7 +59,41 @@ describe("search match highlighting", () => {
     useFocusMessage("thread", true, { current: scoped as unknown as HTMLElement });
     cleanup = fixture.effect!() as () => void;
     expect(scoped.querySelector).toHaveBeenCalledWith('[data-mid="message"]');
-    expect(target.scrollIntoView).toHaveBeenCalledOnce();
+    expect(scroller.scrollTo).toHaveBeenCalledOnce();
+  });
+
+  it("rings the message it landed on, and nothing where the message has no height of its own", () => {
+    focus("");
+    expect(target.classList.add).toHaveBeenCalledOnce();
+    cleanup?.();
+    target.classList.add.mockClear();
+    target.offsetHeight = 0;
+    focus("");
+    expect(target.classList.add).not.toHaveBeenCalled();
+    expect(scroller.scrollTo).toHaveBeenCalledTimes(2);
+  });
+
+  it("reports a message it reached without scrolling, a found word's own scroll included", () => {
+    const stayed = vi.fn();
+    focus("", stayed);
+    expect(stayed).not.toHaveBeenCalled();
+    cleanup?.();
+    scroller.scrollHeight = scroller.clientHeight;
+    focus("", stayed);
+    expect(stayed).toHaveBeenCalledOnce();
+    cleanup?.();
+    stayed.mockClear();
+    focus("a.b", stayed);
+    expect(stayed).not.toHaveBeenCalled();
+    const box = { top: 480, height: 40 };
+    Object.assign(target, { closest: () => ({ scrollTop: 0, getBoundingClientRect: () => ({ top: 100, height: 800 }) }) });
+    Object.assign(ranges[0]!, { getBoundingClientRect: () => box });
+    const settle = vi.mocked(requestAnimationFrame).mock.calls.at(-1)![0];
+    settle(0);
+    expect(stayed).toHaveBeenCalledOnce();
+    box.top = 900;
+    settle(0);
+    expect(stayed).toHaveBeenCalledOnce();
   });
 
   it.each(["", " ", "\t\r\n"])("does not create an empty range for %j", (text) => {
@@ -64,7 +101,9 @@ describe("search match highlighting", () => {
     expect(ranges).toEqual([]);
     expect(highlights.size).toBe(0);
     expect(requestAnimationFrame).not.toHaveBeenCalled();
-    expect(target.scrollIntoView).toHaveBeenCalledWith({ block: "center", behavior: "auto" });
+    // Only the transcript moves: scrollIntoView would also scroll the page and slide the whole app up.
+    expect(scroller.scrollTo).toHaveBeenCalledWith({ top: 820, behavior: "auto" });
+    expect(target.scrollIntoView).not.toHaveBeenCalled();
     expect(fixture.dispatch).toHaveBeenCalledWith({ type: "focusMessageConsumed", nonce: 1 });
   });
 

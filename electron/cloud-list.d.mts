@@ -33,6 +33,8 @@ export interface CloudListEntry {
   removable?: true;
   /** A Ready Cloud whose plan sleeps: whether it is asleep now. */
   power?: import("./cloud-power.mjs").CloudPower;
+  /** An operation of the Admin's own has it down now (cloud-operation.mjs). */
+  operation?: import("./cloud-operation.mjs").CloudOperation;
 }
 /** What this app says of a listed Cloud it doesn't open: ended, its checkout not finished, a payment problem, or being set up. */
 export type CloudState = "ended" | "checkout" | "payment" | "setup";
@@ -52,6 +54,8 @@ export type OrganizationBlock = "no_team_plan" | "limit" | "rate" | "off";
 export interface CloudOrganizations { planCloudId: string; canAdd: boolean; blocked?: OrganizationBlock; count: number; max: number }
 export declare const ORGANIZATION_BLOCKS: readonly OrganizationBlock[];
 export declare function parseOrganizations(input: unknown): CloudOrganizations | null;
+/** The session's `addTrialDays`: days of free trial adding a Cloud of each team plan starts now (0: none); null when not said. */
+export declare function parseAddTrialDays(input: unknown): Record<string, number> | null;
 export declare const MAX_CLOUDS: number;
 export declare const CLOUD_LIST_STATUSES: readonly CloudListStatus[];
 export declare const CLOUD_SWATCH_COLORS: Readonly<Record<CloudSwatch, import("./cloud-buy.mjs").CloudColor | null>>;

@@ -11,7 +11,7 @@ import { createAddressWatcher } from "./advertise-watch.ts";
 import { createControlServer, hostCandidates, initialControlToken } from "./control.ts";
 import { createConnectedDeviceTracker } from "./connected-devices.ts";
 import { DeviceRegistry } from "./devices.ts";
-import { companionEndpointCandidates, hostedCompanionUrl } from "./endpoints.ts";
+import { companionEndpointCandidates, extraCompanionUrls, hostedCompanionUrl } from "./endpoints.ts";
 import { tailnetName, tailscaleAddress } from "./listener.ts";
 import { acceptsConnection, anyDirectRoute, directRoutes, directRoutesFromEnv, routedAddresses, setDirectRoutes } from "./direct-routes.ts";
 import {
@@ -30,9 +30,10 @@ import { handleDirectUpgrade, isE2EUpgrade } from "./e2e/direct.ts";
 import { CLOSE, TRANSPORT_RELAY } from "./e2e/noise.ts";
 import { createE2EOrigin } from "./e2e/origin.ts";
 import { E2ERegistry } from "./e2e/registry.ts";
-import { RelayClient } from "./e2e/relay-client.ts";
+import { allowFarRelay, RelayClient } from "./e2e/relay-client.ts";
 import { companionOriginSocket, listenCompanionOrigin } from "./origin.ts";
 import { gzipTunnelReplies } from "./tunnel-gzip.ts";
+import { paceUploads } from "./upload-pace.ts";
 import { normalizedPhoneSecretPublicKey } from "./phone-secret-key.ts";
 import { machineNameFromConfig } from "./machine-name.ts";
 
@@ -47,9 +48,15 @@ let mutationToken: string | null = null;
 let controlToken = initialControlToken(process.env, Boolean(parentPort));
 let controlTokenReceived = (): void => {};
 const controlReady = controlToken ? Promise.resolve() : new Promise<void>((resolve) => { controlTokenReceived = resolve; });
+type ProviderKeyReply = { status: number; body: unknown };
+const providerKeySaves = new Map<number, (reply: ProviderKeyReply) => void>();
+let providerKeySaveId = 0;
 parentPort?.on("message", ({ data }) => {
   if (!data || typeof data !== "object") return;
   const message = data as Record<string, unknown>;
+  if (message.type === "openmausbot:companion-provider-key-result" && typeof message.status === "number") {
+    return void providerKeySaves.get(message.id as number)?.({ status: message.status, body: message.body });
+  }
   if (message.type === "openmausbot:companion-e2e") return void configureE2E(message);
   if (message.type === "openmausbot:companion-e2e-redial") return void relay?.redial();
   if (message.type !== "openmausbot:companion-mutation-token") return;
@@ -61,6 +68,20 @@ parentPort?.on("message", ({ data }) => {
     controlTokenReceived();
   }
 });
+
+/** A phone's key goes to the desktop app, which saves it the way its own Settings do. */
+const saveProviderKey = (port: NonNullable<typeof parentPort>) => (patch: unknown): Promise<ProviderKeyReply> =>
+  new Promise((resolve) => {
+    const id = ++providerKeySaveId;
+    const done = (reply: ProviderKeyReply) => {
+      clearTimeout(timer);
+      providerKeySaves.delete(id);
+      resolve(reply);
+    };
+    const timer = setTimeout(() => done({ status: 504, body: { error: "The computer took too long to save the key. Try again." } }), 60_000);
+    providerKeySaves.set(id, done);
+    port.postMessage({ type: "openmausbot:companion-provider-key", id, patch });
+  });
 
 /** A typo'd port must not become port 0. */
 const num = (value: string | undefined, fallback: number): number => {
@@ -74,6 +95,7 @@ const COMPANION_PORT = num(process.env.OMB_COMPANION_PORT, 8810);
 const CONTROL_PORT = num(process.env.OMB_CONTROL_PORT, 8811);
 const SERVICE_TYPE = "_openmausbot._tcp";
 let hostedUrl = hostedCompanionUrl(process.env.OMB_COMPANION_HOSTED_URL);
+const extraUrls = extraCompanionUrls(process.env.OMB_COMPANION_EXTRA_URL);
 directRoutesFromEnv(process.env);
 const PRIVATE_ORIGIN = companionOriginSocket(process.env.OMB_COMPANION_INTERNAL_ORIGIN);
 const SECRET_PUBLIC_KEY = normalizedPhoneSecretPublicKey(
@@ -152,19 +174,23 @@ const connectedDevices = createConnectedDeviceTracker();
 const proxy = createProxyHandler({
     harnessPort: HARNESS_PORT,
     mutationToken: parentPort ? () => mutationToken : undefined,
+    speechPaired: (id, route) => devices.records().some(device =>
+      device.id === id && (route !== "relay" || device.routes !== "local")),
     // Also stamps lastSeenAt.
     authenticate: (token) => devices.authenticate(token),
     redeem: (code, deviceName, pairRequestId, replacesToken) => devices.redeem(code, deviceName, pairRequestId, replacesToken),
     serverName: machineName,
     version: process.env.OMB_APP_VERSION,
     hosts: () => hostCandidates(),
-    endpoints: () => companionEndpointCandidates(COMPANION_PORT, undefined, undefined, hostedUrl),
+    endpoints: () => companionEndpointCandidates(COMPANION_PORT, undefined, undefined, hostedUrl, undefined, extraUrls),
     connected: connectedDevices.open,
     e2eDescriptor: (deviceId) => e2e.descriptor(deviceId),
     e2ePaired: (context, deviceId) => e2e.paired(context, deviceId),
+    saveProviderKey: parentPort ? saveProviderKey(parentPort) : undefined,
   });
 const e2eOrigin = createE2EOrigin((req, res) => proxy(req, res), (req, socket, head) => proxy.upgrade(req, socket, head));
 const companion = createServer((req, res) => proxy(req, res, "lan"));
+paceUploads(companion);
 const directSockets = new Set<import("node:net").Socket>();
 companion.on("connection", (socket) => {
   if (!acceptsConnection(socket.localAddress, socket.remoteAddress)) return void socket.destroy();
@@ -190,6 +216,7 @@ companion.on("upgrade", (req, socket, head) =>
   isE2EUpgrade(req) ? handleDirectUpgrade(req, socket, head, e2e, e2eOrigin) : proxy.upgrade(req, socket, head, "lan"));
 // Large JSON replies go gzipped here: this is the only listener whose replies go up the home connection to Cloudflare.
 const managedOrigin = PRIVATE_ORIGIN ? createServer(gzipTunnelReplies((req, res) => proxy(req, res, "origin"))) : null;
+if (managedOrigin) paceUploads(managedOrigin);
 managedOrigin?.on("upgrade", (req, socket, head) => proxy.upgrade(req, socket, head, "origin"));
 
 function applyRelay(config: RelayConfig | null): void {
@@ -201,6 +228,7 @@ function applyRelay(config: RelayConfig | null): void {
   e2e.setRelay(config && e2e.enabled ? { hostId: config.hostId, nodes: config.nodes } : null);
   if (!config || !e2e.enabled) return;
   if (relay) return relay.setToken(config.token, config.nodes);
+  allowFarRelay();
   relay = new RelayClient({
     nodes: config.nodes,
     token: config.token,
@@ -259,6 +287,7 @@ const control = createControlServer({
   companionPort: COMPANION_PORT,
   secretPublicKey: () => SECRET_PUBLIC_KEY,
   hostedUrl: () => hostedUrl,
+  extraUrls: () => extraUrls,
   setHostedUrl: (next) => {
     hostedUrl = next;
   },

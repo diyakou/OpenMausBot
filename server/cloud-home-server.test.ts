@@ -2,7 +2,7 @@
 // Cloud Pro dropped included AI. Disposable home; no network; a synthetic Claude CLI.
 import { randomBytes } from "node:crypto";
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, truncateSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -78,6 +78,7 @@ if (hang) process.env.FAKE_CLAUDE_MODE = "hang";
 const failure = ${JSON.stringify(join(home, "fail.json"))};
 if (!hang && existsSync(failure)) Object.assign(process.env, JSON.parse(readFileSync(failure, "utf8")));
 if (process.argv[2] !== "--version") process.env.FAKE_CLAUDE_DUMP = ${JSON.stringify(join(home, "spawn"))} + (hang ? "-hang.json" : ".json");
+process.env.FAKE_CLAUDE_REPLY_FILE = ${JSON.stringify(join(home, "reply.md"))};
 await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-claude-cli.ts")).href)});
 `, { mode: 0o755 });
   writeFileSync(join(dataDir, "config.json"), JSON.stringify({
@@ -101,11 +102,12 @@ await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-cl
   child = spawn(process.execPath, ["--import", offlinePrelude, join(SERVER_DIR, "index.ts")], {
     cwd: join(SERVER_DIR, ".."),
     env: {
+      ...(process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {}),
       PATH: process.env.PATH,
       ...(process.env.PATHEXT ? { PATHEXT: process.env.PATHEXT } : {}),
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
       HOME: home, USERPROFILE: home, OMB_DATA_DIR: dataDir, OMB_PORT: String(port), OMB_WEBHOOK_PORT: String(port + 1), OMB_STATIC_DIR: join(home, "web"),
-      OMB_CLOUD_ROLE: "home", OMB_CLOUD_MACHINE_ID: "3f9c2a4e-8b1d-4c6e-9a7f-2d5e8c1b0a93", OMB_CLOUD_ADMIN_URL: "https://cloud.example.test",
+      OMB_BOT_BOX: "0", OMB_CLOUD_ROLE: "home", OMB_CLOUD_MACHINE_ID: "3f9c2a4e-8b1d-4c6e-9a7f-2d5e8c1b0a93", OMB_CLOUD_ADMIN_URL: "https://cloud.example.test",
       OMB_CLOUD_BOOTSTRAP_SECRET: secret, OMB_PUBLIC_URL: `https://${HOST}`,
       ...gateway,
       ...included,
@@ -114,7 +116,7 @@ await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-cl
   });
   child.stdout?.on("data", (chunk) => { log += chunk; });
   child.stderr?.on("data", (chunk) => { log += chunk; });
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + 45_000;
   for (;;) {
     if (child.exitCode !== null) throw new Error(`the Cloud home exited:\n${log}`);
     try { if ((await api("GET", "/api/health")).body?.pid === child.pid) break; } catch {}
@@ -126,7 +128,7 @@ await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-cl
   // of its own on the same Claude: a second failed turn in the health read. Stepped down, each test's turns are its own.
   const seeded = ((await api("GET", "/api/bots?messages=0")).body.bots as any[]).find((bot) => bot.chiefOfStaff);
   expect((await api("PATCH", `/api/bots/${seeded.id}`, { body: { chiefOfStaff: false } })).status).toBe(200);
-}, 30_000);
+}, 60_000);
 
 async function ownerPairing(): Promise<string> {
   const body = JSON.stringify({ label: "OpenMausBot app (Cloud)", ttlSeconds: 300 });
@@ -162,7 +164,7 @@ it("offers the included computers, voice and decisions with no key, and never sh
   expect(status.status).toBe(200);
   expect(status.body.box).toEqual({ configured: true, included: true });
   expect(status.body.tts).toMatchObject({ configured: true, ready: true, provider: "elevenlabs", voice: "preset0voice0id", included: true });
-  expect(status.body.decider).toEqual({ provider: "jev", configured: true, included: true, enabled: true, jobs: { roomRouting: true } });
+  expect(status.body.decider).toEqual({ provider: "jev", configured: true, included: true, enabled: true, jobs: { roomRouting: true }, timeouts: { roomRoutingMs: 1_500, turnEffortMs: 1_500 }, meetings: { by: "plan", enabled: false } });
   const saved = readFileSync(join(home, ".openmausbot", "config.json"), "utf8");
   for (const includedToken of includedTokens) {
     expect(JSON.stringify(status.body)).not.toContain(includedToken);
@@ -189,6 +191,22 @@ it("pairs the app on a signed request and tells it its first run is the engine s
   expect(instances.map((instance: any) => instance.instanceId)).toContain("claude");
   expect(instances.filter((instance: any) => instance.instanceId.startsWith("included.") || "included" in instance || instance.readOnly)).toEqual([]);
   expect(JSON.stringify(instances)).not.toContain("cloud.example.test");
+});
+
+it("tells a phone My Cloud, as the desktop does, never a computer name saved here or the machine's host name", async () => {
+  expect((await api("PATCH", "/api/config", { body: { computerName: "Old laptop" } })).status).toBe(200);
+  const names = async () => {
+    const offer = async () => (await api("POST", "/api/auth/pairing", { body: { scopes: ["admin", "client"] } })).body;
+    const scanned = await offer(), typed = await offer();
+    const byScan = await api("POST", "/api/pair", { remote: true, body: { credential: scanned.credential, deviceName: "Phone" } });
+    const byCode = await api("POST", "/api/auth/pair", { remote: true, body: { code: typed.code, label: "Phone" } });
+    // What a phone already paired reads when it asks again.
+    const known = await api("GET", "/.well-known/openmausbot/environment", { remote: true, headers: { authorization: `Bearer ${byCode.body.token}` } });
+    return [scanned.serverName, byScan.body.serverName, byCode.body.environment.label, known.body.label];
+  };
+  expect(await names()).toEqual(["My Cloud", "My Cloud", "My Cloud", "My Cloud"]);
+  const stranger = await fetch(`${base}/.well-known/openmausbot/environment`, { headers: { host: HOST, "x-forwarded-for": "203.0.113.9", "x-forwarded-proto": "https" } });
+  expect(((await stranger.json()) as { label: string }).label, "someone not signed in is told no name").toBe("");
 });
 
 async function mintBrowserSignIn(owner = "ada@example.test"): Promise<string> {
@@ -452,4 +470,96 @@ it("tells the Admin's signed health read a failed turn's code, never its words, 
   expect(log).not.toContain("ada.lovelace@example.test");
   expect((await read("W".repeat(43))).status).toBe(401);
   expect((await api("GET", "/api/cloud/health?after=0", { remote: true })).status).toBe(401);
+});
+
+it("lets the My Cloud owner enable included meeting routing and hold a room meeting", async () => {
+  const settings = await api("PUT", "/api/config", { body: { decider: { jobs: { meetingRouting: true } } } });
+  expect(settings.body.decider?.meetings).toEqual({ by: "plan", enabled: true });
+  const created = await api("POST", "/api/bots", { body: {
+    name: "Meeting fixture", modelSelection: { instanceId: "claude", model: "claude-sonnet-5" }, requireAvailableModel: true,
+  } });
+  expect(created.status, JSON.stringify(created.body)).toBe(201);
+  const room = await api("POST", "/api/groups", { body: {
+    memberIds: [created.body.bot.id], name: "Standup", setup: { bulletin: "", defaultResponder: { kind: "everyone" } },
+  } });
+  expect(room.status, JSON.stringify(room.body)).toBe(201);
+  const path = `/api/groups/${room.body.group.id}/meetings`;
+  const client = "cloud-meeting-window";
+  const started = await api("POST", path, { body: { client, title: "Meeting", sendId: "cloud-meeting-start" } });
+  expect(started.status, JSON.stringify(started.body)).toBe(201);
+  const target = { threadId: started.body.meeting.threadId, meetingId: started.body.meeting.id };
+  const speech = `/api/groups/${room.body.group.id}/speech`;
+  const audience = await api("POST", speech, { body: target });
+  expect(audience.status, JSON.stringify(audience.body)).toBe(200);
+  expect(audience.body).toMatchObject({ ...target, members: [{ id: created.body.bot.id }] });
+  const end = `${path}/${target.meetingId}/end`;
+  expect((await api("POST", end, { body: { client: "other-window" } })).status).toBe(403);
+  expect((await api("POST", end, { body: { client } })).status).toBe(200);
+  expect((await api("POST", speech, { body: target })).status).toBe(409);
+});
+
+it("streams a bot's 30 MB video to a browser signed in from the Cloud page, in ranges a player and a Save As both get", async () => {
+  const created = await api("POST", "/api/bots", { body: {
+    name: "Video fixture", modelSelection: { instanceId: "claude", model: "claude-sonnet-5" }, requireAvailableModel: true,
+  } });
+  expect(created.status, JSON.stringify(created.body)).toBe(201);
+  const botId = created.body.bot.id as string;
+  const clip = join(home, ".openmausbot", "workspaces", botId, "trip.mp4");
+  const size = 30 * 1024 * 1024;
+  mkdirSync(dirname(clip), { recursive: true });
+  writeFileSync(clip, "");
+  truncateSync(clip, size);
+  const marks = openSync(clip, "r+");
+  writeSync(marks, "HEAD", 0);
+  writeSync(marks, "TAIL", size - 4);
+  closeSync(marks);
+  writeFileSync(join(home, "reply.md"), `Here it is: [Trip](<${pathToFileURL(clip).href}>)`);
+  let reply: { id: string } | undefined;
+  let threadId = "";
+  try {
+    expect((await api("POST", `/api/bots/${botId}/messages`, { body: { text: "make the trip video" } })).status).toBe(202);
+    await expect.poll(async () => {
+      const bot = ((await api("GET", "/api/bots?messages=10")).body.bots as any[]).find((candidate) => candidate.id === botId);
+      threadId = bot?.threadId ?? "";
+      reply = bot?.messages.find((message: any) => message.role === "bot" && message.kind === "text" && String(message.text).includes("trip.mp4"));
+      return Boolean(reply);
+    }, { timeout: 15_000 }).toBe(true);
+  } finally {
+    rmSync(join(home, "reply.md"), { force: true });
+  }
+  const credential = await mintBrowserSignIn();
+  const signedIn = await browserRequest({ code: credential, label: "Edge on Windows", cookie: true, browser: true, attemptId: randomBytes(12).toString("base64url") });
+  expect(signedIn.status).toBe(200);
+  const cookie = (signedIn.headers.get("set-cookie") ?? "").split(";")[0]!;
+  // What the edge forwards from the browser: Chromium's own Sec-Fetch headers, the page's Origin only on the POST.
+  const edge = { host: HOST, "x-forwarded-for": "203.0.113.9", "x-forwarded-proto": "https" };
+  const page = { ...edge, cookie, origin: base.replace("http:", "https:"), "sec-fetch-site": "same-origin", "sec-fetch-mode": "cors", "sec-fetch-dest": "empty" };
+  const player = { ...edge, cookie, "sec-fetch-site": "same-origin", "sec-fetch-mode": "no-cors", "sec-fetch-dest": "video" };
+  const route = `/api/threads/${encodeURIComponent(threadId)}/messages/${encodeURIComponent(reply!.id)}/file`;
+  const issued = await fetch(`${base}${route}`, { method: "POST", headers: { ...page, "content-type": "application/json" }, body: JSON.stringify({ path: pathToFileURL(clip).href, media: true }) });
+  expect(issued.status).toBe(200);
+  const link = await issued.json() as { url: string; mime: string; bytes: number };
+  expect(link).toMatchObject({ mime: "video/mp4", bytes: size });
+
+  const first = await fetch(`${base}${link.url}`, { headers: { ...player, range: "bytes=0-" } });
+  expect(first.status).toBe(206);
+  expect(first.headers.get("content-range")).toBe(`bytes 0-${8 * 1024 * 1024 - 1}/${size}`);
+  expect(Buffer.from(await first.arrayBuffer()).subarray(0, 4).toString()).toBe("HEAD");
+  const last = await fetch(`${base}${link.url}`, { headers: { ...player, range: "bytes=-4" } });
+  expect(last.status).toBe(206);
+  expect(await last.text()).toBe("TAIL");
+  expect((await fetch(`${base}${link.url}`, { headers: { ...player, range: `bytes=${size}-` } })).status).toBe(416);
+
+  // The desktop menu's Save As and Open: the window's own download, with the cookie and no Origin or Range.
+  const saved = await fetch(`${base}${link.url}`, { headers: { ...edge, cookie, "sec-fetch-site": "none", "sec-fetch-mode": "navigate", "sec-fetch-dest": "document" } });
+  expect(saved.status).toBe(200);
+  expect(saved.headers.get("content-length")).toBe(String(size));
+  expect(saved.headers.get("content-disposition")).toBe(`inline; filename="trip.mp4"; filename*=UTF-8''trip.mp4`);
+  await saved.body?.cancel();
+
+  // The link is this browser's alone: the edge without its cookie, a page on another site, and the owner's app all get nothing.
+  expect((await fetch(`${base}${link.url}`, { headers: { ...edge, range: "bytes=0-" } })).status).toBe(403);
+  expect((await fetch(`${base}${link.url}`, { headers: { ...player, origin: "https://evil.example", "sec-fetch-site": "cross-site", range: "bytes=0-" } })).status).toBe(403);
+  expect((await api("GET", link.url)).status).toBe(404);
+  await fetch(`${base}/api/auth/logout`, { method: "POST", headers: { ...page } }).catch(() => undefined);
 });

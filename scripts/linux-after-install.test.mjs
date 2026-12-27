@@ -11,17 +11,22 @@ const removeHook = path.join(root, "build", "linux-after-remove.sh");
 const browserPolicy = path.join(root, "build", "linux-openmausbot-browser.apparmor");
 const temporaryDirectories = [];
 
-function fixture() {
+function fixture(arch = "x64") {
   const appRoot = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "omb-deb-upgrade-"));
   temporaryDirectories.push(appRoot);
   const resources = path.join(appRoot, "resources");
   const cuaRoot = path.join(resources, "cua-linux-x64");
-  fs.mkdirSync(cuaRoot, { recursive: true, mode: 0o775 });
-  for (const directory of [appRoot, resources, cuaRoot]) fs.chmodSync(directory, 0o775);
-  for (const executable of ["cua-driver", "cua-cursor-theme"]) {
-    fs.writeFileSync(path.join(cuaRoot, executable), "fixture", { mode: 0o664 });
-    fs.chmodSync(path.join(cuaRoot, executable), 0o664);
+  if (arch === "x64") {
+    fs.mkdirSync(cuaRoot, { recursive: true, mode: 0o775 });
+    fs.chmodSync(cuaRoot, 0o775);
+    for (const executable of ["cua-driver", "cua-cursor-theme"]) {
+      fs.writeFileSync(path.join(cuaRoot, executable), "fixture", { mode: 0o664 });
+      fs.chmodSync(path.join(cuaRoot, executable), 0o664);
+    }
   }
+  const binary = Buffer.alloc(20);
+  binary.writeUInt16LE(arch === "arm64" ? 183 : 62, 18);
+  fs.writeFileSync(path.join(appRoot, "openmausbot"), binary);
   const chromiumSandbox = path.join(appRoot, "chrome-sandbox");
   fs.writeFileSync(chromiumSandbox, "fixture", { mode: 0o664 });
   fs.chmodSync(chromiumSandbox, 0o664);
@@ -32,6 +37,7 @@ function fixture() {
   fs.writeFileSync(path.join(browserRoot, "agent-browser"), "fixture", { mode: 0o664 });
   fs.writeFileSync(path.join(chromeRoot, "chrome-headless-shell"), "fixture", { mode: 0o664 });
   fs.writeFileSync(path.join(chromeRoot, "chrome_crashpad_handler"), "fixture", { mode: 0o775 });
+  fs.chmodSync(path.join(chromeRoot, "chrome_crashpad_handler"), 0o775);
   fs.writeFileSync(path.join(chromeRoot, "icudtl.dat"), "fixture", { mode: 0o664 });
   fs.copyFileSync(browserPolicy, path.join(resources, "openmausbot-browser.apparmor"));
   const systemRoot = path.join(appRoot, "test-system");
@@ -39,6 +45,7 @@ function fixture() {
   // Model the primary target host: Ubuntu 24.04 with the AppArmor 4 ABI.
   fs.mkdirSync(path.join(apparmorDir, "abi"), { recursive: true });
   fs.writeFileSync(path.join(apparmorDir, "abi", "4.0"), "fixture\n");
+  for (const directory of [appRoot, resources]) fs.chmodSync(directory, 0o775);
   fs.chmodSync(apparmorDir, 0o755);
   const parser = path.join(systemRoot, "apparmor_parser");
   fs.writeFileSync(parser, '#!/bin/sh\nprintf "profile operation: %s %s\\n" "$1" "$2"\n', { mode: 0o755 });
@@ -82,6 +89,18 @@ describe("Linux DEB sandbox policy", () => {
       const result = spawnSync("/bin/sh", ["-n", script], { encoding: "utf8" });
       expect(result.status, result.stderr).toBe(0);
     }
+  });
+});
+
+describe.skipIf(process.platform !== "linux")("Linux arm64 install hook", () => {
+  it("installs without CUA while retaining Chromium and AppArmor setup", () => {
+    const { appRoot, chromiumSandbox, browserRoot, apparmorDir } = fixture("arm64");
+    const result = runHook(appRoot);
+    expect(result.status, result.stderr).toBe(0);
+    expect(fs.existsSync(path.join(appRoot, "resources", "cua-linux-x64"))).toBe(false);
+    expect(fs.lstatSync(chromiumSandbox).mode & 0o7777).toBe(0o4755);
+    expect(fs.lstatSync(path.join(browserRoot, "agent-browser")).mode & 0o777).toBe(0o755);
+    expect(fs.existsSync(path.join(apparmorDir, "openmausbot-browser"))).toBe(true);
   });
 });
 
@@ -317,6 +336,22 @@ describe.skipIf(process.platform !== "linux")("Linux DEB upgrade hook", () => {
     const profile = path.join(apparmorDir, "openmausbot-browser");
     const removed = runRemoveHook(appRoot, "0.1.149-1");
     expect(removed.status, removed.stderr).toBe(0);
+    expect(fs.existsSync(profile)).toBe(false);
+  });
+
+  it("keeps the profile through an rpm upgrade and removes it when rpm erases the package", () => {
+    const { appRoot, apparmorDir } = fixture();
+    expect(runHook(appRoot).status).toBe(0);
+    const profile = path.join(apparmorDir, "openmausbot-browser");
+    for (const remaining of ["1", "2", "100"]) {
+      const upgraded = runRemoveHook(appRoot, remaining);
+      expect(upgraded.status, upgraded.stderr).toBe(0);
+      expect(upgraded.stdout).not.toContain("profile operation");
+      expect(fs.existsSync(profile)).toBe(true);
+    }
+    const erased = runRemoveHook(appRoot, "0");
+    expect(erased.status, erased.stderr).toBe(0);
+    expect(erased.stdout).toContain(`profile operation: -R ${profile}`);
     expect(fs.existsSync(profile)).toBe(false);
   });
 

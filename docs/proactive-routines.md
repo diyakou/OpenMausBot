@@ -66,9 +66,26 @@ there is no brief at all. Its row says
 1. **Checks before the model.** A routine can name `checks`: `calendar` (the
    next 36 hours), `mail` (new inbox mail since the cursor) and `runs` (other
    routines' finished runs). They are plain code over one connected-apps
-   session per tick, as the default account of each app, and only for apps the
-   bot's own app switches let it read. Nothing new starts no turn and leaves no
-   run, only "checked at". Reminders, clashes and Your day need no AI. Email
+   session per tick, as one account of each app, and only for apps the bot's own
+   app switches let it read. Which account: the routine's own choice
+   (`accounts`, set per app in Edit automation where the bot may use more than
+   one active account) while it is active here and inside the bot's account
+   limit; else the one these checks read last, while it is still there; else
+   the newest one the bot may use, which is then kept. A chosen account that is
+   here but signed out, or outside the bot's limit, is never swapped for
+   another: the check shows "Reconnect it in Connected apps". A choice naming
+   no account here (it came with a move or a restore) counts as none, and moves
+   and team backups leave `accounts` out. The person's own address is read
+   again whenever the Gmail account in use changes. Where an app has another
+   account, the run is told the account id to name, and OpenMausBot refuses its
+   calls to that app that name none or another (its id or its alias); the
+   brief reads back from the same accounts. Only the apps the routine's checks
+   read are held to an account. Workbench and proxy calls are not checked for
+   an account: they need an unrestricted approval anyway. Nothing new starts no turn and leaves no
+   run, only "checked at"; a Run now with nothing new completes with a line
+   naming what it checked and, for a brief watch, that its findings go to the
+   brief (when work was held back because the engine cannot fence the run, it
+   keeps the plain "Nothing new" line). Reminders, clashes and Your day need no AI. Email
    triage and meeting prep go to **one** batched run, each item in a records
    block. The cursor moves only once that run's answer is kept, and items are
    deduplicated by id. A failed or misshapen read is never "nothing new": it
@@ -104,8 +121,9 @@ there is no brief at all. Its row says
    mail it is) and Clef decides important, needs a reply, or skip, hearing the
    senders the person recently dismissed. Only important and needs-a-reply
    mail becomes rows; the why is built in plain code from what was read. The
-   helper models can't act, so no fence is needed. If they fail, the mail
-   waits for the next check. A full AI turn runs only for meeting prep, or when
+   helper models can't act, so no fence is needed. An email whose decision
+   fails waits for the next check, or goes to the AI run on Claude; the emails
+   they did sort are kept. A full AI turn runs only for meeting prep, or when
    the person presses Draft a reply. Without any helper model, the AI run sorts
    mail as above, on Claude only.
 4. **Deliver to the brief** (`deliver: "brief"`): results become brief rows,
@@ -123,6 +141,14 @@ there is no brief at all. Its row says
   never fails for being busy.
 - **Throttle.** At most 24 AI runs in any 24 hours; then items wait.
 - **Boot.** The first checks wait two minutes after start.
+- **Connected apps.** A check reads the list of connected apps once and keeps to
+  the accounts it found. While no app the routine may read is connected, only
+  about one check an hour reads the list, so an app connected on another device
+  or on Composio's own site is noticed within about an hour, or when a sleeping
+  Cloud next wakes. The next check always reads it while an app is being
+  connected here, after one is removed or drops off the list, once the routine
+  or its bot may read another app, after a read that failed and after a Cloud's
+  sleep; **Run now** always does.
 - **Wake.** Only the checks' next on-time job (a reminder, a prep) keeps the
   desktop awake or wakes a sleeping Cloud. Plain mail checks run whenever the
   machine is awake anyway.
@@ -165,7 +191,8 @@ there is no brief at all. Its row says
 
 ## Not in v1
 
-- More than one account per app.
+- Reading more than one account of an app in one routine: each routine reads
+  one account per app.
 - Phone push when the app is closed (there is no caller of the push relay yet).
 - Quiet hours.
 - A sweep of old run conversations.

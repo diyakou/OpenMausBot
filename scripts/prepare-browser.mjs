@@ -17,20 +17,33 @@ export const BROWSER_LICENSE_FILES = [
 ];
 const sourceRoot = fileURLToPath(new URL("../", import.meta.url));
 
-export function targetsForPreparation({ current = false, target, platform = process.platform, arch = process.arch } = {}) {
-  const targets = target ? [target] : current || platform !== "darwin" ? [`${platform}-${arch}`] : ["darwin-arm64", "darwin-x64"];
+export function packageLinuxArch(platform = process.platform, arch = process.arch, env = process.env) {
+  const target = env.OMB_PACKAGE_LINUX_ARCH;
+  if (!target) return arch;
+  if (platform !== "linux" || !["x64", "arm64"].includes(target)) {
+    throw new Error("OMB_PACKAGE_LINUX_ARCH must be x64 or arm64 on Linux");
+  }
+  if (target !== arch) {
+    throw new Error(`Linux ${target} packaging must run on a native ${target} host: browser, Electron and native modules need architecture-specific artifacts`);
+  }
+  return target;
+}
+
+export function targetsForPreparation({ current = false, target, platform = process.platform, arch = process.arch, env = process.env } = {}) {
+  const packageTarget = packageLinuxArch(platform, arch, env);
+  const targets = target ? [target] : current || platform !== "darwin" ? [`${platform}-${packageTarget}`] : ["darwin-arm64", "darwin-x64"];
   for (const value of targets) browserBundleSpec(value);
   return targets;
 }
 
-export function parsePrepareBrowserArgs(args = [], { platform = process.platform, arch = process.arch } = {}) {
+export function parsePrepareBrowserArgs(args = [], { platform = process.platform, arch = process.arch, env = process.env } = {}) {
   const options = { current: false };
   for (let index = 0; index < args.length; index += 1) {
     if (args[index] === "--current" && !options.current && !options.target) options.current = true;
     else if (args[index] === "--target" && !options.target && !options.current && args[index + 1]) options.target = args[++index];
     else throw new Error("Usage: node scripts/prepare-browser.mjs [--current | --target PLATFORM-ARCH]");
   }
-  targetsForPreparation({ ...options, platform, arch });
+  targetsForPreparation({ ...options, platform, arch, env });
   return options;
 }
 
@@ -150,9 +163,46 @@ export function browserExtractionCommand(archive, directory, { platform = proces
     : { file: "unzip", args: ["-q", archive, "-d", directory] };
 }
 
-function extract(archive, directory) {
-  const command = browserExtractionCommand(archive, directory);
-  const result = spawnSync(command.file, command.args, {
+/** Why an archive member may not be extracted into the bundle folder, or null when it may. A member that is absolute
+ * or climbs out writes outside the stage whatever the archive's own pin says. */
+export function archiveMemberRefusal(name) {
+  if (!name) return "an empty name";
+  for (const character of name) {
+    const point = character.codePointAt(0);
+    if (point < 0x20 || point === 0x7f) return "control characters";
+  }
+  if (name.includes("\\")) return "a backslash";
+  if (name.startsWith("/") || /^[A-Za-z]:/.test(name)) return "an absolute path";
+  if (name.split("/").some((part) => part === "..")) return "a parent folder";
+  return null;
+}
+
+/** The listing half of extraction: names only, from the same tool that extracts. */
+export function archiveListingCommand(archive, { platform = process.platform, systemRoot = process.env.SystemRoot ?? "C:\\Windows" } = {}) {
+  return platform === "win32"
+    ? { file: win32.join(systemRoot, "System32", "tar.exe"), args: ["-tf", archive] }
+    : { file: "unzip", args: ["-Z1", archive] };
+}
+
+/** Reads the archive's member names before anything is written and refuses the whole archive on the first name that
+ * would leave the destination. */
+export function checkArchiveMembers(archive, { platform = process.platform, systemRoot = process.env.SystemRoot ?? "C:\\Windows", run = spawnSync } = {}) {
+  const command = archiveListingCommand(archive, { platform, systemRoot });
+  const result = run(command.file, command.args, { encoding: "utf8", windowsHide: true, timeout: 120_000 });
+  if (result.error || result.status !== 0) throw new Error(`Browser archive listing failed: ${result.error?.message ?? result.stderr ?? result.status}`);
+  for (const name of String(result.stdout ?? "").split(/\r?\n/)) {
+    if (!name) continue;
+    const refusal = archiveMemberRefusal(name);
+    if (refusal) throw new Error(`Browser archive member uses ${refusal}: ${name}`);
+  }
+}
+
+/** Lists the archive's members and extracts it, in that order: a member that would leave `directory` stops the run
+ * before anything is written. */
+export function extractCheckedArchive(archive, directory, { platform = process.platform, systemRoot = process.env.SystemRoot ?? "C:\\Windows", run = spawnSync } = {}) {
+  checkArchiveMembers(archive, { platform, systemRoot, run });
+  const command = browserExtractionCommand(archive, directory, { platform, systemRoot });
+  const result = run(command.file, command.args, {
     encoding: "utf8", windowsHide: true, timeout: 120_000,
   });
   if (result.error || result.status !== 0) throw new Error(`Browser archive extraction failed: ${result.error?.message ?? result.stderr ?? result.status}`);
@@ -172,7 +222,7 @@ export async function stageBrowserTarget(root, target, { cacheDirectory = proces
     writeFileSync(paths.engine, engine, { mode: 0o755 });
     const archive = join(scratch, spec.chrome.asset);
     writeFileSync(archive, chrome);
-    extract(archive, join(stage, "chrome"));
+    extractCheckedArchive(archive, join(stage, "chrome"));
     if (process.platform !== "win32") {
       chmodSync(paths.engine, 0o755);
       chmodSync(paths.chrome, 0o755);

@@ -5,6 +5,8 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 
+import { loginPlace } from "../../shared/logins.ts";
+import { fillLogin } from "../login-fill.ts";
 import { removeTempDir } from "../testing/cleanup.ts";
 import { hostTimeout } from "../testing/host-timeout.ts";
 import { FixtureServer } from "./cdp/testing/fixtures.ts";
@@ -82,6 +84,28 @@ suite("the bots' browser service on real Chrome", () => {
     expect(real.text(await real.call(target, "agent_browser_click", { selector: "#same" }))).toContain(`The page is now ${url}`);
     expect(Date.now() - started).toBeLessThan(5_000);
   }, hostTimeout(120_000));
+
+  it("blocks room previews after fill_login and a failed clear on another active tab", async () => {
+    const target = bot();
+    const url = page("/room-login", `<form><input autocomplete="username"><input id="pw" type="password" autocomplete="current-password"></form>
+      <script>
+        const box = document.getElementById("pw");
+        box.addEventListener("change", () => { if (!box.value) box.value = "restored"; });
+      </script>`);
+    await real.call(target, "agent_browser_open", { url });
+    const login = { ...loginPlace("127.0.0.1"), id: "room", username: "fixture", source: "settings" as const, secrets: async () => ({ password: "fixture-only", totp: null }) };
+    const result = await real.service.withSecretInput(target, () => fillLogin({
+      submit: false, candidates: async () => [login], available: async () => [],
+    }, { ...real.service.loginDeps(target), remember: () => {} }));
+    expect(result.ok).toBe(true);
+    expect(result.filled).toContain("password");
+    await expect(real.service.previewFrame(target.session, "room")).rejects.toThrow("A filled secret");
+    await real.call(target, "agent_browser_tabs", { action: "new", url: page("/other-room-tab", "<p>Other</p>") });
+    expect((await status(target)).url).toContain("/other-room-tab");
+    await expect(result.held!.clear!()).rejects.toThrow("Could not clear");
+    await expect(real.service.previewFrame(target.session, "room")).rejects.toThrow("A filled secret");
+    await real.service.close(target.session);
+  }, hostTimeout(90_000));
 
   it("keeps a bot's sign-in when its browser closes and starts again", async () => {
     const target = bot();
@@ -190,7 +214,7 @@ suite("the bots' browser service on real Chrome", () => {
     await viewer.close();
   }, hostTimeout(90_000));
 
-  it("refuses every bot call while a person holds the browser, and takes them again after hand-back", async () => {
+  it("lets the bot only read while a person holds the browser, and act again after hand-back", async () => {
     const target = bot();
     await real.call(target, "agent_browser_open", { url: page("/held", "<p>held</p>") });
     const viewer = await real.service.attachViewer(target, { owner: "local-owner", canOperate: true, maxWidth: 1280, maxHeight: 800 }, (output) => {
@@ -198,8 +222,9 @@ suite("the bots' browser service on real Chrome", () => {
     });
     await viewer.input({ type: "takeControl" });
     expect(real.service.heldBy(target.session)).not.toBeNull();
-    for (const name of ["agent_browser_status", "agent_browser_snapshot", "agent_browser_eval"]) {
-      await expect(real.call(target, name, name === "agent_browser_eval" ? { expression: "1" } : {})).rejects.toThrow(BROWSER_CONTROL_REFUSAL);
+    for (const name of ["agent_browser_status", "agent_browser_snapshot", "agent_browser_screenshot"]) expect((await real.call(target, name)).isError, name).toBeUndefined();
+    for (const name of ["agent_browser_eval", "agent_browser_navigate"]) {
+      await expect(real.call(target, name, name === "agent_browser_eval" ? { expression: "1" } : { action: "reload" })).rejects.toThrow(BROWSER_CONTROL_REFUSAL);
     }
     await viewer.input({ type: "releaseControl" });
     expect(real.service.heldBy(target.session)).toBeNull();
@@ -225,7 +250,9 @@ suite("the bots' browser service on real Chrome", () => {
     await real.call(target, "agent_browser_open", { url: page("/idle", "<p>idle</p>") });
     await new Promise((resolve) => setTimeout(resolve, 20));
     expect(await real.service.closeIdle(1)).toContain(target.key);
-    expect(real.text(await real.call(target, "agent_browser_status"))).toContain("Your browser sat unused and was closed to free memory");
+    const reopened = real.text(await real.call(target, "agent_browser_status"));
+    expect(reopened).toContain("Your browser sat unused and was closed");
+    expect(reopened).not.toContain("to free memory");
   }, hostTimeout(90_000));
 });
 

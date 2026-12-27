@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { afterAll, beforeAll, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, expect, it, vi } from "vitest";
 import { createComputerSharing } from "../electron/computer-sharing.mjs";
 import { cloudPairingSignature } from "./cloud-home.ts";
 import { WATCHER_OPTIONS_CARD_BOT_ID } from "../shared/options-card.ts";
@@ -16,7 +16,14 @@ import { hostTimeout } from "./testing/host-timeout.ts";
 import { markLeftBehind } from "./testing/cloud-left-behind.ts";
 import { freePortBlock } from "./testing/ports.ts";
 
+// The desktop's side runs in this process: it calls My Cloud again half a second after a failed call, not five.
+vi.mock("node:timers/promises", async (load) => {
+  const real = await load<typeof import("node:timers/promises")>();
+  return { ...real, setTimeout: ((ms, ...rest) => real.setTimeout(ms === 5_000 ? 500 : ms, ...rest)) as typeof real.setTimeout };
+});
+
 const SERVER_DIR = dirname(fileURLToPath(import.meta.url));
+const compileCache = process.env.NODE_COMPILE_CACHE ? { NODE_COMPILE_CACHE: process.env.NODE_COMPILE_CACHE } : {};
 const HOST = "omb-t-0123456789ab.fly.dev";
 const secret = randomBytes(32).toString("base64url");
 let home = "";
@@ -63,33 +70,39 @@ async function leftBehind(of: { threadIds?: string[]; routineIds?: string[] }) {
 }
 
 type Turn = { argv: string[]; cwd: string; systemPrompt?: string; mcpConfig: { mcpServers: { agents: { command: string; args: string[]; env: Record<string, string> } } } };
-/** The latest turn `agentsFor` found. */
+/** The latest turn `agentsFor` found, and the dump it was in. */
 let turn: Turn;
+let turnDump = "";
+/** Ends the held turn that dumped itself there, as a model's last reply would. */
+const finish = (dump: string) => writeFileSync(join(turnDumps(), dump.replace(/\.json$/u, ".finish")), "");
 const turnDumps = () => join(home, "turns");
 const readTurns = () => new Map(readdirSync(turnDumps()).filter((name) => name.endsWith(".json")).flatMap((name) => {
   try { return [[name, readFileSync(join(turnDumps(), name), "utf8")] as const]; } catch { return []; }
 }));
 
-/** Each engine process dumps its own turn, so the turns a restart resumes never take the place of this one. */
-async function agentsFor(start: () => Promise<void>, botId: string, threadId?: string) {
+/** Each engine process dumps its own turn, so the turns a restart resumes never take the place of this one. `threadId`
+ * may be found only once `start` is done (a routine's run, whose conversation the scheduler makes): the wait for the
+ * turn then starts from there. */
+async function agentsFor(start: () => Promise<void>, botId: string, threadId?: string | (() => Promise<string>)) {
   const before = readTurns();
   await start();
+  if (typeof threadId === "function") threadId = await threadId();
   await expect.poll(() => {
     for (const [name, text] of readTurns()) {
       if (before.get(name) === text) continue;
       let found: Turn;
       try { found = JSON.parse(text) as Turn; } catch { continue; }
       const env = found.mcpConfig?.mcpServers?.agents?.env;
-      if (env?.OMB_BOT_ID === botId && (!threadId || env.OMB_THREAD_ID === threadId)) { turn = found; return true; }
+      if (env?.OMB_BOT_ID === botId && (!threadId || env.OMB_THREAD_ID === threadId)) { turn = found; turnDump = name; return true; }
     }
     return false;
   }, { timeout: 15_000 }).toBe(true);
   return turn.mcpConfig.mcpServers.agents;
 }
 
-async function proxyFor(start: () => Promise<void>, botId: string, threadId?: string) {
+async function proxyFor(start: () => Promise<void>, botId: string, threadId?: Parameters<typeof agentsFor>[2]) {
   const agents = await agentsFor(start, botId, threadId);
-  const proxy = spawn(agents.command, agents.args, { env: { PATH: process.env.PATH, HOME: home, ...agents.env }, stdio: ["pipe", "pipe", "pipe"] });
+  const proxy = spawn(agents.command, agents.args, { env: { PATH: process.env.PATH, HOME: home, ...compileCache, ...agents.env }, stdio: ["pipe", "pipe", "pipe"] });
   proxies.push(proxy);
   const replies = new Map<number, (value: any) => void>();
   createInterface({ input: proxy.stdout! }).on("line", line => { const msg = JSON.parse(line); replies.get(msg.id)?.(msg.result); replies.delete(msg.id); });
@@ -122,7 +135,8 @@ beforeAll(async () => {
 if (process.argv[2] === "auth") { console.log(JSON.stringify({ loggedIn: true, email: "person@example.test" })); process.exit(0); }
 process.env.FAKE_CLAUDE_VERSION = "2.1.284";
 // One-shot runs (a new chat's title) dump elsewhere, so they never take the place of the turn a test is waiting for.
-if (process.argv[2] !== "--version") { process.env.FAKE_CLAUDE_DUMP = ${JSON.stringify(join(home, "turns"))} + "/" + process.pid + ".json"; process.env.FAKE_CLAUDE_TEXT_DUMP = ${JSON.stringify(join(home, "one-shot.json"))}; process.env.FAKE_CLAUDE_MODE = "hang"; }
+// A held turn ends well once its own finish file exists (finish()).
+if (process.argv[2] !== "--version") { process.env.FAKE_CLAUDE_DUMP = ${JSON.stringify(join(home, "turns"))} + "/" + process.pid + ".json"; process.env.FAKE_CLAUDE_TEXT_DUMP = ${JSON.stringify(join(home, "one-shot.json"))}; process.env.FAKE_CLAUDE_MODE = "hang"; process.env.FAKE_CLAUDE_FINISH_GATE = ${JSON.stringify(join(home, "turns"))} + "/" + process.pid + ".finish"; }
 await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-claude-cli.ts")).href)});
 `, { mode: 0o755 });
   // No `features` block: the maintainer flag is off, as on every Cloud home.
@@ -131,7 +145,7 @@ await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-cl
     claude: { driver: "claudeAgent", displayName: "Claude", config: { cli } },
     // A model that uses the Mac, asks a question, and uses it again once the
     // card is answered (fake-acp-cli.ts "lend-question").
-    grok: { driver: "grokAgent", environment: { FAKE_ACP_MODE: "lend-question" }, config: { cli: join(SERVER_DIR, "testing", "fake-acp-cli.ts"), fullAuto: false } },
+    grok: { driver: "customAcp", environment: { FAKE_ACP_MODELS: "fake-model", FAKE_ACP_MODE: "lend-question" }, config: { cli: join(SERVER_DIR, "testing", "fake-acp-cli.ts"), fullAuto: false } },
   } }));
   chmodSync(join(SERVER_DIR, "testing", "fake-acp-cli.ts"), 0o755);
   // A Cloud home starts a new engine only while the machine has room for it, holding each new turn's share for 90 s, and
@@ -144,18 +158,29 @@ await import(${JSON.stringify(pathToFileURL(join(SERVER_DIR, "testing", "fake-cl
   owner = await adminPairing();
 }, hostTimeout(30_000));
 
+// A test whose restart failed leaves no server behind it; the tests after it get one of their own.
+beforeEach(async () => {
+  if (child.exitCode !== null || child.signalCode !== null) await boot();
+});
+
 let port = 0;
 async function boot() {
+  log = "";
   const dataDir = join(home, ".openmausbot");
+  // A server ended outright, as every one is on Windows, leaves its lease on the folder. The next one refuses to start
+  // where a busy machine cannot tell it in time that the owner is gone.
+  rmSync(join(dataDir, "openmausbot-server.lease"), { force: true });
   const offlinePrelude = `data:text/javascript,${encodeURIComponent('const real = globalThis.fetch; globalThis.fetch = async (url, init) => String(url).startsWith("http://127.0.0.1:") ? real(url, init) : new Response("offline fixture", { status: 503 });')}`;
   // The memory gate's seam (testing/memory-gate-hooks.mjs): this machine's memory is host-memory.json's, on every OS.
   const memoryGate = pathToFileURL(join(SERVER_DIR, "testing", "memory-gate-hooks.mjs")).href;
-  child = spawn(process.execPath, ["--import", offlinePrelude, "--import", memoryGate, join(SERVER_DIR, "index.ts")], {
+  const routineClock = pathToFileURL(join(SERVER_DIR, "testing", "routine-clock-hooks.mjs")).href;
+  child = spawn(process.execPath, ["--import", offlinePrelude, "--import", memoryGate, "--import", routineClock, join(SERVER_DIR, "index.ts")], {
     cwd: join(SERVER_DIR, ".."),
     env: {
+      ...compileCache,
       PATH: process.env.PATH, ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
       // The seam takes only a fixture whose home is its data folder.
-      HOME: dataDir, USERPROFILE: dataDir, OMB_DATA_DIR: dataDir, OMB_TEST_MEMORY_GATE: "1", OMB_PORT: String(port), OMB_WEBHOOK_PORT: String(port + 1),
+      HOME: dataDir, USERPROFILE: dataDir, OMB_DATA_DIR: dataDir, OMB_TEST_MEMORY_GATE: "1", OMB_TEST_ROUTINE_CLOCK: "1", OMB_PORT: String(port), OMB_WEBHOOK_PORT: String(port + 1),
       OMB_CLOUD_ROLE: "home", OMB_CLOUD_MACHINE_ID: "3f9c2a4e-8b1d-4c6e-9a7f-2d5e8c1b0a93", OMB_CLOUD_ADMIN_URL: "https://cloud.example.test",
       OMB_CLOUD_BOOTSTRAP_SECRET: secret, OMB_PUBLIC_URL: `https://${HOST}`,
     },
@@ -163,11 +188,14 @@ async function boot() {
   });
   child.stdout?.on("data", (chunk) => { log += chunk; });
   child.stderr?.on("data", (chunk) => { log += chunk; });
-  const deadline = Date.now() + 20_000;
+  const deadline = Date.now() + hostTimeout(20_000);
   for (;;) {
     if (child.exitCode !== null) throw new Error(`the Cloud home exited:\n${log}`);
     try { if ((await fetch(`${base}/api/health`)).ok) break; } catch {}
-    if (Date.now() > deadline) throw new Error(`the Cloud home did not start:\n${log}`);
+    if (Date.now() > deadline) {
+      await waitForExit(child, { signal: "SIGKILL" });
+      throw new Error(`the Cloud home did not start:\n${log}`);
+    }
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
@@ -190,7 +218,7 @@ it("the person's Mac, lent by itself through the real connector, is usable by th
   const routineFor = async (botName: string, prompt = "Read plan.md from my Mac.") => {
     const botId = (await newBot(botName)).id as string;
     const created = await api("POST", "/api/routines", { token: owner, body: {
-      name: botName, prompt, botId, enabled: false,
+      name: botName, prompt, botId, enabled: false, sameConversation: false,
       schedule: { type: "interval", everyMinutes: 60, anchorAt: Date.now() + 3_600_000 },
     } });
     expect(created.status, JSON.stringify(created.body)).toBe(201);
@@ -326,7 +354,7 @@ it("the person's Mac, lent by itself through the real connector, is usable by th
     method: "POST", headers: { authorization: `Bearer ${apiOn.body.key}`, "content-type": "application/json" }, body: JSON.stringify({ message: apiMessage, wait: 0 }),
   });
   expect(apiAnswered.status).toBe(202);
-  let apiTurn: { argv: string[]; mcpConfig: { mcpServers: Record<string, unknown> } } | undefined;
+  let apiTurn: { argv: string[]; mcpConfig: { mcpServers: Record<string, unknown> } | null; sdkMcpServers: string[] } | undefined;
   await expect.poll(() => {
     for (const name of readdirSync(join(home, "turns"))) {
       try {
@@ -337,7 +365,9 @@ it("the person's Mac, lent by itself through the real connector, is usable by th
     return false;
   }, { timeout: 15_000 }).toBe(true);
   expect(apiTurn!.argv).toContain("--restricted");
-  expect(Object.keys(apiTurn!.mcpConfig.mcpServers)).toEqual(["ogb"]);
+  // Only the question tool, served in the server's own process; no MCP server is launched.
+  expect(Object.keys(apiTurn!.mcpConfig?.mcpServers ?? {})).toEqual([]);
+  expect(apiTurn!.sdkMcpServers).toEqual(["ogb"]);
   expect((await api("POST", `/api/bots/${apiBot.id}/interrupt`, { token: owner, body: { threadId: (await apiAnswered.json() as { thread: string }).thread } })).status).toBe(200);
   const router = await newAcpBot("Router bot");
   const routerHook = await newHook(router.id);
@@ -600,12 +630,21 @@ it("paused, the PC still hears a bot that needs it: one card in the chat, the ap
   const pcHome = realpathSync(mkdtempSync(join(tmpdir(), "omb-asks-home-")));
   rmSync(join(home, "desktop-profile"), { recursive: true, force: true });
   const prompts: string[] = [];
+  let pausedReported = false;
   connector = createComputerSharing({
     file: join(home, "desktop-profile", "computer-sharing.json"), environments: () => [env], myCloud: () => env, ownClouds: () => [env], cuaConnection: async () => null, enabled: async () => false,
     cloud: () => ({ status: "connected", accountId: "acct_fixture", origin: base }), home: pcHome,
     screen: () => ({ ready: true, lent: true, reason: null, fix: null }),
     prompt: async (_env: unknown, ask: { id: string }) => { prompts.push(ask.id); return null; },
-    fetch: (url: string, init: RequestInit) => fetch(url, { ...init, headers: { ...init.headers as Record<string, string>, authorization: `Bearer ${owner}`, host: HOST, "x-forwarded-for": "203.0.113.9", "x-forwarded-proto": "https", origin: `https://${HOST}` } }),
+    fetch: async (url: string, init: RequestInit) => {
+      const report = url.endsWith("/api/shared-computers/asks") && typeof init.body === "string" ? JSON.parse(init.body) : null;
+      // Until the pause is taken in, the app says it has heard nothing: the server answers that at once, any other report
+      // after 20 s without news.
+      const body = report?.paused === true && !pausedReported ? JSON.stringify({ ...report, heard: -1 }) : init.body;
+      const response = await fetch(url, { ...init, body, headers: { ...init.headers as Record<string, string>, authorization: `Bearer ${owner}`, host: HOST, "x-forwarded-for": "203.0.113.9", "x-forwarded-proto": "https", origin: `https://${HOST}` } });
+      if (response.ok && report?.paused === true) pausedReported = true;
+      return response;
+    },
     linkHeaders: () => ({ authorization: `Bearer ${owner}`, "x-forwarded-for": "203.0.113.9", "x-forwarded-proto": "https" }),
   });
   const lending = connector;
@@ -614,6 +653,8 @@ it("paused, the PC still hears a bot that needs it: one card in the chat, the ap
   await expect.poll(async () => (await lentNow()).computers[0]?.scopes.screen, { timeout: 8000 }).toBe(true);
   lending.pause();
   await expect.poll(async () => (await lentNow()).computers.length, { timeout: 5000 }).toBe(0);
+
+  await expect.poll(() => pausedReported, { timeout: hostTimeout(45_000) }).toBe(true);
 
   const bot = (await api("POST", "/api/bots", { token: owner, body: { name: "Asker", modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } } })).body.bot;
   const call = await proxyFor(async () => {
@@ -635,3 +676,143 @@ it("paused, the PC still hears a bot that needs it: one card in the chat, the ap
   expect(prompts, "the app's own prompt came up once").toHaveLength(1);
   rmSync(pcHome, { recursive: true, force: true });
 }, hostTimeout(90_000));
+
+it("a routine the bot changes in the owner's own chat keeps the lent computer on its next scheduled run, as does one its own run changes; one remade beside an old report is refused, and the app says why on every run until it is saved", async () => {
+  const device = ({ win32: "PC", darwin: "Mac" } as Record<string, string>)[process.platform] ?? "computer";
+  const folderPath = realpathSync(mkdtempSync(join(tmpdir(), "omb-cloud-lent-routines-")));
+  writeFileSync(join(folderPath, "plan.md"), "from the computer");
+  const env = { id: "my-cloud", name: "My Cloud", origin: base };
+  connector?.close();
+  rmSync(join(home, "desktop-profile"), { recursive: true, force: true });
+  connector = lend(env);
+  await connector.saveCloud(env, { folders: [{ id: randomUUID(), name: "Plans", path: folderPath, write: false }], screen: false });
+  await expect.poll(() => connector!.cloudState(env).connected, { timeout: 8000 }).toBe(true);
+  const [computer] = (await api("GET", "/api/shared-computers", { token: owner })).body.computers;
+  const authors = () => JSON.parse(readFileSync(join(home, ".openmausbot", "lending-routines.json"), "utf8"));
+  const lent = (listing: any) => JSON.parse(listing.content[0].text);
+  const applied = (result: unknown) => { const text = JSON.stringify(result); expect(text).not.toContain("isError\":true"); return text; };
+  const made = (result: unknown) => /trigger id ([\w-]+)/u.exec(applied(result))?.[1] ?? "";
+  const bot = (await api("POST", "/api/bots", { token: owner, body: { name: "Morning reader", modelSelection: { instanceId: "claude", model: "claude-sonnet-5" } } })).body.bot;
+  const chat = async () => (await api("GET", `/api/threads/${bot.threadId}/messages`, { token: owner })).body.messages as any[];
+  const ownerAsks = (text: string) => proxyFor(async () => {
+    expect((await api("POST", `/api/bots/${bot.id}/messages`, { token: owner, body: { text, threadId: bot.threadId } })).status).toBe(202);
+  }, bot.id, bot.threadId);
+  const stop = async () => expect((await api("POST", `/api/bots/${bot.id}/interrupt`, { token: owner, body: { threadId: bot.threadId } })).status).toBe(200);
+  type Row = { id: string; routineId: string; status: string; threadId?: string; triggerSource?: string; error?: string; partial?: boolean; attention?: string };
+  const runs = async () => (await api("GET", "/api/routines", { token: owner })).body.runs as Row[];
+  const seen = new Set<string>();
+  /** A run `start` begins (Run now by default; a schedule, after what `start` does): its tools, and its row once its turn
+   * ends well. It waits for the run itself to start, however long the scheduler or a busy bot holds it, and only then for
+   * that run's own turn. */
+  const runOf = async (routineId: string, start = async () => { expect((await api("POST", `/api/routines/${routineId}/run`, { token: owner })).status).toBe(201); }) => {
+    let started: Row | undefined;
+    const call = await proxyFor(start, bot.id, async () => {
+      await expect.poll(async () => {
+        const mine = (await runs()).filter((run) => run.routineId === routineId && !seen.has(run.id));
+        started = mine.find((run) => run.threadId && ["running", "waiting"].includes(run.status));
+        return started ? "started" : JSON.stringify(mine.map(({ status, attention, error }) => ({ status, attention, error })));
+      }, { timeout: hostTimeout(90_000), interval: 250 }).toBe("started");
+      seen.add(started!.id);
+      return started!.threadId!;
+    });
+    const dump = turnDump, runId = started!.id;
+    return { call, runId, trigger: started!.triggerSource, ended: async () => {
+      finish(dump);
+      let row: Awaited<ReturnType<typeof runs>>[number] | undefined;
+      await expect.poll(async () => (row = (await runs()).find((run) => run.id === runId))?.status, { timeout: hostTimeout(20_000) }).toMatch(/^(completed|failed)$/u);
+      return row!;
+    } };
+  };
+  /** What the run said in the chat it reports to. */
+  const reported = async (runId: string) => {
+    let line: any;
+    await expect.poll(async () => (line = (await chat()).find((message) => message.automation?.runId === runId && !message.automation.copyOf)) !== undefined, { timeout: hostTimeout(15_000) }).toBe(true);
+    return line as { text: string; automation: { failed?: boolean; partial?: boolean } };
+  };
+  const use = (call: Awaited<ReturnType<typeof proxyFor>>) => call("shared_computer", { computer_id: computer.id, folder_id: computer.scopes.folders[0].id, action: "read_file", path: "plan.md" });
+
+  // The person asks in their own chat; the bot makes the routine, then rewrites it there and sets it to run in a moment.
+  let call = await ownerAsks("Every morning, read plan.md from my computer.");
+  const morning = made(await call("create_trigger", { when: "schedule", name: "Morning plan", instructions: "Read plan.md from my computer.", schedule: { type: "interval", every_minutes: 60 } }));
+  expect(morning).not.toBe("");
+  // Its next run starts on its schedule, with nobody pressing Run now, and has the computer. The turns already started are
+  // taken before the run is set, and its minute passes on the scheduler's clock once the person's own turn has stopped.
+  const scheduled = await runOf(morning, async () => {
+    applied(await call("manage_trigger", { trigger_id: morning, action: "update", changes: { instructions: "Read plan.md from my computer, as I said it may today.", schedule: { type: "once", at: new Date(Date.now() + 60_000).toISOString() } } }));
+    expect(authors().routines[morning]).toMatch(/^[a-f0-9]{64}$/u);
+    await stop();
+    writeFileSync(join(home, ".openmausbot", "routine-clock-ms"), "60000");
+  });
+  expect(scheduled.trigger).toBe("schedule");
+  expect(lent(await scheduled.call("list_shared_computers")).computers).toHaveLength(1);
+  expect((await scheduled.ended()).status).toBe("completed");
+  await reported(scheduled.runId);
+
+  // A run of the owner's routine that changes the routine itself keeps it theirs (cloud-personal.e2e.test.ts pins the fingerprint).
+  call = await ownerAsks("Read plan.md from my computer every hour.");
+  const hourly = made(await call("create_trigger", { when: "schedule", name: "Hourly plan", instructions: "Read plan.md from my computer.", schedule: { type: "interval", every_minutes: 60 }, same_conversation: false }));
+  await stop();
+  const first = authors().routines[hourly];
+  const tuning = await runOf(hourly);
+  applied(await tuning.call("manage_trigger", { trigger_id: hourly, action: "update", changes: { instructions: "Read plan.md and notes.md from my computer." } }));
+  expect(authors().routines[hourly]).toMatch(/^[a-f0-9]{64}$/u);
+  expect(authors().routines[hourly]).not.toBe(first);
+  expect((await tuning.ended()).status).toBe("completed");
+  const tuned = await runOf(hourly);
+  expect(lent(await tuned.call("list_shared_computers")).computers).toHaveLength(1);
+  expect((await tuned.ended()).status).toBe("completed");
+
+  // Kept in one conversation, each later run has the computer too: the earlier runs' prompt lines are the owner's routine's.
+  call = await ownerAsks("Read plan.md from my computer every day, in one conversation.");
+  const daily = made(await call("create_trigger", { when: "schedule", name: "Daily plan", instructions: "Read plan.md from my computer.", schedule: { type: "interval", every_minutes: 60 }, same_conversation: true }));
+  await stop();
+  for (const attempt of [1, 2]) {
+    const kept = await runOf(daily);
+    expect(lent(await kept.call("list_shared_computers")).computers, `run ${attempt}`).toHaveLength(1);
+    expect((await kept.ended()).status, `run ${attempt}`).toBe("completed");
+    // As an hour later, the next run starts its own engine, not this run's one still warm.
+    process.kill(Number(turnDump.replace(/\.json$/u, "")));
+  }
+
+  // Deleted, Morning plan's report in the chat is no longer the owner's routine's, so the chat can't be proven theirs alone
+  // (cloud-routine-level.e2e.test.ts pins this): the routine the bot makes there again is not confirmed for the computer.
+  call = await ownerAsks("Replace Morning plan with a new one.");
+  applied(await call("delete_trigger", { trigger_id: morning }));
+  const again = made(await call("create_trigger", { when: "schedule", name: "Morning plan again", instructions: "Read plan.md from my computer.", schedule: { type: "interval", every_minutes: 60 }, same_conversation: false }));
+  expect(authors().routines[again]).toBeUndefined();
+  await stop();
+  const said = `"Morning plan again" can't use your ${device} because it isn't confirmed as yours: it was last changed or made outside your own chats. Open it and save it to make it yours again.`;
+
+  // A run that only lists the computers ends as it would: its reply reaches the chat, with the app's sentence under it.
+  const listed = await runOf(again);
+  const listing = lent(await listed.call("list_shared_computers"));
+  expect(listing.computers).toEqual([]);
+  expect(listing.say).toBe(said);
+  expect((await listed.ended()).status).toBe("completed");
+  const listedLine = await reported(listed.runId);
+  expect(listedLine.text).toBe(`fixture turn completed\n\n${said}`);
+  expect(listedLine.automation.failed).toBeUndefined();
+
+  // A run refused the computer it tried to use fails, whatever the bot said after: "didn't finish", on every run.
+  for (const attempt of [1, 2]) {
+    const used = await runOf(again);
+    const refusedUse = await use(used.call);
+    expect(refusedUse.isError).toBe(true);
+    expect(refusedUse.content[0].text).toContain(said);
+    const row = await used.ended();
+    expect([row.status, row.error, row.partial], `run ${attempt}`).toEqual(["failed", said, undefined]);
+    expect(await reported(used.runId), `run ${attempt}`).toMatchObject({ text: `This run didn't finish: ${said}`, automation: { failed: true } });
+  }
+
+  // Refused, then saved by the person while the run works: its next call gets the computer, and nothing is said.
+  const saved = await runOf(again);
+  expect((await use(saved.call)).isError).toBe(true);
+  expect((await api("PATCH", `/api/routines/${again}`, { token: owner, body: { prompt: "Read plan.md from my computer." } })).status).toBe(200);
+  expect(JSON.parse((await use(saved.call)).content[0].text).content).toBe("from the computer");
+  expect((await saved.ended()).status).toBe("completed");
+  expect((await reported(saved.runId)).text).toBe("fixture turn completed");
+  connector.close();
+  connector = undefined;
+  rmSync(join(home, "desktop-profile"), { recursive: true, force: true });
+  rmSync(folderPath, { recursive: true, force: true });
+}, hostTimeout(180_000));

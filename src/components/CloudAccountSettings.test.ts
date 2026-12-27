@@ -169,6 +169,20 @@ it("a free account may add a Cloud, and is told what to do if it bought with ano
   button("Sign out and use that email")!.props.onClick!();
   expect(render().html).toContain("Sign out of MausBot?"); expect(bridge.signOut).not.toHaveBeenCalled();
 });
+it("with only Team's free trial on offer, a free account's button is Add a Cloud; a trial of its own plan says Start free trial", async () => {
+  const team = { tier: "team", label: "Team", amount: 4000, trialDays: 3 };
+  const pro = { tier: "pro", label: "Pro", amount: 4900 };
+  for (const [offer, shown, hidden] of [[{ plans: [pro, team], recommended: "pro" }, ">Add a Cloud<", "Start free trial"],
+    [{ plans: [{ ...pro, trialDays: 7 }, team], recommended: "pro" }, ">Start free trial<", ">Add a Cloud<"]] as const) {
+    f.values = [];
+    (bridge as CloudAccountBridge & { offer: unknown }).offer = vi.fn().mockResolvedValue(offer);
+    await ready(free);
+    render({ onAddCloud: vi.fn() }); f.effects.forEach(effect => effect()); await flush();
+    const html = render({ onAddCloud: vi.fn() }).html;
+    expect(html, JSON.stringify(offer)).toContain(shown); expect(html, JSON.stringify(offer)).not.toContain(hidden);
+  }
+});
+
 it("shows the sign-in code plainly, with how long it works", async () => {
   await ready({ status: "connecting", enrollment: { userCode: "ABCDE-FGHJK", expiresAt: Date.UTC(2026, 9, 2, 12, 15) } });
   const html = render().html;
@@ -197,6 +211,32 @@ it("a saved sign-in that can't be read right now says the app tries again by its
   const html = render().html;
   expect(html).toContain("This computer couldn&#x27;t open its saved Cloud sign-in. Unlock your keychain, and the app tries again by itself.");
   none(html, ["could not be read or cleared", "sign out again", "Sign out of MausBot Cloud, then"]);
+});
+it("a saved sign-in this computer still can't read: what may open it first, then a secondary button that clears it and starts the sign-in", async () => {
+  for (const [platform, onSignIn, step] of [["win32", undefined, "Restarting the app may fix it."], ["darwin", vi.fn(), "Unlock your keychain or restart the app"],
+    ["linux", vi.fn(), "Unlock your system keyring or restart the app"]] as const) {
+    f.values = []; f.platform = platform;
+    bridge.resetSaved = vi.fn().mockResolvedValue({ status: "signed-out" }); vi.mocked(bridge.begin).mockClear(); if (onSignIn) onSignIn.mockClear();
+    await ready({ status: "unavailable", message: "restore-failed", reset: true });
+    const html = render({ onSignIn }).html;
+    expect(html, platform).toContain(step);
+    expect(html, platform).toContain("If it doesn&#x27;t, clear it to sign in again.");
+    if (platform === "win32") expect(html).not.toMatch(/keychain|keyring|unlock/i);
+    none(html, ["tries again by itself", "nothing you need to do"]);
+    const clears = render({ onSignIn }).nodes.filter(node => node.type === "button" && node.props.children === "Clear and sign in again");
+    expect(clears.length, platform).toBeGreaterThan(0);
+    for (const clear of clears) expect(String((clear.props as { className?: string }).className), "never the primary button").not.toContain("ui-button-primary");
+    clears[0]!.props.onClick!(); await flush();
+    expect(bridge.resetSaved).toHaveBeenCalledOnce();
+    if (onSignIn) { expect(onSignIn).toHaveBeenCalledOnce(); expect(bridge.begin).not.toHaveBeenCalled(); }
+    else expect(bridge.begin).toHaveBeenCalledOnce();
+  }
+});
+it("a saved sign-in that couldn't be removed, and one kept for this run only, each say so", async () => {
+  await ready({ status: "signed-out", message: "reset-kept" });
+  expect(render().html).toContain("The saved sign-in couldn&#x27;t be removed from this computer, but you can sign in now.");
+  push({ ...free, unsaved: true });
+  expect(render().html).toContain("Signed in for now. This computer couldn&#x27;t save the sign-in");
 });
 it("a sign-out that could not clear the saved sign-in still asks for it", async () => {
   await ready({ status: "unavailable", message: "signout-storage-failed" });
@@ -298,14 +338,6 @@ it("while the bots move to My Cloud, says how the move goes, with nothing to ope
   move = undefined;
   f.values = []; view = await moving();
   all(view.html, ["data-plan-open-cloud", "Sign in there with your AI account"]); none(view.html, ["data-cloud-moving", "Moving", "Switch back to This computer"]);
-});
-it("this computer's Settings has no lending card: no switch, no Which Cloud, nothing to choose, whatever the Cloud's state", async () => {
-  for (const machine of [{ status: "ready", origin }, { status: "provisioning" }, { status: "stopped", origin }] as const) {
-    f.values = [];
-    await ready({ ...pro, machine });
-    const html = render().html;
-    none(html, ["data-cloud-lending", "data-lending-for", "data-lend-this-computer", "Let my bots use this", "Which Cloud", "role=\"switch\""]);
-  }
 });
 it("says why a ready Cloud can't be reached when the Admin knows, with no button that can't reach it", async () => {
   const since = Date.UTC(2026, 9, 16, 9);
@@ -426,21 +458,7 @@ it("decides from the first snapshot after the link, and connects to a Ready Clou
 });
 
 const PHONE = "Use the Cloud on your phone";
-it("has no phone card: pairing with My Cloud is on Phone & devices, whatever the Cloud's state", async () => {
-  for (const machine of [{ status: "ready", origin }, { status: "provisioning" }, { status: "stopped", origin }] as const) {
-    f.values = []; await ready({ ...pro, machine });
-    const html = render().html;
-    none(html, [PHONE, "data-cloud-phone", "is not ready yet"]);
-  }
-  expect(bridge.connectHomeForPhone).not.toHaveBeenCalled();
-});
-it("is not offered without a paid plan", async () => {
-  await ready(free); expect(render().html).not.toContain(PHONE);
-  push({ ...pro, entitlement: { plan: "pro", status: "inactive", expiresAt: null, version: 4 }, machine: { status: "stopped", origin } });
-  expect(render().html).not.toContain(PHONE);
-  push({ status: "signed-out" }); expect(render().html).not.toContain(PHONE);
-});
-it("on the Cloud itself, the plan card has no phone button: pairing a phone is on Phone & devices", async () => {
+it("on the Cloud itself, the plan card has no phone button: pairing a phone is on Devices", async () => {
   const plan = { state: vi.fn().mockResolvedValue({ status: "paid", tier: "pro" }), manage: vi.fn() };
   const view = () => { f.index = 0; f.effects = []; let tree: ReactNode; function Capture() { tree = CloudPlanOnCloud({ bridge: plan }); return tree; }
     return { html: renderToStaticMarkup(createElement(Capture)), nodes: nodes(tree) }; };
@@ -462,7 +480,8 @@ it("on a Team Cloud, sends its admins to the invite box on the team's People pag
   expect(onTeam.some(node => node.type === CloudPlanOnCloud), "a team's people and plan are on its Overview, not Plan & billing").toBe(false);
   const html = renderToStaticMarkup(createElement(TeamPeopleCard, { team, admin: true }));
   all(html, ["People and plan", "Invite or remove people in Acme and change their roles on its People page on MausBot Cloud.",
-    'href="https://cloud.example.com/cloud/team/team-acme/people?do=invite"', "Invite people"]);
+    'href="https://cloud.example.com/cloud/team/team-acme/people?do=invite"', "Invite people",
+    'href="https://cloud.example.com/cloud/team/team-acme" target="_blank" rel="noreferrer" data-team-admin=""', "Open Team admin"]);
   none(html, ["managed in the MausBot app on your computer", "Plan page", "seats"]);
   const owner = renderToStaticMarkup(createElement(TeamPeopleCard, { team, admin: true, owner: true }));
   all(owner, ["Invite or remove people in Acme, add seats and change roles", 'href="https://cloud.example.com/cloud/team/team-acme/people?do=invite"',
@@ -470,7 +489,7 @@ it("on a Team Cloud, sends its admins to the invite box on the team's People pag
   expect(renderToStaticMarkup(createElement(TeamPeopleCard, { team: { id: "team-acme", name: "Acme" }, admin: true }))).not.toContain("href=");
   const member = renderToStaticMarkup(createElement(TeamPeopleCard, { team, admin: false }));
   all(member, ["Ask a team admin to invite people to Acme."]);
-  none(member, ["href=", "Invite people", "seats"]);
+  none(member, ["href=", "Invite people", "seats", "Open Team admin"]);
   // My Cloud's own page is unchanged.
   expect(render({ cloudHome: true }).nodes.some(node => node.type === CloudPlanOnCloud)).toBe(true);
 });

@@ -15,49 +15,55 @@
 // holds the rest of the buffer back until the block closes or the
 // authoritative frame lands. Held secret values are known only to the server,
 // so `/api/tts/prepare` masks those itself.
-import { redactSecretsInText } from "../../shared/redact";
 import type { RuntimeEvent } from "../../shared/runtime-events";
 import { currentCall } from "@/lib/call";
+import { callVoice } from "@/lib/live-call-voice";
 import { speaker, type SpeechStream } from "@/lib/tts";
+import { speakableStreamText } from "./streamed-speech-text";
+import { heardOnCall } from "./turns-call-voice";
 import type { LiveCallState } from "../../shared/wire";
 
 /** The bot whose reply may speak, when the store's speak gates pass. */
 export interface SpokenReplyOwner {
   botId: string;
   voiceId?: string;
+  playbackRate?: number;
+  /** A verbatim Live call held by this page speaks the reply, queued with the call's other lines. */
+  call?: true;
 }
 
 interface SpeechGateState {
-  bots: readonly { id: string; threadId: string; voice?: string; speakReplies?: boolean; tasks?: readonly { threadId: string }[] }[];
+  bots: readonly { id: string; threadId: string; voice?: string; voicePlaybackRate?: number; speakReplies?: boolean; tasks?: readonly { threadId: string }[] }[];
   liveCall: LiveCallState | null;
 }
 
-/** The speak gates: the thread's bot speaks its replies, and no call (in-app or live) holds the speaker. */
-export function speechOwner(state: SpeechGateState, threadId: string): SpokenReplyOwner | null {
+/** The speak gates: a verbatim Live call this page holds in the thread speaks every reply there; otherwise the thread's
+ * bot speaks its replies, no call (in-app or live) holds the speaker, and no in-app call began to say this `reply`. */
+export function speechOwner(state: SpeechGateState, threadId: string, playbackRate?: number, reply?: { id?: string; itemId?: string }): SpokenReplyOwner | null {
   const owner = state.bots.find((b) => b.threadId === threadId || b.tasks?.some((task) => task.threadId === threadId));
+  const verbatim = callVoice.speaksFor(threadId);
+  if (verbatim) {
+    const rate = verbatim.playbackRate ?? owner?.voicePlaybackRate ?? playbackRate;
+    return { botId: verbatim.botId, voiceId: verbatim.voiceId ?? owner?.voice, ...(rate !== undefined ? { playbackRate: rate } : {}), call: true };
+  }
   const live = state.liveCall;
-  if (!owner?.speakReplies || currentCall() !== null || (live && live.status !== "ended" && live.botId === owner.id)) return null;
-  return { botId: owner.id, voiceId: owner.voice };
+  if (!owner?.speakReplies || currentCall() !== null || (live && live.status !== "ended" && live.botId === owner.id) || heardOnCall(reply)) return null;
+  const rate = owner.voicePlaybackRate ?? playbackRate;
+  return { botId: owner.id, voiceId: owner.voice, ...(rate !== undefined ? { playbackRate: rate } : {}) };
 }
 
 /** The Speaker surface this stream drives. */
 export interface ReplySpeechSink {
-  begin(opts: { botId?: string; voiceId?: string; messageId?: string }): SpeechStream;
-}
-
-function speakableStreamText(buffer: string): string {
-  const redacted = redactSecretsInText(buffer);
-  for (const match of redacted.matchAll(/-----BEGIN [A-Z ]*PRIVATE KEY-----/g)) {
-    const body = redacted.slice(match.index + match[0].length);
-    if (!/-----END [A-Z ]*PRIVATE KEY-----/.test(body)) return redacted.slice(0, match.index);
-  }
-  return redacted;
+  begin(opts: { botId?: string; voiceId?: string; messageId?: string; playbackRate?: number }): SpeechStream;
 }
 
 interface TurnSpeech {
   threadId: string;
-  /** The bot whose reply this turn speaks; a live call on it silences the turn. */
+  /** The bot whose reply this turn speaks; a live call on it silences the turn, unless the call speaks it. */
   botId: string;
+  call: boolean;
+  /** The person talked over this reply: the rest of the text being written now is not said. */
+  muted: boolean;
   turnId?: string;
   stream: SpeechStream;
   /** Concatenated assistant-text deltas of the burst since the last reset. */
@@ -79,7 +85,17 @@ const sameTurn = (turn: TurnSpeech, turnId: string | undefined): boolean =>
 export class SpokenReplyStream {
   private readonly turns = new Map<string, TurnSpeech>();
 
-  constructor(private readonly speech: ReplySpeechSink) {}
+  constructor(private readonly speech: ReplySpeechSink, private readonly callSpeech: ReplySpeechSink = speech) {}
+
+  private begin(owner: SpokenReplyOwner, messageId?: string): SpeechStream {
+    return (owner.call ? this.callSpeech : this.speech).begin({ botId: owner.botId, voiceId: owner.voiceId, messageId, playbackRate: owner.playbackRate });
+  }
+
+  /** The person talked over the reply in `threadId`: what the bot is still writing in that message is not said. */
+  interrupt(threadId: string): void {
+    const turn = this.turns.get(threadId);
+    if (turn && (turn.buffer.slice(turn.authoritativeCut) || turn.authoritative !== null)) turn.muted = true;
+  }
 
   onRuntimeEvent(event: RuntimeEvent, owner: SpokenReplyOwner | null): void {
     if (event.type === "turn.started") {
@@ -100,7 +116,7 @@ export class SpokenReplyStream {
   onLiveCall(call: LiveCallState | null): void {
     if (!call || call.status === "ended") return;
     for (const turn of this.turns.values()) {
-      if (turn.botId !== call.botId) continue;
+      if (turn.botId !== call.botId || turn.call) continue;
       this.turns.delete(turn.threadId);
       turn.ended = true;
       turn.authoritative = null;
@@ -130,8 +146,10 @@ export class SpokenReplyStream {
     const turn: TurnSpeech = {
       threadId,
       botId: owner.botId,
+      call: owner.call === true,
+      muted: false,
       turnId,
-      stream: this.speech.begin({ botId: owner.botId, voiceId: owner.voiceId, messageId }),
+      stream: this.begin(owner, messageId),
       buffer: "",
       authoritativeCut: 0,
       spoken: [],
@@ -157,9 +175,11 @@ export class SpokenReplyStream {
     const turn: TurnSpeech = {
       threadId,
       botId: owner.botId,
+      call: owner.call === true,
+      muted: false,
       turnId,
-      // begin stops whatever was speaking: a new turn's audio supersedes it.
-      stream: this.speech.begin({ botId: owner.botId, voiceId: owner.voiceId }),
+      // begin stops whatever was speaking: a new turn's audio supersedes it. A call's voice queues it instead.
+      stream: this.begin(owner),
       buffer: delta,
       authoritativeCut: 0,
       spoken: [],
@@ -213,6 +233,9 @@ export class SpokenReplyStream {
             turn.buffer = turn.buffer.slice(turn.authoritativeCut);
             turn.authoritativeCut = 0;
             if (turn.buffer) turn.dirty = true;
+            const muted = turn.muted;
+            turn.muted = false;
+            if (muted) continue;
             const blocks = await turn.stream.prepare(speakableStreamText(text));
             let resume = 0;
             while (resume < spoken.length && resume < blocks.length && spoken[resume] === blocks[resume]) resume += 1;
@@ -226,7 +249,7 @@ export class SpokenReplyStream {
             turn.dirty = false;
             const blocks = await turn.stream.prepare(speakableStreamText(turn.buffer));
             const closed = blocks.slice(0, -1);
-            for (const block of closed.slice(turn.spoken.length)) turn.stream.push(block);
+            if (!turn.muted) for (const block of closed.slice(turn.spoken.length)) turn.stream.push(block);
             turn.spoken = closed;
             continue;
           }
@@ -246,4 +269,4 @@ export class SpokenReplyStream {
   }
 }
 
-export const spokenReplyStream = new SpokenReplyStream(speaker);
+export const spokenReplyStream = new SpokenReplyStream(speaker, callVoice);

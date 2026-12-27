@@ -56,7 +56,7 @@ export function WidgetGlyph({ name, size = 16, className }: { name: unknown; siz
     );
   }
   const Icon = widgetIcon(name);
-  return <Icon aria-hidden="true" size={size} strokeWidth={1.8} fill={widgetIconFilled(name) ? "currentColor" : "none"} className={cn("shrink-0", className)} />;
+  return <Icon aria-hidden="true" size={size} fill={widgetIconFilled(name) ? "currentColor" : "none"} className={cn("shrink-0", className)} />;
 }
 
 
@@ -127,8 +127,6 @@ export const WIDGET_BARE =
   "h-9 min-w-0 max-w-full cursor-pointer rounded-lg border border-transparent bg-transparent text-[14px] font-medium leading-5 text-ink enabled:hover:bg-ink/[0.07] disabled:cursor-not-allowed disabled:opacity-60 aria-[invalid=true]:border-danger";
 export const WIDGET_FIELD_ACTION =
   "flex size-7 shrink-0 items-center justify-center rounded-full text-ink-tertiary hover:bg-ink/[0.07] hover:text-ink focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-focus";
-
-export type WidgetFieldControl = ReturnType<typeof useWidgetField>;
 
 export function useWidgetField(node: WidgetNode) {
   const form = useWidgetForm();

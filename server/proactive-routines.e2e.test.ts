@@ -189,6 +189,28 @@ describe("MausBot keeps an eye on the day, hidden from the sidebar", () => {
     expect(shown).not.toMatch(/Needs you|Your day|Reconnect Gmail/);
     delete apps.gmailError;
   });
+
+  it("a MausBot limited to some Gmail accounts names the one connected here in every read, from one read of the connected apps list", async () => {
+    apps.accounts = { gmail: [{ id: "ca_other", status: "ACTIVE" }, { id: "ca_mine", status: "ACTIVE" }] };
+    await api("PATCH", `/api/bots/${chief.id}`, { connectorScopes: { apps: { gmail: "read", googlecalendar: "read" }, accounts: { gmail: ["ca_gone", "ca_mine"] } } });
+    const gmailAccounts = () => apps.calls.filter((call) => call.tool.startsWith("GMAIL_")).map((call) => call.item.account);
+    // The list answers the check once: a read that asked again would name the first allowed account.
+    apps.inventoryFailsAfter = 1;
+    apps.calls.length = 0;
+    await settled((await runNow()).id);
+    expect(gmailAccounts().length).toBeGreaterThan(0);
+    expect(new Set(gmailAccounts())).toEqual(new Set(["ca_mine"]));
+    for (const call of apps.calls.filter((one) => one.tool.startsWith("GOOGLECALENDAR_"))) expect(call.item).not.toHaveProperty("account");
+    // While it does not answer nothing is read; the next check asks again.
+    apps.calls.length = 0;
+    await settled((await runNow()).id);
+    expect(apps.inventoryFailsAfter).toBeLessThan(0);
+    expect(apps.calls).toEqual([]);
+    delete apps.inventoryFailsAfter;
+    await settled((await runNow()).id);
+    expect(new Set(gmailAccounts())).toEqual(new Set(["ca_mine"]));
+    apps.accounts = {};
+  });
 });
 
 describe("a read-and-draft run", () => {
@@ -235,7 +257,8 @@ describe("a read-and-draft run", () => {
     await expect.poll(() => existsSync(join(fixture.info.dataDir, "decisions", `${month}.ndjson`)), { timeout: 5_000 }).toBe(true);
     const decisions = readFileSync(join(fixture.info.dataDir, "decisions", `${month}.ndjson`), "utf8");
     const dump = JSON.parse(readFileSync(fixture.fixtureDumpPath, "utf8"));
-    expect(Object.keys(dump.mcpConfig.mcpServers).sort()).toEqual(["agents", "composio", "ogb"]);
+    expect(Object.keys(dump.mcpConfig.mcpServers).sort()).toEqual(["agents", "composio"]);
+    expect(dump.sdkMcpServers).toEqual(["ogb"]);
     expect(dump.systemPrompt).not.toContain("Your enabled automations");
     expect(dump.systemPrompt).not.toContain("Pause a temporary monitor");
     expect(dump.systemPrompt).toContain("within its read-and-draft limits");

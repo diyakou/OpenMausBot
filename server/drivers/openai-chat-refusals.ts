@@ -1,5 +1,9 @@
 // How a chat-completions provider says no to a request, and what that means for the turn.
+import type { OpenAIChatMessage } from "./openai-chat.ts";
+import { TEXT_ONLY_ATTACHMENT_NOTE, TEXT_ONLY_SCREENSHOT_NOTE } from "./openai-chat-prompts.ts";
 import { ChatProtocolError, object } from "./openai-chat-protocol.ts";
+import { computeBackoff } from "./retry.ts";
+import { sseFrameData } from "./sse-frames.ts";
 
 export interface ProviderBody {
   error?: unknown;
@@ -34,6 +38,48 @@ export function httpErrorDetail(body: string, limit = 500): string {
 
 export class UnsupportedChatToolsError extends Error {}
 
+const imageRefusals = new WeakSet<Error>();
+
+function classifyImageError(error: Error, detail: unknown): void {
+  const fields = object(detail);
+  const code = fields?.code;
+  if (code != null && ![400, 422, 500, "400", "422", "500", "invalid_request_error", "unsupported_image_input"].includes(code as string | number)) return;
+  if (fields?.type != null && !["BadRequestError", "invalid_request_error", "invalid_request", "bad_request_error"].includes(String(fields.type))) return;
+  const message = fields?.message ?? detail;
+  if (typeof message === "string" && IMAGE_REFUSALS.some(pattern => pattern.test(message))) imageRefusals.add(error);
+}
+
+export class ChatHttpError extends Error {
+  readonly status: number;
+  /** The capped wait the provider asked for before another try. */
+  readonly retryAfterMs: number | undefined;
+  constructor(status: number, message: string, body?: string, retryAfterMs?: number) {
+    super(message);
+    this.status = status;
+    this.retryAfterMs = retryAfterMs;
+    if (body && IMAGE_REFUSAL_STATUSES.has(status)) {
+      try {
+        const value = JSON.parse(body);
+        classifyImageError(this, value?.error ?? value);
+      } catch {
+        if (!/^\s*[[{]/.test(body)) classifyImageError(this, body);
+      }
+    }
+  }
+}
+
+/** The provider's own wait when its refusal named one, else the usual backoff. */
+export const chatRetryDelay = (error: unknown, attempt: number): number =>
+  (error instanceof ChatHttpError ? error.retryAfterMs : undefined) ?? computeBackoff(attempt);
+
+export class ChatCompletionError extends ChatProtocolError {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 /** The provider closed the stream with neither finish_reason nor [DONE]; resending repeats nothing. */
 export class StreamTruncatedError extends ChatProtocolError {}
 
@@ -61,6 +107,37 @@ export function rejectsReasoningReplay(status: number, body: string): boolean {
   const message = object(envelope?.error)?.message ?? envelope?.error;
   return typeof message === "string" && /\breasoning_content\b/.test(message) &&
     /\b(?:unsupported|not supported|unknown|unrecognized|unexpected|not permitted|not allowed)\b/i.test(message);
+}
+
+/** A text-only model's refusal of a request that carries an image, by server: NVIDIA Dynamo (which can say it inside an
+ * HTTP 200 stream), vLLM, SGLang and llama.cpp (the same first words), and Z.ai. */
+const IMAGE_REFUSALS = [
+  /\bmultimodal processing is not enabled\b/i,
+  /\bis not a multimodal model\b/i,
+  /\bimage input is not supported\b/i,
+  /\bmessages\.content\.type is invalid, allowed values: \[['"]text['"]\]/i,
+];
+
+/** llama.cpp answers 500, the others 400 or 422. A refusal inside a stream may carry no status. */
+const IMAGE_REFUSAL_STATUSES = new Set([400, 422, 500]);
+
+/** Puts the notes a known text-only model gets in place of a refused request's images, so it may go again: the refusal ran
+ * nothing. `record` keeps what the person's message was sent as. False, with nothing changed, when the error is no such
+ * refusal or the request carries no image. */
+export function dropRefusedImages(error: Error, messages: readonly OpenAIChatMessage[], request: OpenAIChatMessage | undefined, record: { sent: string } | undefined): boolean {
+  if (!(error instanceof ChatHttpError || error instanceof ChatProtocolError)) return false;
+  if ("status" in error && !IMAGE_REFUSAL_STATUSES.has(error.status as number)) return false;
+  if (!imageRefusals.has(error)) return false;
+  let dropped = false;
+  for (const message of messages) {
+    if (!Array.isArray(message.content) || !message.content.some((part) => part.type === "image_url")) continue;
+    dropped = true;
+    if (message === request) {
+      message.content = [...message.content.flatMap((part) => part.type === "text" ? [part.text] : []), TEXT_ONLY_ATTACHMENT_NOTE].join("\n\n");
+      if (record) record.sent = message.content;
+    } else message.content = message.content.map((part) => part.type === "text" ? part.text : TEXT_ONLY_SCREENSHOT_NOTE).join("\n");
+  }
+  return dropped;
 }
 
 /** Groq fails a completion with `tool_use_failed` when a generated tool call is invalid: usually a
@@ -97,12 +174,31 @@ export function refusedToolCallFailure(error: RejectedToolCallError, earlierStep
   return `The model ${what}. ${next} Provider: ${words.slice(0, 200)}`;
 }
 
-export function completionError(json: ProviderBody, label: string): Error | null {
+export function completionError(json: ProviderBody, label: string): ChatProtocolError | null {
   const message = providerError(json);
   if (!message) return null;
   const text = `provider returned a ${label}: ${message.slice(0, 200)}`;
   const refusal = toolCallRefusal(json.error);
+  if (refusal) return new RejectedToolCallError(text, refusal);
   const code = object(json.error)?.code;
-  return refusal ? new RejectedToolCallError(text, refusal)
-    : new Error(text, { cause: typeof code === "string" || typeof code === "number" ? String(code) : undefined });
+  const status = code === "rate_limit_exceeded" ? 429 : code;
+  const error = typeof status === "number" ? new ChatCompletionError(status, text) : new ChatProtocolError(text);
+  classifyImageError(error, json.error);
+  return error;
+}
+
+/** The joined data of an SSE event, or undefined when it has no data. llama.cpp before b7200 (seen on b6500) refuses a
+ * streamed request with HTTP 200 and an `error:` event holding the bare error: that throws what `failure` makes of it. */
+export function sseData(line: string, failure: (status: number, body: string) => Error): string | undefined {
+  const errorLine = line.split("\n").find(field => field.startsWith("error:"));
+  if (errorLine) {
+    const event = errorLine.slice("error:".length).trim();
+    let error: Record<string, unknown> | undefined;
+    try { error = object(JSON.parse(event)); } catch { error = undefined; }
+    if (typeof error?.code === "number") throw failure(error.code, JSON.stringify({ error }));
+    const problem = new ChatProtocolError(`provider returned a streaming error: ${event.slice(0, 200)}`);
+    classifyImageError(problem, error ?? event);
+    throw problem;
+  }
+  return sseFrameData(line);
 }

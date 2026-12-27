@@ -6,8 +6,9 @@ import { STAGED_GIST_MAX } from "./skills.ts";
 import type { SkillSwitchAction } from "../shared/skill-request.ts";
 
 /** own: in this bot's own skills; imported: brought in from this computer for every bot, switched per bot;
- * fixed: shared from the team library or the engine's own, which only the person changes. */
-export type SwitchableSkillKind = "own" | "imported" | "fixed";
+ * fixed: shared from the team library or the engine's own, which only the person changes;
+ * library: an approved library skill a Chief of Staff may switch for a teammate (teammate-library-skill.ts). */
+export type SwitchableSkillKind = "own" | "imported" | "fixed" | "library";
 
 export interface SwitchableSkill {
   kind: SwitchableSkillKind;
@@ -16,6 +17,8 @@ export interface SwitchableSkill {
   text: string | null;
   source?: string;
   description?: string;
+  /** What the person themselves chose about it on this bot; nothing when it has it from every bot, its department or a Chief. */
+  ownChoice?: "on" | "off";
 }
 
 export interface SkillSwitchTarget {
@@ -29,6 +32,12 @@ export interface SkillSwitchTarget {
   gist: string;
 }
 
+/** Digest of a skill's kind, the person's own choice and the full SKILL.md: what an approval or an Undo binds to, so neither
+ * acts once the person has changed the skill themselves. */
+export function skillContentSha256(skill: Pick<SwitchableSkill, "kind" | "ownChoice"> & { text: string }): string {
+  return createHash("sha256").update(`${skill.kind}\0${skill.ownChoice ? `${skill.ownChoice}\0` : ""}${skill.text}`).digest("hex");
+}
+
 /** Refuses what a bot may not change on its own card, before any card is shown. */
 export function skillSwitchTarget(
   name: string,
@@ -39,8 +48,9 @@ export function skillSwitchTarget(
   if (skill.kind === "fixed") {
     return { error: `skill "${name}" is shared with this bot, not its own; only the person can change it, in the bot's Skills settings` };
   }
+  if (action === "delete" && skill.kind === "library") return { error: `skill "${name}" is in the skills library; turn it off instead (action "disable")` };
   if (action === "delete" && skill.kind === "imported") {
-    return { error: `skill "${name}" comes from this computer and can't be deleted from one bot; turn it off instead (action "disable")` };
+    return { error: `skill "${name}" comes from this computer and can't be deleted from one bot; turn it off instead (action "disable"), or the person can remove it in the bot's Skills settings` };
   }
   // Its scan warnings and helper files are reviewed in Settings, not on this card.
   if (action === "enable" && skill.kind === "imported") {
@@ -55,7 +65,7 @@ export function skillSwitchTarget(
   return {
     preview,
     sha256: createHash("sha256").update(preview).digest("hex"),
-    contentSha256: createHash("sha256").update(`${skill.kind}\0${skill.text}`).digest("hex"),
+    contentSha256: skillContentSha256({ ...skill, text: skill.text }),
     ...(skill.source ? { source: redactSecretsInText(skill.source) } : {}),
     gist: redactSecretsInText(skill.description ?? "").replace(/\s+/g, " ").trim().slice(0, STAGED_GIST_MAX),
   };

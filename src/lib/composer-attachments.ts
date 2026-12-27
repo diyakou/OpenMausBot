@@ -1,7 +1,10 @@
 import { isCitationAttachment, serializeCitation, type CitationAttachment } from "./citations.ts";
 import { randomUuid } from "./random-uuid.ts";
+import { escapeAttribute } from "../../shared/escape-attribute.ts";
 import { FILE_MAX_BYTES } from "../../shared/upload-limits.ts";
+import { serverFetch } from "./relay-server.ts";
 export { dataContextFor, type DataContext, type DataViewContext } from "../../shared/data-context.ts";
+export { escapeAttribute };
 
 export type PasteAttachment = {
   kind: "paste";
@@ -9,7 +12,16 @@ export type PasteAttachment = {
   text: string;
   size: number;
   lines: number;
+  chat?: ChatContextOrigin;
 };
+
+export type ChatContextOrigin = { threadId: string; title: string; ownerName: string; messages: number };
+
+function isChatContextOrigin(value: unknown): value is ChatContextOrigin {
+  const chat = value as Record<string, unknown> | null;
+  return Boolean(chat) && typeof chat === "object" && typeof chat!.threadId === "string" && typeof chat!.title === "string" &&
+    typeof chat!.ownerName === "string" && Number.isInteger(chat!.messages);
+}
 
 export type FileAttachment = {
   kind: "file";
@@ -39,6 +51,7 @@ export function isAttachment(value: unknown): value is Attachment {
   if (typeof attachment.id !== "string" || !validSize(attachment.size)) return false;
   if (attachment.kind === "paste") {
     return (
+      (attachment.chat === undefined || isChatContextOrigin(attachment.chat)) &&
       typeof attachment.text === "string" &&
       typeof attachment.lines === "number" &&
       Number.isInteger(attachment.lines) &&
@@ -142,7 +155,7 @@ export type AttachProblem =
   | { kind: "too-large"; name: string; limitMb: number }
   | { kind: "unsupported"; names: string[] }
   | { kind: "image-limit"; names: string[] }
-  | { kind: "upload-failed"; name: string; reason: string };
+  | { kind: "upload-failed"; name: string; reason: string; errorKey?: string; errorParams?: unknown };
 
 type TooLarge = Extract<AttachProblem, { kind: "too-large" }>;
 
@@ -206,6 +219,12 @@ const ACCEPTED_AUDIO_MIMES = new Set([
   ...Object.values(AUDIO_MIMES_BY_EXTENSION),
   "audio/x-m4a", "audio/x-wav", "audio/wave", "audio/x-flac",
 ]);
+const VIDEO_MIMES_BY_EXTENSION: Readonly<Record<string, string>> = {
+  mp4: "video/mp4",
+  m4v: "video/mp4",
+  mov: "video/quicktime",
+};
+const ACCEPTED_VIDEO_MIMES = new Set(Object.values(VIDEO_MIMES_BY_EXTENSION));
 
 export function documentMime(file: Pick<File, "name" | "type">): string | null {
   const declared = file.type.split(";", 1)[0]!.trim().toLowerCase();
@@ -219,6 +238,16 @@ export function isImageFile(file: { type: string; size?: number }): boolean {
     file.type.startsWith("image/") &&
     ["image/png", "image/jpeg", "image/gif", "image/webp"].includes(file.type.split(";")[0]!.trim().toLowerCase())
   );
+}
+
+/** A chat-only session may not read the engine list at all: an empty list is unknown, not a no, so the server decides
+ * whether the turn takes the image. A listed engine that does not take images is a no. */
+export function instanceTakesImages(
+  instances: readonly { instanceId: string; capabilities?: { images?: boolean } }[],
+  instanceId: string | undefined,
+): boolean {
+  const instance = instanceId ? instances.find((candidate) => candidate.instanceId === instanceId) : undefined;
+  return instance ? instance.capabilities?.images === true : instances.length === 0;
 }
 
 /** Items first: Chromium on macOS exposes screenshots via items while clipboardData.files may stay empty. */
@@ -245,6 +274,56 @@ export function clipboardImageFiles(
     return Array.from(clipboardData.files).filter(isImageFile);
   }
   return [];
+}
+
+export interface FileDropDataTransfer {
+  types?: Iterable<string> | null;
+  files?: Iterable<File> | null;
+  items?: Iterable<{ kind: string; getAsFile(): File | null }> | null;
+}
+
+export function dataTransferHasFiles(dataTransfer: FileDropDataTransfer | null | undefined): boolean {
+  if (!dataTransfer) return false;
+  if (dataTransfer.types) {
+    for (const type of dataTransfer.types) {
+      if (type === "Files") return true;
+    }
+  }
+  if (dataTransfer.items) {
+    for (const item of dataTransfer.items) {
+      if (item.kind === "file") return true;
+    }
+  }
+  if (dataTransfer.files) {
+    for (const _ of dataTransfer.files) return true;
+  }
+  return false;
+}
+
+/** Chromium and Electron can expose dropped files via items while DataTransfer.files stays empty. */
+export function dataTransferFiles(dataTransfer: FileDropDataTransfer | null | undefined): File[] {
+  if (!dataTransfer) return [];
+  const fromFiles = dataTransfer.files ? Array.from(dataTransfer.files) : [];
+  if (!dataTransfer.items) return fromFiles;
+  const fromItems: File[] = [];
+  for (const item of dataTransfer.items) {
+    if (item.kind !== "file") continue;
+    const file = item.getAsFile();
+    if (file) fromItems.push(file);
+  }
+  if (fromFiles.length === 0) return fromItems;
+  if (fromItems.length === 0) return fromFiles;
+  const result = [...fromFiles];
+  const fileKey = (file: File) => `${file.name}\0${file.size}\0${file.lastModified}\0${file.type}`;
+  const seen = new Set(fromFiles.map(fileKey));
+  for (const file of fromItems) {
+    if (result.includes(file)) continue;
+    const key = fileKey(file);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(file);
+  }
+  return result;
 }
 
 /** A file copied in Finder or Explorer reaches a paste in clipboardData.files (Chromium), with only its name as text.
@@ -291,11 +370,17 @@ function retryableUploadStatus(status: number): boolean {
   return status === 408 || status === 425 || status === 429 || status >= 500;
 }
 
+/** A refusal's language-pack key, kept so the notice can show it in the person's language. */
+function serverErrorFields(error: unknown): { errorKey?: string; errorParams?: unknown } {
+  const { errorKey, errorParams } = Object(error) as { errorKey?: unknown; errorParams?: unknown };
+  return typeof errorKey === "string" ? { errorKey, ...(errorParams !== undefined ? { errorParams } : {}) } : {};
+}
+
 async function uploadWithRetry<T>(url: string, init: RequestInit): Promise<T> {
   for (let attempt = 0; attempt < UPLOAD_ATTEMPTS; attempt += 1) {
     let response: Response;
     try {
-      response = await fetch(url, init);
+      response = await serverFetch(url, init);
     } catch (error) {
       const aborted = typeof error === "object" && error !== null && "name" in error && error.name === "AbortError";
       if (aborted || attempt === UPLOAD_ATTEMPTS - 1) throw error;
@@ -306,8 +391,8 @@ async function uploadWithRetry<T>(url: string, init: RequestInit): Promise<T> {
         await response.body?.cancel().catch(() => undefined);
         continue;
       }
-      const detail = (await response.json().catch(() => ({ error: response.statusText }))) as { error?: string };
-      throw Object.assign(new Error(detail.error ?? "upload failed"), { status: response.status });
+      const detail = (await response.json().catch(() => ({ error: response.statusText }))) as { error?: string; errorKey?: unknown; errorParams?: unknown };
+      throw Object.assign(new Error(detail.error ?? "upload failed"), { status: response.status, errorKey: detail.errorKey, errorParams: detail.errorParams });
     }
     try {
       return await response.json() as T;
@@ -382,9 +467,11 @@ export async function imageAttachmentFromFile(
 export async function fileAttachmentFromFile(file: File, anyType = false): Promise<FileAttachment | null> {
   const declared = file.type.split(";", 1)[0]!.trim().toLowerCase();
   const extension = file.name.split(".").at(-1)?.toLowerCase() ?? "";
+  const video = ACCEPTED_VIDEO_MIMES.has(declared) ? declared : VIDEO_MIMES_BY_EXTENSION[extension];
   const mime = documentMime(file) ??
     (ACCEPTED_AUDIO_MIMES.has(declared) ? declared : AUDIO_MIMES_BY_EXTENSION[extension]) ??
     ARCHIVE_MIMES_BY_EXTENSION[extension] ??
+    (file.size <= FILE_MAX_BYTES ? video : undefined) ??
     (anyType ? declared || "application/octet-stream" : undefined);
   if (!mime) return null;
   if (file.size > FILE_MAX_BYTES) throw new AttachError(file.name, FILE_MAX_BYTES);
@@ -400,8 +487,9 @@ export async function fileAttachmentFromFile(file: File, anyType = false): Promi
   return fileAttachment(saved.name || file.name, saved.path, saved.bytes);
 }
 
-export function pasteAttachment(text: string): PasteAttachment {
+export function pasteAttachment(raw: string): PasteAttachment {
   const id = newId();
+  const text = raw.replace(/\r\n?/g, "\n");
   return { kind: "paste", id, text, size: byteLength(text), lines: countLines(text) };
 }
 
@@ -469,18 +557,6 @@ export function composeMessage(text: string, attachments: Attachment[]): string 
     }
   });
   return parts.filter(Boolean).join("\n\n");
-}
-
-/** File paths are untrusted prompt content: keep them inside the quoted attribute. */
-export function escapeAttribute(value: string): string {
-  return value
-    .replaceAll("&", "&amp;")
-    .replaceAll('"', "&quot;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;")
-    .replaceAll("\t", "&#9;")
-    .replaceAll("\r", "&#13;")
-    .replaceAll("\n", "&#10;");
 }
 
 export type TranscriptFileAttachment = {
@@ -706,17 +782,20 @@ export function splitTranscriptAttachments(
   return { display: trimDisplay ? display.trim() : display, images, files };
 }
 
-export function splitAttachedImages(text: string): { display: string; images: string[] } {
-  const { display, images } = splitTranscriptAttachments(text);
-  return { display, images: images.map((image) => image.path) };
-}
-
 /** A file uploaded for a message and taken off it before sending: the server keeps it only while a message uses it. */
 export function discardUnsentUpload(attachment: Attachment): void {
   if ((attachment.kind !== "image" && attachment.kind !== "file") || !attachment.path) return;
   const name = attachmentBasename(attachment.path);
   if (!/^[A-Za-z0-9-]+\.[A-Za-z0-9]{1,10}$/.test(name)) return;
-  void fetch(`/api/attachments/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => undefined);
+  void serverFetch(`/api/attachments/${encodeURIComponent(name)}`, { method: "DELETE" }).catch(() => undefined);
+}
+
+/** Attachments taken in but never put on the message: their previews and uploads are let go. */
+export function discardUnplacedAttachments(attachments: readonly Attachment[]): void {
+  for (const attachment of attachments) {
+    if (attachment.kind === "image") releaseAttachmentImagePreview(attachment);
+    discardUnsentUpload(attachment);
+  }
 }
 
 export function attachmentBasename(path: string): string {
@@ -784,20 +863,35 @@ export async function intakeFiles<T extends DroppedFile & { type: string }>(
     imageSlots?: number;
     /** Image bytes the message can still take; images past it are left out the same way. */
     imageBytes?: number;
+    /** The file's place on the computer the bot runs on, or "": a file over the upload limits is attached by that place
+     * instead, so the bot reads the original there. Only the desktop app on its own server gives one. */
+    localPath?: (file: T) => string;
   },
 ): Promise<{ attachments: Attachment[]; problems: AttachProblem[]; notice: string | null }> {
   const { allowImages, getPath, uploadImage } = _opts;
   const images = allowImages ? _files.filter((file) => isImageFile(file)) : [];
   const overflow = new Set(fitImagesToSlots(images, _opts.imageSlots ?? Infinity, _opts.imageBytes).leftOut);
-  const leftOut = [...overflow].map((file) => file.name);
-  const files = _files.filter((file) => !overflow.has(file));
+  const inPlace = new Map<T, FileAttachment>();
+  if (_opts.localPath) {
+    for (const file of _files) {
+      if (!overflow.has(file) && file.size <= (allowImages && isImageFile(file) ? IMAGE_MAX_BYTES : FILE_MAX_BYTES)) continue;
+      let path = "";
+      try {
+        path = _opts.localPath(file);
+      } catch {
+      }
+      if (path) inPlace.set(file, fileAttachment(file.name, path, file.size));
+    }
+  }
+  const leftOut = [...overflow].filter((file) => !inPlace.has(file)).map((file) => file.name);
+  const files = _files.filter((file) => !overflow.has(file) || inPlace.has(file));
   const uploadFile = _opts.uploadFile ?? (async (file: T, anyType?: boolean) => {
     if (!file.arrayBuffer) return null;
     return fileAttachmentFromFile(file as unknown as File, anyType);
   });
   const failed = (file: T, err: unknown): { uploadError: AttachProblem; uploadErrorText: string } => ({
     uploadError: err instanceof AttachError ? err.problem
-      : { kind: "upload-failed", name: file.name, reason: err instanceof Error ? err.message : "upload failed" },
+      : { kind: "upload-failed", name: file.name, reason: err instanceof Error ? err.message : "upload failed", ...serverErrorFields(err) },
     uploadErrorText: `${file.name}: ${err instanceof Error ? err.message : "upload failed"}`,
   });
   const results = await Promise.all(files.map(async (file): Promise<{
@@ -806,6 +900,8 @@ export async function intakeFiles<T extends DroppedFile & { type: string }>(
     uploadError?: AttachProblem;
     uploadErrorText?: string;
   }> => {
+    const located = inPlace.get(file);
+    if (located) return { attachments: [located], rejectedNames: [] };
     if (allowImages && isImageFile(file)) {
       try {
         const attachment = await uploadImage(file);

@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Loader2 } from "lucide-react";
-import { api, useStore, type InstanceInfo } from "@/state/store";
+import { api, type InstanceInfo } from "@/state/store";
+import { sameFields, useStoreActions, useStoreDispatch, useStoreSelector } from "@/state/store-select";
 import { t } from "@/lib/i18n";
+import { imeComposing } from "@/lib/send-key";
 import { keySaved } from "@/lib/product-events";
-import { addedServers } from "@/lib/openai-compat-endpoints";
+import { addedServers, isAddedServer } from "@/lib/openai-compat-endpoints";
 import type { OllamaStatus } from "../../shared/local-model";
 import { KEY_FIELD } from "./keys/KeyRow";
 import { OllamaStatusLine } from "./OllamaStatusLine";
@@ -17,7 +19,9 @@ const sameBase = (a: string | undefined, b: string) => a?.trim().replace(/\/+$/,
 
 /** Finds Ollama on this computer, or at an address someone enters, and adds it in one click: no key, no URL to type. */
 export function OllamaServer({ visible }: { visible: boolean }) {
-  const { state, dispatch, refreshInstances } = useStore();
+  const state = useStoreSelector((s) => ({ instances: s.instances, compatUrl: s.config?.openaiCompat?.url }), sameFields);
+  const dispatch = useStoreDispatch();
+  const { refreshInstances, refreshModels } = useStoreActions();
   const [address, setAddress] = useState("");
   const [status, setStatus] = useState<OllamaStatus | null>(null);
   const [checking, setChecking] = useState(false);
@@ -43,8 +47,21 @@ export function OllamaServer({ visible }: { visible: boolean }) {
     check("");
   }, [visible, check]);
 
+  // The added Ollama keeps the list it got when added; a model pulled since shows only in the check until that list reloads.
+  const compatUrl = state.compatUrl;
+  const reloaded = useRef<OllamaStatus | null>(null);
+  useEffect(() => {
+    if (status?.state !== "ready" || reloaded.current === status) return;
+    reloaded.current = status;
+    const base = ollamaBaseUrl(status.url);
+    const stale = state.instances.filter((instance) =>
+      (isAddedServer(instance) ? instance.url === base : instance.instanceId === "openaiCompat" && sameBase(compatUrl, base))
+      && status.models.some((model) => !instance.models.options.some((option) => option.id === model.name)));
+    for (const instance of stale) void refreshModels(instance.instanceId).catch(() => {});
+  }, [status, state.instances, compatUrl, refreshModels]);
+
   const target = status ? ollamaBaseUrl(status.url) : null;
-  const present = Boolean(target && (addedServers(state.instances).some((server) => server.url === target) || sameBase(state.config?.openaiCompat?.url, target)));
+  const present = Boolean(target && (addedServers(state.instances).some((server) => server.url === target) || sameBase(compatUrl, target)));
   const canAdd = Boolean(target && !present && !busy && !checking && (status?.state === "ready" || status?.state === "no-models"));
 
   const add = () => {
@@ -82,7 +99,7 @@ export function OllamaServer({ visible }: { visible: boolean }) {
           type="url"
           value={address}
           onChange={(event) => setAddress(event.target.value)}
-          onKeyDown={(event) => { if (event.key === "Enter") check(address.trim()); }}
+          onKeyDown={(event) => { if (!imeComposing(event.nativeEvent) && event.key === "Enter") check(address.trim()); }}
           placeholder="http://127.0.0.1:11434"
           aria-label={t("ollama.address")}
           spellCheck={false}

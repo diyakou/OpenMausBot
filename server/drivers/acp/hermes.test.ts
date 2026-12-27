@@ -1,18 +1,27 @@
-import { mkdtempSync, writeFileSync, mkdirSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { botBox } from "../../bot-box/box.ts";
+import * as boxPlan from "../../bot-box/plan.ts";
+import { serverOnlyHomePaths, signInMasks } from "../../bot-box/sign-in-masks.ts";
+import { ensureDirs } from "../../config.ts";
+import type { ProviderInstance } from "../../contracts.ts";
 import { resetPathCache } from "../../env-path.ts";
 
 import { removeTempDir } from "../../testing/cleanup.ts";
+import { recordEvents, type EventRecorder } from "../../testing/events.ts";
 import {
+  HermesAgentDriver,
   HERMES_ACP_MODELS_TIMEOUT_ENV,
   HERMES_ACP_MODELS_DEFAULT_TIMEOUT_MS,
   HERMES_CONFIG_MODEL_ID,
   HERMES_OPENMAUS_SCREENSHOT_COMPAT,
   HERMES_OPENMAUS_SCREENSHOT_COMPAT_MODEL,
   bindHermesScreenshotCompat,
+  ensureHermesInjectProvider,
   fetchHermesAcpModels,
   hermesAcpModelId,
   hermesConfiguredModel,
@@ -188,15 +197,18 @@ describe("hermesConfiguredModel", () => {
       custom: true,
     });
   });
-
-  it("does not map to an ACP model id, so no session/set_model is sent for it", () => {
-    expect(hermesAcpModelId(HERMES_CONFIG_MODEL_ID)).toBeNull();
-  });
 });
 
 describe("hermesAcpModelId", () => {
+  const dirs: string[] = [];
+  afterEach(async () => {
+    for (const dir of dirs.splice(0)) await removeTempDir(dir);
+  });
+
   it("forwards Hermes' own provider-scoped ids untouched", () => {
     expect(hermesAcpModelId("openrouter:qwen/qwen3.8-max")).toBe("openrouter:qwen/qwen3.8-max");
+    // Context-size suffixes in brackets are part of the catalog id, not decoration to strip or reject.
+    expect(hermesAcpModelId("prov:claude-opus-5-5[1m]")).toBe("prov:claude-opus-5-5[1m]");
     expect(hermesAcpModelId("openrouter:deepseek/deepseek-v4-flash")).toBe(
       "openrouter:deepseek/deepseek-v4-flash",
     );
@@ -206,13 +218,144 @@ describe("hermesAcpModelId", () => {
     expect(hermesAcpModelId("ollama::llama3")).toBe("custom:ollama:llama3");
   });
 
+  it("uses custom:<model> when Hermes' custom endpoint already points at that local host", () => {
+    const root = mkdtempSync(join(tmpdir(), "omb-hermes-custom-ollama-"));
+    dirs.push(root);
+    const hermesHome = join(root, ".hermes");
+    mkdirSync(hermesHome, { recursive: true });
+    writeFileSync(
+      join(hermesHome, "config.yaml"),
+      "model:\n  default: qwen-64k\n  provider: custom\n  base_url: http://localhost:11434/v1\n",
+    );
+    const env = { HERMES_HOME: hermesHome };
+    expect(hermesAcpModelId("ollama::qwen-64k:latest", env)).toBe("custom:qwen-64k:latest");
+    expect(ensureHermesInjectProvider("ollama::qwen-64k:latest", env)).toBe("custom:qwen-64k:latest");
+    expect(readFileSync(join(hermesHome, "config.yaml"), "utf8")).not.toContain("\n  ollama:\n");
+  });
+
+  it("avoids custom:<model> when the model tag would select another providers key", () => {
+    const root = mkdtempSync(join(tmpdir(), "omb-hermes-custom-qwen-clash-"));
+    dirs.push(root);
+    const hermesHome = join(root, ".hermes");
+    mkdirSync(hermesHome, { recursive: true });
+    writeFileSync(
+      join(hermesHome, "config.yaml"),
+      [
+        "model:",
+        "  default: qwen:latest",
+        "  provider: custom",
+        "  base_url: http://127.0.0.1:11434/v1",
+        "providers:",
+        "  qwen:",
+        "    base_url: http://example.test:8080/v1",
+        "",
+      ].join("\n"),
+    );
+    const env = { HERMES_HOME: hermesHome };
+    expect(hermesAcpModelId("ollama::qwen:latest", env)).toBe("custom:ollama:qwen:latest");
+    expect(ensureHermesInjectProvider("ollama::qwen:latest", env)).toBe("custom:ollama:qwen:latest");
+    expect(readFileSync(join(hermesHome, "config.yaml"), "utf8")).toContain("\n  ollama:\n");
+  });
+
+  it("avoids custom:<model> when a legacy custom_providers name matches the model tag", () => {
+    const root = mkdtempSync(join(tmpdir(), "omb-hermes-custom-providers-clash-"));
+    dirs.push(root);
+    const hermesHome = join(root, ".hermes");
+    mkdirSync(hermesHome, { recursive: true });
+    writeFileSync(
+      join(hermesHome, "config.yaml"),
+      [
+        "model:",
+        "  default: qwen:latest",
+        "  provider: custom",
+        "  base_url: http://127.0.0.1:11434/v1",
+        "custom_providers:",
+        "  - name: qwen",
+        "    base_url: http://example.test:8080/v1",
+        "",
+      ].join("\n"),
+    );
+    const env = { HERMES_HOME: hermesHome };
+    expect(hermesAcpModelId("ollama::qwen:latest", env)).toBe("custom:ollama:qwen:latest");
+    expect(ensureHermesInjectProvider("ollama::qwen:latest", env)).toBe("custom:ollama:qwen:latest");
+    expect(readFileSync(join(hermesHome, "config.yaml"), "utf8")).toContain("\n  ollama:\n");
+  });
+
+  it("reads providers.<name> when Hermes uses provider custom:<name>", () => {
+    const root = mkdtempSync(join(tmpdir(), "omb-hermes-custom-named-"));
+    dirs.push(root);
+    const hermesHome = join(root, ".hermes");
+    mkdirSync(hermesHome, { recursive: true });
+    writeFileSync(
+      join(hermesHome, "config.yaml"),
+      [
+        "model:",
+        "  default: remote-model",
+        "  provider: custom:remote",
+        "providers:",
+        "  custom:",
+        "    base_url: http://127.0.0.1:11434/v1",
+        "  remote:",
+        "    base_url: http://example.test:8080/v1",
+        "",
+      ].join("\n"),
+    );
+    const env = { HERMES_HOME: hermesHome };
+    expect(hermesAcpModelId("ollama::llama3", env)).toBe("custom:ollama:llama3");
+    expect(ensureHermesInjectProvider("ollama::llama3", env)).toBe("custom:ollama:llama3");
+    expect(readFileSync(join(hermesHome, "config.yaml"), "utf8")).toContain("\n  ollama:\n");
+  });
+
+  it("keeps custom:<name>:<model> when a named custom provider already points at the local host", () => {
+    const root = mkdtempSync(join(tmpdir(), "omb-hermes-custom-local-match-"));
+    dirs.push(root);
+    const hermesHome = join(root, ".hermes");
+    mkdirSync(hermesHome, { recursive: true });
+    writeFileSync(
+      join(hermesHome, "config.yaml"),
+      [
+        "model:",
+        "  default: llama3",
+        "  provider: custom:local",
+        "providers:",
+        "  local:",
+        "    base_url: http://127.0.0.1:11434/v1",
+        "  custom:",
+        "    base_url: http://example.test:8080/v1",
+        "",
+      ].join("\n"),
+    );
+    const env = { HERMES_HOME: hermesHome };
+    expect(hermesAcpModelId("ollama::qwen:latest", env)).toBe("custom:local:qwen:latest");
+    expect(ensureHermesInjectProvider("ollama::qwen:latest", env)).toBe("custom:local:qwen:latest");
+    expect(readFileSync(join(hermesHome, "config.yaml"), "utf8")).not.toContain("\n  ollama:\n");
+  });
+
+  it("keeps a different path from matching the local host endpoint", () => {
+    const root = mkdtempSync(join(tmpdir(), "omb-hermes-custom-path-"));
+    dirs.push(root);
+    const hermesHome = join(root, ".hermes");
+    mkdirSync(hermesHome, { recursive: true });
+    writeFileSync(
+      join(hermesHome, "config.yaml"),
+      "model:\n  default: other\n  provider: custom\n  base_url: http://127.0.0.1:11434/other/v1\n",
+    );
+    const env = { HERMES_HOME: hermesHome };
+    expect(hermesAcpModelId("ollama::llama3", env)).toBe("custom:ollama:llama3");
+  });
+
+  it("forwards already-mapped inject ids that include @ or +", () => {
+    expect(hermesAcpModelId("custom:omlx:model@q4")).toBe("custom:omlx:model@q4");
+    expect(hermesAcpModelId("custom:omlx:model+variant")).toBe("custom:omlx:model+variant");
+  });
+
   it("returns null for the config sentinel, so Hermes keeps its own default", () => {
     expect(hermesAcpModelId(HERMES_CONFIG_MODEL_ID)).toBeNull();
   });
 
   it("returns null for a bare word that names no provider", () => {
     expect(hermesAcpModelId("gpt-5")).toBeNull();
-});
+  });
 });
 
 describe("fetchHermesAcpModels probe deadline", () => {
@@ -470,8 +613,480 @@ describe("resolveHermesModels when Hermes has no model to list", () => {
       options: [{ id: HERMES_CONFIG_MODEL_ID, label: "anthropic/claude-opus-4.6 (Hermes config)", custom: true }],
     });
   });
+});
 
-  it("starts Hermes without choosing a model for the default entry", () => {
-    expect(hermesAcpModelId(HERMES_CONFIG_MODEL_ID)).toBeNull();
+const FAKE_ACP_CLI = join(dirname(fileURLToPath(import.meta.url)), "../../testing/fake-acp-cli.ts");
+const HERMES_SESSION_MODES = "default,accept_edits,dont_ask";
+
+describe("Hermes advertised ACP edit modes", () => {
+  let scratch: string;
+  let instance: ProviderInstance | undefined;
+  let recorder: EventRecorder | undefined;
+
+  beforeEach(() => {
+    ensureDirs();
+    scratch = mkdtempSync(join(tmpdir(), "omb-hermes-modes-"));
+  });
+
+  afterEach(async () => {
+    recorder?.stop();
+    await instance?.dispose();
+    instance = undefined;
+    recorder = undefined;
+    await removeTempDir(scratch);
+  });
+
+  async function create(environment: Record<string, string> = {}) {
+    const hermesHome = join(scratch, ".hermes");
+    mkdirSync(hermesHome, { recursive: true });
+    instance = await HermesAgentDriver.create({
+      instanceId: `hermes-modes-${Math.random().toString(36).slice(2)}`,
+      displayName: "Hermes",
+      enabled: true,
+      environment: {
+        HOME: scratch,
+        USERPROFILE: scratch,
+        HERMES_HOME: hermesHome,
+        OPENMAUSBOT_PROBE_LOCAL_INJECT: "0",
+        FAKE_ACP_DUMP: join(scratch, "launch.json"),
+        ...environment,
+      },
+      config: { cli: FAKE_ACP_CLI, fullAuto: false },
+    });
+    recorder = recordEvents(instance.adapter);
+    return { instance, recorder };
+  }
+
+  const dumpFile = () => join(scratch, "launch.json");
+  const configCalls = () =>
+    existsSync(`${dumpFile()}.config.json`)
+      ? (JSON.parse(readFileSync(`${dumpFile()}.config.json`, "utf8")) as Array<{ method: string; params: any }>)
+      : [];
+  const modeCalls = () => configCalls().filter((call) => call.method === "session/set_mode").map((call) => call.params.modeId);
+
+  it("maps approval modes onto advertised Hermes session modes across pooled turns without respawning", async () => {
+    const launches = join(scratch, "launches");
+    const { instance, recorder } = await create({
+      FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES,
+      FAKE_ACP_LAUNCH_COUNT_FILE: launches,
+    });
+    const runTurn = async (approvalMode: "edits" | "ask" | "auto" | "full") => {
+      const { turnId } = await instance.adapter.sendTurn({
+        threadId: "t-hermes-modes",
+        text: `turn-${approvalMode}`,
+        cwd: scratch,
+        approvalMode,
+      });
+      const done = await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+      expect(done).toMatchObject({ ok: true });
+    };
+
+    await runTurn("edits");
+    expect(modeCalls()).toEqual(["accept_edits"]);
+    // Same level on the pooled session already matches currentModeId, so no redundant RPC.
+    await runTurn("edits");
+    expect(modeCalls()).toEqual(["accept_edits"]);
+
+    await runTurn("ask");
+    expect(modeCalls()).toEqual(["accept_edits", "default"]);
+
+    // Full access keeps Hermes' default mode, so every request still reaches the app and its safety floor.
+    await runTurn("full");
+    expect(modeCalls()).toEqual(["accept_edits", "default"]);
+
+    // Engines without a native auto reviewer stay in ask/default rather than escalating.
+    await runTurn("auto");
+    expect(modeCalls()).toEqual(["accept_edits", "default"]);
+
+    expect(Number(readFileSync(launches, "utf8"))).toBe(1);
+  });
+
+  it("applies the target mode when resuming a session via session/load", async () => {
+    const { instance, recorder } = await create({ FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES });
+    const { turnId } = await instance.adapter.sendTurn({
+      threadId: "t-hermes-resume",
+      text: "resume with edits",
+      cwd: scratch,
+      approvalMode: "edits",
+      resumeCursor: "fake-acp-session",
+    });
+    const done = await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    expect(done).toMatchObject({ ok: true });
+    expect(configCalls()).toContainEqual({
+      method: "session/set_mode",
+      params: { sessionId: "fake-acp-session", modeId: "accept_edits" },
+    });
+  });
+
+  it("leaves behavior unchanged when Hermes advertises no session modes", async () => {
+    const { instance, recorder } = await create();
+    const { turnId } = await instance.adapter.sendTurn({
+      threadId: "t-hermes-legacy",
+      text: "legacy session",
+      cwd: scratch,
+      approvalMode: "edits",
+    });
+    const done = await recorder.until((event) => event.type === "turn.completed" && event.turnId === turnId);
+    expect(done).toMatchObject({ ok: true });
+    expect(modeCalls()).toEqual([]);
+  });
+
+  it("fails closed and retires the session when session/set_mode is rejected", async () => {
+    const launches = join(scratch, "launches-fail");
+    const { instance, recorder } = await create({
+      FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES,
+      FAKE_ACP_MODE: "no-session-config",
+      FAKE_ACP_LAUNCH_COUNT_FILE: launches,
+    });
+    const first = await instance.adapter.sendTurn({
+      threadId: "t-hermes-mode-fail",
+      text: "first",
+      cwd: scratch,
+      approvalMode: "edits",
+    });
+    const done1 = await recorder.until((event) => event.type === "turn.completed" && event.turnId === first.turnId);
+    expect(done1).toMatchObject({ ok: false, stopReason: "rpc_error" });
+    expect(recorder.events.some((event) => event.type === "runtime.error" && event.message.includes("session/set_mode"))).toBe(true);
+
+    // Next turn must spawn a fresh process because approvalUnconfirmed retired the session.
+    const second = await instance.adapter.sendTurn({
+      threadId: "t-hermes-mode-fail",
+      text: "second",
+      cwd: scratch,
+      approvalMode: "edits",
+    });
+    await recorder.until((event) => event.type === "turn.completed" && event.turnId === second.turnId);
+    expect(Number(readFileSync(launches, "utf8"))).toBe(2);
+  });
+
+  it("refreshes cached currentModeId from idle current_mode_update notifications and ignores replays", async () => {
+    const { instance, recorder } = await create({
+      FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES,
+      FAKE_ACP_IDLE_MODE_UPDATE: "dont_ask",
+    });
+    const first = await instance.adapter.sendTurn({
+      threadId: "t-hermes-idle-update",
+      text: "turn-1",
+      cwd: scratch,
+      approvalMode: "ask",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === first.turnId)).toMatchObject({ ok: true });
+    expect(modeCalls()).toEqual([]);
+
+    // Wait for the out-of-band notification emitted while idle after turn 1 settles.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    const second = await instance.adapter.sendTurn({
+      threadId: "t-hermes-idle-update",
+      text: "turn-2",
+      cwd: scratch,
+      approvalMode: "ask",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === second.turnId)).toMatchObject({ ok: true });
+    expect(modeCalls()).toEqual(["default"]);
+
+    await instance.dispose();
+    recorder.stop();
+
+    const replayDump = join(scratch, "replay.json");
+    const replayUpdates = join(scratch, "replay-updates.json");
+    writeFileSync(replayUpdates, JSON.stringify([
+      { sessionId: "fake-acp-session", _meta: { isReplay: true }, update: { sessionUpdate: "current_mode_update", currentModeId: "dont_ask" } },
+    ]));
+    const replayRun = await create({
+      FAKE_ACP_DUMP: replayDump,
+      FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES,
+      FAKE_ACP_UPDATES_FILE: replayUpdates,
+    });
+    for (const text of ["replay-1", "replay-2"]) {
+      const turn = await replayRun.instance.adapter.sendTurn({
+        threadId: "t-hermes-replay-mode",
+        text,
+        cwd: scratch,
+        approvalMode: "ask",
+      });
+      expect(await replayRun.recorder.until((event) => event.type === "turn.completed" && event.turnId === turn.turnId)).toMatchObject({ ok: true });
+    }
+    replayRun.recorder.stop();
+    expect(existsSync(`${replayDump}.config.json`)).toBe(false);
+  });
+
+  it("fails closed and retires the pooled session when advertised modes omit the requested level", async () => {
+    const launches = join(scratch, "launches-unmatched");
+    const { instance, recorder } = await create({
+      FAKE_ACP_SESSION_MODES: "default,dont_ask",
+      FAKE_ACP_LAUNCH_COUNT_FILE: launches,
+    });
+
+    const fullTurn = await instance.adapter.sendTurn({
+      threadId: "t-hermes-unmatched",
+      text: "run full",
+      cwd: scratch,
+      approvalMode: "full",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === fullTurn.turnId)).toMatchObject({ ok: true });
+    expect(modeCalls()).toEqual([]);
+
+    const editsTurn = await instance.adapter.sendTurn({
+      threadId: "t-hermes-unmatched",
+      text: "try edits",
+      cwd: scratch,
+      approvalMode: "edits",
+    });
+    const failed = await recorder.until((event) => event.type === "turn.completed" && event.turnId === editsTurn.turnId);
+    expect(failed).toMatchObject({ ok: false, stopReason: "rpc_error" });
+    expect(recorder.events.some((event) => event.type === "runtime.error" && event.message.includes("did not advertise an ACP mode"))).toBe(true);
+    expect(modeCalls()).toEqual([]);
+
+    // Pooled process must have been retired so the next turn starts a fresh session.
+    const askTurn = await instance.adapter.sendTurn({
+      threadId: "t-hermes-unmatched",
+      text: "back to ask",
+      cwd: scratch,
+      approvalMode: "ask",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === askTurn.turnId)).toMatchObject({ ok: true });
+    expect(Number(readFileSync(launches, "utf8"))).toBe(2);
+  });
+
+  it("keeps a same-chunk current_mode_update after session/set_mode and aborts session/prompt when mode drifts", async () => {
+    const rpcLog = join(scratch, "rpc-same-chunk.jsonl");
+    const promptCount = () => existsSync(rpcLog)
+      ? readFileSync(rpcLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { method: string }).filter((e) => e.method === "session/prompt").length
+      : 0;
+    const { instance, recorder } = await create({
+      FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES,
+      FAKE_ACP_MODE_UPDATE_AFTER_SET_MODE: "default:dont_ask",
+      FAKE_ACP_RPC_APPEND_FILE: rpcLog,
+    });
+
+    const editsTurn = await instance.adapter.sendTurn({
+      threadId: "t-hermes-same-chunk",
+      text: "turn-edits",
+      cwd: scratch,
+      approvalMode: "edits",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === editsTurn.turnId)).toMatchObject({ ok: true });
+    expect(promptCount()).toBe(1);
+
+    const askDriftTurn = await instance.adapter.sendTurn({
+      threadId: "t-hermes-same-chunk",
+      text: "turn-ask-drift",
+      cwd: scratch,
+      approvalMode: "ask",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === askDriftTurn.turnId)).toMatchObject({ ok: false, stopReason: "rpc_error" });
+    expect(recorder.events.some((event) => event.type === "runtime.error" && event.message.includes("changed mode before the prompt"))).toBe(true);
+    expect(promptCount()).toBe(1);
+
+    const askRecoveredTurn = await instance.adapter.sendTurn({
+      threadId: "t-hermes-same-chunk",
+      text: "turn-ask-recover",
+      cwd: scratch,
+      approvalMode: "ask",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === askRecoveredTurn.turnId)).toMatchObject({ ok: true });
+    expect(promptCount()).toBe(2);
+    expect(modeCalls()).toEqual(["accept_edits", "default", "default"]);
+  });
+
+  it("rechecks currentModeId after configureSession before dispatching session/prompt when mode drifts during set_model", async () => {
+    const rpcLog = join(scratch, "rpc-set-model.jsonl");
+    const promptCount = () => existsSync(rpcLog)
+      ? readFileSync(rpcLog, "utf8").trim().split("\n").filter(Boolean).map((line) => JSON.parse(line) as { method: string }).filter((e) => e.method === "session/prompt").length
+      : 0;
+    const { instance, recorder } = await create({
+      FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES,
+      FAKE_ACP_MODE_UPDATE_ON_SET_MODEL: "dont_ask",
+      FAKE_ACP_RPC_APPEND_FILE: rpcLog,
+    });
+
+    const driftedTurn = await instance.adapter.sendTurn({
+      threadId: "t-hermes-set-model-drift",
+      text: "turn-1",
+      cwd: scratch,
+      approvalMode: "ask",
+      model: "openrouter:qwen/qwen3.8-max",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === driftedTurn.turnId)).toMatchObject({ ok: false, stopReason: "rpc_error" });
+    expect(recorder.events.some((event) => event.type === "runtime.error" && event.message.includes("changed mode before the prompt"))).toBe(true);
+    expect(promptCount()).toBe(0);
+    expect(modeCalls()).toEqual([]);
+
+    const recoveredTurn = await instance.adapter.sendTurn({
+      threadId: "t-hermes-set-model-drift",
+      text: "turn-2",
+      cwd: scratch,
+      approvalMode: "ask",
+      model: "openrouter:qwen/qwen3.8-max",
+    });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === recoveredTurn.turnId)).toMatchObject({ ok: true });
+    expect(promptCount()).toBe(1);
+    expect(modeCalls()).toEqual(["default"]);
+  });
+
+  it("sends the turn's effort as reasoning_effort and resets it on a turn without one", async () => {
+    const { instance, recorder } = await create({ FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES, FAKE_ACP_EXTRA_CONFIG_IDS: "reasoning_effort" });
+    const effortCalls = () => configCalls()
+      .filter((call) => call.method === "session/set_config_option" && call.params.configId === "reasoning_effort")
+      .map((call) => call.params.value);
+
+    const highTurn = await instance.adapter.sendTurn({ threadId: "t-hermes-effort", text: "think hard", cwd: scratch, effort: "high" });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === highTurn.turnId)).toMatchObject({ ok: true });
+    const plainTurn = await instance.adapter.sendTurn({ threadId: "t-hermes-effort", text: "plain", cwd: scratch });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === plainTurn.turnId)).toMatchObject({ ok: true });
+    expect(effortCalls()).toEqual(["high", "default"]);
+  });
+
+  it("runs the turn when an older Hermes refuses reasoning_effort", async () => {
+    const { instance, recorder } = await create({ FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES });
+    const turn = await instance.adapter.sendTurn({ threadId: "t-hermes-old-effort", text: "think hard", cwd: scratch, effort: "high" });
+    expect(await recorder.until((event) => event.type === "turn.completed" && event.turnId === turn.turnId)).toMatchObject({ ok: true });
+  });
+});
+
+describe("Hermes explicit existing profile", () => {
+  it("requires explicit absolute home and executable paths, without changing the standard driver defaults", () => {
+    expect(HermesAgentDriver.decodeConfig({})).toMatchObject({ cli: "hermes" });
+    expect(() => HermesAgentDriver.decodeConfig({ profileHome: "relative" })).toThrow(/profileHome/);
+    expect(() => HermesAgentDriver.decodeConfig({ profileHome: join(tmpdir(), "profile") })).toThrow(/config.cli/);
+  });
+
+  it.skipIf(!process.getuid?.())("refuses a missing profile without creating it or trying another home", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-hermes-profile-missing-"));
+    try {
+      const missing = join(scratch, "missing-profile");
+      await expect(HermesAgentDriver.create({
+        instanceId: "missing-hermes-profile", displayName: "Existing Hermes", enabled: true,
+        environment: { HERMES_HOME: join(scratch, "unselected") },
+        config: { cli: FAKE_ACP_CLI, fullAuto: false, profileHome: missing },
+      })).rejects.toThrow(/No replacement profile was created/);
+      expect(existsSync(missing)).toBe(false);
+      expect(existsSync(join(scratch, "unselected"))).toBe(false);
+    } finally { await removeTempDir(scratch); }
+  });
+
+  it.skipIf(!process.getuid?.())("rejects a valid existing profile whose resolved path is private to the active bot box", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-hermes-profile-private-"));
+    const profileHome = join(scratch, "my-hermes");
+    const link = join(scratch, "selected-profile");
+    const enabled = vi.spyOn(botBox, "enabled").mockReturnValue(true);
+    const privatePath = vi.spyOn(boxPlan, "privateBoxPath").mockReturnValue(true);
+    try {
+      mkdirSync(profileHome);
+      symlinkSync(profileHome, link);
+      const config = join(profileHome, "config.yaml");
+      writeFileSync(config, "model: fixture-owner-model\n");
+      await expect(HermesAgentDriver.create({
+        instanceId: "private-hermes-profile", displayName: "Existing Hermes", enabled: true,
+        environment: { HERMES_HOME: join(scratch, "unselected") },
+        config: { cli: FAKE_ACP_CLI, fullAuto: false, profileHome: link },
+      })).rejects.toThrow(/path private to the bot box/);
+      expect(privatePath).toHaveBeenCalledWith(realpathSync(profileHome));
+      expect(readFileSync(config, "utf8")).toBe("model: fixture-owner-model\n");
+      expect(existsSync(join(scratch, "unselected"))).toBe(false);
+    } finally {
+      privatePath.mockRestore();
+      enabled.mockRestore();
+      await removeTempDir(scratch);
+    }
+  });
+
+  it.skipIf(!process.getuid?.())("rejects a profile beneath a server-only folder, including its resolved alias", async () => {
+    const scratch = realpathSync(mkdtempSync(join(tmpdir(), "omb-hermes-profile-hidden-")));
+    const serverHome = join(scratch, "server-home");
+    const dataDir = join(serverHome, ".openmausbot");
+    const hidden = join(serverHome, "private-folder");
+    const profileHome = join(hidden, "hermes");
+    const selected = join(scratch, "selected-profile");
+    const launchMarker = join(scratch, "acp-started");
+    const cli = join(scratch, "hermes");
+    const isHidden = vi.spyOn(botBox, "hidesServerHomePath").mockImplementation((path) =>
+      serverOnlyHomePaths(serverHome, dataDir).some((base) => boxPlan.under(path, base)));
+    try {
+      mkdirSync(profileHome, { recursive: true });
+      symlinkSync(hidden, join(serverHome, ".omb-edge"));
+      symlinkSync(profileHome, selected);
+      const config = join(profileHome, "config.yaml");
+      writeFileSync(config, "model: fixture-owner-model\n");
+      writeFileSync(cli, `#!/bin/sh\ntouch '${launchMarker}'\n`, { mode: 0o700 });
+      expect(signInMasks({ home: serverHome, dataDir, env: {} }).hidden).toEqual([hidden]);
+      for (const path of [join(serverHome, ".omb-edge", "hermes"), selected]) {
+        await expect(HermesAgentDriver.create({
+          instanceId: "hidden-hermes-profile", displayName: "Existing Hermes", enabled: true,
+          environment: { HOME: scratch, HERMES_HOME: join(scratch, "unselected") },
+          config: { cli, fullAuto: false, profileHome: path },
+        })).rejects.toThrow(/server-only directory hidden by the bot box/);
+      }
+      expect(isHidden).toHaveBeenCalledWith(profileHome);
+      const overlaps = vi.spyOn(botBox, "overlapsServerData").mockReturnValue(true);
+      try {
+        await expect(HermesAgentDriver.create({
+          instanceId: "protected-hermes-profile", displayName: "Existing Hermes", enabled: true,
+          environment: { HOME: scratch, HERMES_HOME: join(scratch, "unselected") },
+          config: { cli, fullAuto: false, profileHome: selected },
+        })).rejects.toThrow(/protected server-data directory/);
+        expect(overlaps).toHaveBeenCalledWith(profileHome);
+      } finally {
+        overlaps.mockRestore();
+      }
+      expect(existsSync(launchMarker)).toBe(false);
+      expect(existsSync(join(scratch, "unselected"))).toBe(false);
+      expect(readFileSync(config, "utf8")).toBe("model: fixture-owner-model\n");
+    } finally {
+      isHidden.mockRestore();
+      await removeTempDir(scratch);
+    }
+  });
+
+  it.skipIf(!process.getuid?.())("uses the installed CLI and exact profile on an ACP turn, leaving its configuration intact", async () => {
+    const scratch = mkdtempSync(join(tmpdir(), "omb-hermes-existing-"));
+    let instance: ProviderInstance | undefined;
+    let recorder: EventRecorder | undefined;
+    try {
+      const profileHome = join(scratch, "my-hermes");
+      mkdirSync(profileHome);
+      const config = join(profileHome, "config.yaml");
+      const original = "model:\n  default: fixture-owner-model\n";
+      writeFileSync(config, original, { mode: 0o600 });
+      writeFileSync(join(profileHome, "SOUL.md"), "fixture identity");
+      const memoryDir = join(profileHome, "memories");
+      mkdirSync(memoryDir);
+      writeFileSync(join(memoryDir, "MEMORY.md"), "fixture memory");
+      const cli = join(scratch, "hermes");
+      const log = join(scratch, "profile-check.json");
+      writeFileSync(cli, `#!/usr/bin/env node
+const { readFileSync, writeFileSync } = require("node:fs");
+const { join } = require("node:path");
+const home = process.env.HERMES_HOME;
+if (process.argv.includes("acp")) {
+  writeFileSync(${JSON.stringify(log)}, JSON.stringify({
+    home, identity: readFileSync(join(home, "SOUL.md"), "utf8"),
+    memory: readFileSync(join(home, "memories", "MEMORY.md"), "utf8"),
+  }));
+}
+import(${JSON.stringify(pathToFileURL(FAKE_ACP_CLI).href)});
+`, { mode: 0o700 });
+      const empty = join(scratch, "wrong-profile");
+      instance = await HermesAgentDriver.create({
+        instanceId: "selected-hermes-profile", displayName: "Existing Hermes", enabled: true,
+        environment: { HOME: scratch, HERMES_HOME: empty, OPENMAUSBOT_PROBE_LOCAL_INJECT: "0", FAKE_ACP_SESSION_MODES: HERMES_SESSION_MODES },
+        config: { cli, fullAuto: false, profileHome },
+      });
+      recorder = recordEvents(instance.adapter);
+      expect(existsSync(log)).toBe(false);
+      const { turnId } = await instance.adapter.sendTurn({ threadId: "profile-turn", text: "check profile binding",
+        model: HERMES_CONFIG_MODEL_ID, cwd: scratch, approvalMode: "ask" });
+      expect(await recorder.until((e) => e.type === "turn.completed" && e.turnId === turnId)).toMatchObject({ ok: true });
+      expect(JSON.parse(readFileSync(log, "utf8"))).toEqual({
+        home: realpathSync(profileHome), identity: "fixture identity", memory: "fixture memory",
+      });
+      expect(readFileSync(config, "utf8")).toBe(original);
+      expect(existsSync(empty)).toBe(false);
+    } finally {
+      recorder?.stop();
+      await instance?.dispose();
+      await removeTempDir(scratch);
+    }
   });
 });

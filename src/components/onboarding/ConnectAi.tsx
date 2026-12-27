@@ -1,14 +1,27 @@
 import { X } from "lucide-react";
 import { t } from "@/lib/i18n";
+import { useConnectAiPlace, useDialogOpened } from "@/lib/connect-ai-events";
 import { HoushiarSetup } from "../HoushiarSetup";
 import type { WelcomeAiNow } from "./welcome-ai";
 
-export function ConnectAi(_props: { hosted?: boolean; tested: WelcomeAiNow | null }) {
-  return <HoushiarSetup />;
+type ConnectAiProps = { hosted?: boolean; tested: WelcomeAiNow | null; onChoose?: (instanceId: string) => void };
+
+export function ConnectAi({ tested, onChoose }: ConnectAiProps) {
+  const failed = tested?.instance.instanceId === "houshiar" && tested.state === "failed";
+  return <>
+    <HoushiarSetup checking={tested?.state === "testing"} failed={failed} onLoaded={() => {
+      onChoose?.("houshiar");
+      if (failed) tested.retry();
+    }} />
+    {failed && <div className="mt-2 text-[13px]">
+      <p role="alert" className="text-danger">{tested.error ?? t("onboarding.engines.noAnswer", { name: tested.instance.displayName })}</p>
+      <button type="button" className="ui-button mt-2" onClick={tested.retry}>{t("common.checkAgain")}</button>
+    </div>}
+  </>;
 }
 
-/** "Connect an AI": every way to connect one, over the first screen or the chat, until it is closed. */
-export function ConnectAiDialog({ hosted = false, tested, onClose }: { hosted?: boolean; tested: WelcomeAiNow | null; onClose: () => void }) {
+export function ConnectAiDialog({ onClose, ...props }: ConnectAiProps & { onClose: () => void }) {
+  useDialogOpened(useConnectAiPlace());
   return (
     <div
       className="ui-scrim fixed inset-0 z-[60] flex items-center justify-center p-4"
@@ -36,7 +49,7 @@ export function ConnectAiDialog({ hosted = false, tested, onClose }: { hosted?: 
         </div>
         <div className="ui-modal-divider shrink-0" />
         <div className="min-h-0 overflow-y-auto p-4 [scrollbar-width:thin]">
-          <ConnectAi hosted={hosted} tested={tested} />
+          <ConnectAi {...props} />
         </div>
       </div>
     </div>

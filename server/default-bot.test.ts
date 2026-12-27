@@ -8,19 +8,20 @@ import { chiefLevel, readTeamRolesWith } from "./chief-level.ts";
 import { DATA_DIR } from "./config.ts";
 import type { ModelSelection } from "./contracts.ts";
 import { defaultBotPatchRefusal, ensureDefaultBot } from "./default-bot.ts";
+import { writeMemoryDoc } from "./memory-store.ts";
 import * as mdb from "./message-db.ts";
 import { Store, type BotRecord } from "./store.ts";
 import { availableTools, catalogProfileFromEnv } from "./drivers/agents-catalog.ts";
 import { createBrief } from "./host/brief.ts";
 
 const selection = (): ModelSelection => ({ instanceId: "claude", model: "claude-sonnet-5" });
-const placeHoshAgents = (store: Store) => store.bots.filter((bot) => bot.defaultBot && !bot.defaultBot.person);
+const placeMausBots = (store: Store) => store.bots.filter((bot) => bot.defaultBot && !bot.defaultBot.person);
 const intros = (store: Store, bot: BotRecord) => (bot.tasks ?? []).flatMap((task) => store.messagesFor(task.threadId)).filter((message) => message.helperIntro);
 const boot = (store: Store) => ensureDefaultBot(store, { dataDir: DATA_DIR });
 /** Who the daily brief comes from, as the server picks it. */
 const briefChief = (store: Store) => createBrief({ store, dataDir: DATA_DIR, hosted: false, watching: () => true, mainThread: (id) => store.bot(id)?.threadId,
   threadBusy: () => false, notify: () => {}, runs: () => [], needsYou: () => [], engineName: () => "Claude", hostTimeZone: () => "UTC", language: () => undefined, session: () => null,
-  address: () => undefined, failRun: () => {}, keep: () => {}, items: () => null }).chief();
+  address: () => undefined, addressOf: () => undefined, failRun: () => {}, keep: () => {}, items: () => null }).chief();
 /** A new install from before HoshAgent was marked: its first bot was HoshAgent in silver, made its Chief. */
 function seededBefore(store: Store): BotRecord {
   const seeded = store.createBot({ name: "HoshAgent", color: "silver" });
@@ -41,7 +42,7 @@ describe("HoshAgent, every person's helper", () => {
     again.seedIfEmpty();
     boot(again);
     expect(again.bots).toHaveLength(1);
-    const maus = placeHoshAgents(again)[0]!;
+    const maus = placeMausBots(again)[0]!;
     expect(maus).toMatchObject({ name: "HoshAgent", color: "chrome", chiefOfStaff: true, defaultBot: {} });
     expect(intros(again, maus)).toHaveLength(1);
   });
@@ -54,6 +55,17 @@ describe("HoshAgent, every person's helper", () => {
     const fox = store.createBot({ name: "Fox", reportsTo: "ada@acme.test" } as never);
     expect(canReach(own, fox)).toBe(false);
     expect(canManage(own, fox)).toBe(false);
+  });
+
+  it("shows a new HoshAgent as HoshAgent from its first frame, so no page takes it for one that was demoted", () => {
+    const store = new Store(selection);
+    store.seedIfEmpty({ defaultBot: false });
+    const shown: unknown[] = [], opened: unknown[] = [];
+    store.onChange((change) => { if (change.type === "bot") shown.push(store.bot(change.botId)?.defaultBot); });
+    ensureDefaultBot(store, { dataDir: DATA_DIR, person: "ada@acme.test", team: "Acme", opened: (bot) => opened.push(bot.defaultBot) });
+    expect(opened).toEqual([{ person: "ada@acme.test" }]);
+    expect(shown.length).toBeGreaterThan(0);
+    expect(shown).toEqual(shown.map(() => ({ person: "ada@acme.test" })));
   });
 
   it("gives an existing install without one a HoshAgent once on update, beside its Chief, which stays exactly as it was", () => {
@@ -70,7 +82,7 @@ describe("HoshAgent, every person's helper", () => {
     expect(intros(store, maus)).toHaveLength(1);
     const restarted = new Store(selection);
     boot(restarted);
-    expect(placeHoshAgents(restarted).map((bot) => bot.id)).toEqual([maus.id]);
+    expect(placeMausBots(restarted).map((bot) => bot.id)).toEqual([maus.id]);
     expect(restarted.bots).toHaveLength(3);
     expect(restarted.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([chief.id]);
   });
@@ -183,7 +195,7 @@ describe("HoshAgent, every person's helper", () => {
     store.patchBot(maus.id, { name: "Jarvis", color: "blue" });
     const restarted = new Store(selection);
     boot(restarted);
-    expect(placeHoshAgents(restarted).map((bot) => [bot.id, bot.name])).toEqual([[maus.id, "Jarvis"]]);
+    expect(placeMausBots(restarted).map((bot) => [bot.id, bot.name])).toEqual([[maus.id, "Jarvis"]]);
     expect(chiefLevel(restarted.bot(maus.id))).toBe(true);
     expect(restarted.bots).toHaveLength(3);
   });
@@ -228,7 +240,7 @@ describe("HoshAgent, every person's helper", () => {
     store.patchBot(maus.id, { sidebarHidden: true });
     const restarted = new Store(selection);
     boot(restarted);
-    expect(placeHoshAgents(restarted).map((bot) => [bot.id, bot.sidebarHidden])).toEqual([[maus.id, true]]);
+    expect(placeMausBots(restarted).map((bot) => [bot.id, bot.sidebarHidden])).toEqual([[maus.id, true]]);
     restarted.patchBot(maus.id, { sidebarHidden: false });
     expect(new Store(selection).bot(maus.id)?.sidebarHidden).toBe(false);
   });
@@ -260,7 +272,7 @@ describe("HoshAgent, every person's helper", () => {
     const second = store.createBot({ name: "HoshAgent 2" });
     store.patchBot(second.id, { defaultBot: {} });
     expect(boot(store)?.id).toBe(first.id);
-    expect(placeHoshAgents(store).map((bot) => bot.id)).toEqual([first.id]);
+    expect(placeMausBots(store).map((bot) => bot.id)).toEqual([first.id]);
   });
 
   it("gives each Team Cloud member their own private HoshAgent, and the team no HoshAgent of its own", () => {
@@ -296,7 +308,10 @@ describe("HoshAgent, every person's helper", () => {
 
   describe("moves", () => {
     const OWNER = { person: "p_owner0000000000000000", name: "Amit" };
-    const deps = (store: Store): MoveKindsDeps => ({ dataDir: DATA_DIR, store, routines: () => null, calls: () => null, webhooks: () => null, appEvents: () => null,
+    let automations: { routines?: unknown[]; webhooks?: unknown[] } = {};
+    beforeEach(() => { automations = {}; });
+    const deps = (store: Store): MoveKindsDeps => ({ dataDir: DATA_DIR, store, routines: () => (automations.routines ? { listRoutines: () => automations.routines, listRuns: () => [] } : null), calls: () => null,
+      webhooks: () => (automations.webhooks ? { list: () => automations.webhooks } : null), appEvents: () => null,
       claudeCodeSkills: () => [], instanceExists: () => true, owner: () => OWNER, ownRoutine: () => {} } as unknown as MoveKindsDeps);
     async function arrive(store: Store, id: string, record: Record<string, unknown>, computer?: string, extra: Record<string, unknown> = {}) {
       let status = 0;
@@ -311,10 +326,10 @@ describe("HoshAgent, every person's helper", () => {
       const cloud = new Store(selection);
       cloud.seedIfEmpty();
       boot(cloud);
-      const starter = placeHoshAgents(cloud)[0]!;
+      const starter = placeMausBots(cloud)[0]!;
       const arrivingMaus = cloud.createBot({ name: "HoshAgent" }, { id: "desk-maus-000001", seedMessages: false });
       expect(await arrive(cloud, arrivingMaus.id, fields({ defaultBot: {}, sidebarHidden: true, welcomed: true }))).toBe(200);
-      expect(placeHoshAgents(cloud).map((bot) => bot.id)).toEqual([arrivingMaus.id]);
+      expect(placeMausBots(cloud).map((bot) => bot.id)).toEqual([arrivingMaus.id]);
       expect(cloud.bot(arrivingMaus.id)).toMatchObject({ sidebarHidden: true, welcomed: true });
       expect(cloud.bot(starter.id)).toMatchObject({ chiefOfStaff: true });
       expect(cloud.bot(starter.id)?.hidden).toBeFalsy();
@@ -323,19 +338,136 @@ describe("HoshAgent, every person's helper", () => {
       expect(cloud.bot(starter.id)).toMatchObject({ hidden: true });
       expect(cloud.bot(starter.id)?.defaultBot).toBeUndefined();
       expect(cloud.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([pixel.id]);
-      expect(placeHoshAgents(cloud).map((bot) => bot.id)).toEqual([arrivingMaus.id]);
+      expect(placeMausBots(cloud).map((bot) => bot.id)).toEqual([arrivingMaus.id]);
+    });
+
+    it("a copy to a My Cloud nobody used: this computer's HoshAgent arriving first becomes the one HoshAgent and the Chief, and the unused one is archived", async () => {
+      const cloud = new Store(selection);
+      cloud.seedIfEmpty();
+      boot(cloud);
+      const starter = placeMausBots(cloud)[0]!;
+      expect(cloud.bot(starter.id)).toMatchObject({ chiefOfStaff: true });
+      const nova = cloud.createBot({ name: "Nova" }, { id: "desk-nova-000010", seedMessages: false });
+      expect(await arrive(cloud, nova.id, fields({ pinned: true }), "Amit's MacBook", { copy: true, first: true })).toBe(200);
+      expect(cloud.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([starter.id]);
+      const arriving = cloud.createBot({ name: "HoshAgent" }, { id: "desk-maus-000011", seedMessages: false });
+      cloud.appendMessage(arriving.threadId, { role: "user", kind: "text", text: "Hi" });
+      // It was not the Chief on its computer, and it is the one the person talks to: it is the Chief here.
+      // Nova is one this copy made a moment ago, and nothing of its chats is here yet: the place is still as it was made.
+      expect(await arrive(cloud, arriving.id, fields({ defaultBot: {}, welcomed: true, managedSections: ["General"] }), "Amit's MacBook", { copy: true, first: true, sourceDefault: true, bringing: [nova.id] })).toBe(200);
+      expect(cloud.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([arriving.id]);
+      expect(cloud.bot(arriving.id)).toMatchObject({ name: "HoshAgent", managedSections: ["General"] });
+      expect(placeMausBots(cloud).map((bot) => bot.id)).toEqual([arriving.id]);
+      expect(cloud.bot(starter.id)).toMatchObject({ hidden: true });
+      expect([cloud.bot(starter.id)?.defaultBot, Boolean(cloud.bot(starter.id)?.chiefOfStaff)]).toEqual([undefined, false]);
+      expect(cloud.bots.filter((bot) => !bot.hidden && bot.name === "HoshAgent").map((bot) => bot.id)).toEqual([arriving.id]);
+      expect(boot(cloud)?.id).toBe(arriving.id);
+      // A later copy sends none of the Chief's fields; were they sent, they would change nothing.
+      cloud.setChiefOfStaff(nova.id);
+      expect(await arrive(cloud, arriving.id, fields({ defaultBot: {}, chiefOfStaff: true, managedSections: ["Other"] }), "Amit's MacBook", { copy: true, sourceDefault: true })).toBe(200);
+      expect(cloud.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([nova.id]);
+      expect(cloud.bot(arriving.id)?.managedSections).toBeUndefined();
+    });
+
+    describe("a copy leaves the Chief on a My Cloud where anything at all was done, though nobody wrote to its own HoshAgent", () => {
+      /** A My Cloud as it was made, then `did`; this computer's HoshAgent arrives for the first time, with Nova made by the same copy. */
+      async function after(did: (cloud: Store, starter: BotRecord, nova: BotRecord) => void, said: { bringing?: boolean } = {}) {
+        const cloud = new Store(selection);
+        cloud.seedIfEmpty();
+        boot(cloud);
+        const starter = placeMausBots(cloud)[0]!;
+        const nova = cloud.createBot({ name: "Nova" }, { id: "desk-nova-000020", seedMessages: false });
+        did(cloud, starter, nova);
+        const arriving = cloud.createBot({ name: "HoshAgent" }, { id: "desk-maus-000021", seedMessages: false });
+        expect(await arrive(cloud, arriving.id, fields({ defaultBot: {}, chiefOfStaff: true, managedSections: ["General"] }), "Amit's MacBook",
+          { copy: true, first: true, sourceDefault: true, ...(said.bringing === false ? {} : { bringing: [nova.id] }) })).toBe(200);
+        return { chiefs: cloud.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id), starter: cloud.bot(starter.id)!, arriving: cloud.bot(arriving.id)! };
+      }
+      const stays = (seen: Awaited<ReturnType<typeof after>>) => {
+        expect(seen.chiefs).toEqual([seen.starter.id]);
+        expect(seen.starter.hidden).toBeFalsy();
+        expect([seen.arriving.chiefOfStaff, seen.arriving.managedSections]).toEqual([undefined, undefined]);
+        // And it stays this place's HoshAgent: the arriving one is an ordinary bot, named for its computer.
+        expect(seen.starter.defaultBot).toBeTruthy();
+        expect([seen.arriving.defaultBot, seen.arriving.name]).toEqual([undefined, "HoshAgent (from Amit's MacBook)"]);
+      };
+
+      it("nothing done: the control, where the arriving HoshAgent does become the Chief", async () => {
+        const seen = await after(() => {});
+        expect(seen.chiefs).toEqual([seen.arriving.id]);
+        expect(seen.starter.hidden).toBe(true);
+      });
+      it("another bot made there", async () => stays(await after((cloud) => { cloud.createBot({ name: "Work" }, { id: "cloud-work-000022", seedMessages: false }); })));
+      it("another bot there the person wrote to", async () => stays(await after((cloud) => {
+        const work = cloud.createBot({ name: "Work" }, { id: "cloud-work-000023", seedMessages: false });
+        cloud.appendMessage(work.threadId, { role: "user", kind: "text", text: "Hi" });
+      })));
+      it("a bot the copy brought, once the person's chat with it is there", async () => stays(await after((cloud, _starter, nova) => { cloud.appendMessage(nova.threadId, { role: "user", kind: "text", text: "Hi" }); })));
+      it("a bot there that no copy is known to have brought", async () => stays(await after(() => {}, { bringing: false })));
+      it("a routine on its own HoshAgent", async () => stays(await after((_cloud, starter) => { automations.routines = [{ id: "r1", botId: starter.id, name: "Morning report", prompt: "Report.", enabled: true }]; })));
+      it("a webhook", async () => stays(await after((_cloud, starter) => { automations.webhooks = [{ id: "w1", botId: starter.id, name: "Orders" }]; })));
+      it("its own HoshAgent renamed", async () => stays(await after((cloud, starter) => { cloud.patchBot(starter.id, { name: "Jarvis" }); })));
+      it("its own HoshAgent with memory", async () => stays(await after((_cloud, starter) => { writeMemoryDoc(starter.id, "memory/clients.md", "Acme pays on the 5th.\n"); })));
+      it("a second conversation with its own HoshAgent", async () => stays(await after((cloud, starter) => { cloud.patchBot(starter.id, { tasks: [...(starter.tasks ?? []), { id: "task-2", threadId: "t-second", title: "Second" }] as never }); })));
+    });
+
+    it("a copy never takes the Chief's role from a bot the person used or chose on My Cloud", async () => {
+      // My Cloud's own HoshAgent was used: it stays the HoshAgent and the Chief.
+      const used = new Store(selection);
+      used.seedIfEmpty();
+      const theirs = boot(used)!;
+      used.appendMessage(theirs.threadId, { role: "user", kind: "text", text: "Hi" });
+      used.patchBot(theirs.id, { managedSections: ["Mine"] });
+      const arriving = used.createBot({ name: "HoshAgent" }, { id: "desk-maus-000012", seedMessages: false });
+      expect(await arrive(used, arriving.id, fields({ defaultBot: {}, chiefOfStaff: true, managedSections: ["General"] }), "Amit's MacBook", { copy: true, first: true, sourceDefault: true })).toBe(200);
+      expect(used.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([theirs.id]);
+      expect(used.bot(theirs.id)).toMatchObject({ managedSections: ["Mine"] });
+      expect(used.bot(theirs.id)?.hidden).toBeFalsy();
+      expect(placeMausBots(used).map((bot) => bot.id)).toEqual([theirs.id]);
+      expect(used.bot(arriving.id)).toMatchObject({ name: "HoshAgent (from Amit's MacBook)" });
+      expect([used.bot(arriving.id)?.chiefOfStaff, used.bot(arriving.id)?.managedSections]).toEqual([undefined, undefined]);
+    });
+
+    it("a copy leaves a Chief the person chose on My Cloud, though its own HoshAgent was never used", async () => {
+      const cloud = new Store(selection);
+      cloud.seedIfEmpty();
+      boot(cloud);
+      const own = placeMausBots(cloud)[0]!;
+      const lee = cloud.createBot({ name: "Lee" }, { id: "cloud-lee-000013", seedMessages: false });
+      cloud.setChiefOfStaff(lee.id);
+      const maus = cloud.createBot({ name: "HoshAgent" }, { id: "desk-maus-000014", seedMessages: false });
+      expect(await arrive(cloud, maus.id, fields({ defaultBot: {}, chiefOfStaff: true }), "Amit's MacBook", { copy: true, first: true, sourceDefault: true })).toBe(200);
+      expect(cloud.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([lee.id]);
+      expect(placeMausBots(cloud).map((bot) => bot.id), "and My Cloud's own HoshAgent stays the HoshAgent, shown").toEqual([own.id]);
+      expect([Boolean(cloud.bot(own.id)?.hidden), cloud.bot(maus.id)?.name]).toEqual([false, "HoshAgent (from Amit's MacBook)"]);
+    });
+
+    it("on a My Cloud nobody used, a copy gives the Chief's role to nothing but this computer's HoshAgent arriving for the first time", async () => {
+      const cloud = new Store(selection);
+      cloud.seedIfEmpty();
+      boot(cloud);
+      const starter = placeMausBots(cloud)[0]!;
+      // This computer's Chief that is not its HoshAgent.
+      const pixel = cloud.createBot({ name: "Pixel" }, { id: "desk-chief-00015", seedMessages: false });
+      expect(await arrive(cloud, pixel.id, fields({ chiefOfStaff: true, managedSections: ["General"] }), "Amit's MacBook", { copy: true, first: true })).toBe(200);
+      expect(cloud.bot(pixel.id)?.managedSections).toBeUndefined();
+      // Its HoshAgent on a copy that does not say it is arriving.
+      const later = cloud.createBot({ name: "HoshAgent" }, { id: "desk-maus-000016", seedMessages: false });
+      expect(await arrive(cloud, later.id, { chiefOfStaff: true, managedSections: ["General"] }, "Amit's MacBook", { copy: true, sourceDefault: true })).toBe(200);
+      expect(cloud.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([starter.id]);
+      expect(cloud.bot(starter.id)?.hidden).toBeFalsy();
     });
 
     it("still makes one HoshAgent on My Cloud when this computer's arrives renamed and with its own picture", async () => {
       const cloud = new Store(selection);
       cloud.seedIfEmpty();
       boot(cloud);
-      const starter = placeHoshAgents(cloud)[0]!;
+      const starter = placeMausBots(cloud)[0]!;
       cloud.patchBot(starter.id, { name: "Starter" });
       const arriving = cloud.createBot({ name: "Jarvis" }, { id: "desk-maus-000003", seedMessages: false });
       cloud.patchBot(arriving.id, { avatarUrl: "/api/attachments/jarvis.png", avatarCrop: "circle" });
       expect(await arrive(cloud, arriving.id, fields({ defaultBot: {}, welcomed: true }))).toBe(200);
-      expect(placeHoshAgents(cloud).map((bot) => [bot.id, bot.name, bot.avatarUrl])).toEqual([[arriving.id, "Jarvis", "/api/attachments/jarvis.png"]]);
+      expect(placeMausBots(cloud).map((bot) => [bot.id, bot.name, bot.avatarUrl])).toEqual([[arriving.id, "Jarvis", "/api/attachments/jarvis.png"]]);
       expect(cloud.bot(starter.id)?.defaultBot).toBeUndefined();
     });
 
@@ -346,7 +478,7 @@ describe("HoshAgent, every person's helper", () => {
       cloud.appendMessage(theirs.threadId, { role: "user", kind: "text", text: "Hi" });
       const arriving = cloud.createBot({ name: "HoshAgent" }, { id: "desk-maus-000002", seedMessages: false });
       expect(await arrive(cloud, arriving.id, fields({ defaultBot: {}, sidebarHidden: true }), "Amit's MacBook")).toBe(200);
-      expect(placeHoshAgents(cloud).map((bot) => bot.id)).toEqual([theirs.id]);
+      expect(placeMausBots(cloud).map((bot) => bot.id)).toEqual([theirs.id]);
       expect(cloud.bot(theirs.id)).toMatchObject({ name: "HoshAgent", chiefOfStaff: true });
       expect(cloud.bot(theirs.id)?.hidden).toBeFalsy();
       const moved = cloud.bot(arriving.id)!;
@@ -362,7 +494,7 @@ describe("HoshAgent, every person's helper", () => {
       // Nor on a later pass that sends only its Chief fields: the computer it comes from says it is the HoshAgent there.
       expect(await arrive(cloud, chief.id, { chiefOfStaff: true, managedSections: ["General"] }, "Amit's MacBook", { sourceDefault: true })).toBe(200);
       expect(cloud.bots.filter((bot) => bot.chiefOfStaff).map((bot) => bot.id)).toEqual([theirs.id]);
-      expect(placeHoshAgents(cloud).map((bot) => bot.id)).toEqual([theirs.id]);
+      expect(placeMausBots(cloud).map((bot) => bot.id)).toEqual([theirs.id]);
       // Nor from a Chief here that is not the HoshAgent.
       const lee = cloud.createBot({ name: "Lee" }, { id: "cloud-lee-000008", seedMessages: false });
       cloud.setChiefOfStaff(lee.id);
@@ -386,7 +518,7 @@ describe("HoshAgent, every person's helper", () => {
       const unnamed = cloud.createBot({ name: "HoshAgent" }, { id: "desk-maus-000005", seedMessages: false });
       expect(await arrive(cloud, unnamed.id, fields({ defaultBot: {} }))).toBe(200);
       expect(cloud.bot(unnamed.id)).toMatchObject({ name: "HoshAgent (from another computer)" });
-      expect(placeHoshAgents(cloud).map((bot) => bot.id)).toEqual([theirs.id]);
+      expect(placeMausBots(cloud).map((bot) => bot.id)).toEqual([theirs.id]);
     });
 
     it("comes home to exactly the one HoshAgent My Cloud had, and makes none", () => {
@@ -405,11 +537,10 @@ describe("HoshAgent, every person's helper", () => {
       home.seedIfEmpty();
       boot(home);
       expect(home.bots.map((bot) => bot.id)).toEqual([mausOnCloud.id]);
-      expect(placeHoshAgents(home)[0]).toMatchObject({ name: "Jarvis", sidebarHidden: true });
+      expect(placeMausBots(home)[0]).toMatchObject({ name: "Jarvis", sidebarHidden: true });
     });
   });
 });
-
 
 it("renames a legacy default helper while retaining its identity and custom names", () => {
   rmSync(DATA_DIR, { recursive: true, force: true });

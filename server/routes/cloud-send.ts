@@ -12,6 +12,8 @@ import { botAvatarUrlSchema } from "../../shared/bot-avatar.ts";
 import { readAttachment } from "../attachments.ts";
 import { arrivedRoute, automationsOffRoute, homeRoute } from "../cloud-send-arrived.ts";
 import { moveFilesRoute } from "../cloud-send-files.ts";
+import { copiedBots } from "../cloud-send-lineage.ts";
+import { madeOf } from "../cloud-copy-made.ts";
 import { createMoveLeases, moveLeaseRoute } from "../cloud-send-lease.ts";
 import { createMoveScopes, moveScopeRoute } from "../cloud-send-scope.ts";
 import { automatedBot, moveBotParts, moveItems, moveKindsRoute, type MoveKindsDeps } from "../cloud-send-kinds.ts";
@@ -19,6 +21,7 @@ import { cloudSendManifest } from "../cloud-send-manifest.ts";
 import { moveMemoryRoute, type MoveMemoryDeps } from "../cloud-send-memory.ts";
 import { cloudSendSummary, partHash, type CloudSendSources } from "../cloud-send.ts";
 import { cloudSendChatsRoute, type CloudSendChatsDeps } from "../cloud-send-chats.ts";
+import { moveFacts, type MoveChangesDeps } from "../move-changes.ts";
 import { loginFingerprints, VERIFY_NONCE } from "../cloud-send-verify.ts";
 import type { AppConfig } from "../config.ts";
 import { TEAM_READER, type VaultStore } from "../vault-store.ts";
@@ -54,6 +57,8 @@ export interface CloudSendRouteDeps extends Pick<CloudSendSources, "appVersion" 
   refusal?: ServerErrorBody;
   /** The one bot a request's sign-in moves into this team, which every read here is kept to; null for any other. */
   scope?(auth: RequestAuth): string | null;
+  /** What moving some of this computer's bots to My Cloud changes for them (GET /api/cloud-send/changes). */
+  changes?: MoveChangesDeps;
 }
 
 export function createCloudSendRoutes(deps: CloudSendRouteDeps): RouteHandler {
@@ -66,6 +71,7 @@ export function createCloudSendRoutes(deps: CloudSendRouteDeps): RouteHandler {
     },
     inRoom: (botId) => (deps.chats?.store.groups ?? []).some((group) => !group.dm && group.memberIds.includes(botId)),
     automated: (botId) => Boolean(deps.move && automatedBot(deps.move, botId)),
+    brought: () => new Set(deps.move ? Object.keys(copiedBots(deps.move.dataDir)) : []),
     skills: deps.skills,
     picture: (avatarUrl) => botAvatarUrlSchema.safeParse(avatarUrl).success ? readAttachment(avatarUrl.slice("/api/attachments/".length))?.bytes ?? null : null,
     logins: () => deps.logins.changes(),
@@ -84,7 +90,11 @@ export function createCloudSendRoutes(deps: CloudSendRouteDeps): RouteHandler {
     const { req, res, path, method, url, json, readBody } = ctx;
     if (path !== "/api/cloud-send" && !path.startsWith("/api/cloud-send/")) return PASS;
     const home = deps.cloudHome === true || deps.ownHome?.(ctx.auth) === true;
+    // A move into this Cloud starts with its owner's computer asking here: a new Cloud's first hour holds its inbox offer.
+    if (move && home && move.owner(ctx.auth)) leases.touched();
     const scoped = deps.scope?.(ctx.auth) ?? null;
+    // Downstream handlers rely on this outer wrapper as the sole gate: team refusal rejects callers unless
+    // scoped to a specific bot move session.
     if (deps.refusal && !scoped) { req.resume(); return json(res, 403, deps.refusal); }
     // A move of one bot into a team reads that bot only, on both sides.
     const bot = scoped ?? (/^[\w-]{1,128}$/u.test(url.searchParams.get("bot") ?? "") ? url.searchParams.get("bot")! : undefined);
@@ -116,12 +126,26 @@ export function createCloudSendRoutes(deps: CloudSendRouteDeps): RouteHandler {
       res.setHeader("cache-control", "no-store");
       return json(res, 200, { v: 1, vault: 1, secrets: { ...loginFingerprints(asked.data.nonce, deps.logins), ...deps.connectionFingerprints(asked.data.nonce) } });
     }
+    if (path === "/api/cloud-send/changes") {
+      if (!deps.changes || home || scoped) return json(res, 404, { error: "not found" });
+      if (method !== "GET") return json(res, 405, { error: "method not allowed" });
+      const ids = (url.searchParams.get("bots") ?? "").split(",").filter((id) => /^[\w-]{1,128}$/u.test(id)).slice(0, 500);
+      const facts = ids.length ? moveFacts(deps.changes, ids) : null;
+      if (!facts) return json(res, 404, { error: "Choose which bots move." });
+      res.setHeader("cache-control", "no-store");
+      return json(res, 200, { v: 1, facts });
+    }
     if (path !== "/api/cloud-send") return PASS;
     if (method !== "GET") return json(res, 405, { error: "method not allowed" });
     res.setHeader("cache-control", "no-store");
-    const summary = cloudSendSummary(sources, { move: url.searchParams.get("move") === "1", leaving: !home, ...(bot ? { bot } : {}), ...(scope ? { bots: scope } : {}) });
     const item = url.searchParams.get("item");
-    const items = item === null ? summary.items : summary.items.filter((entry) => entry.key === item || (entry.kind === "skill" && item === `bot:${entry.bot}`));
+    // A bot asked for by its id is answered also when nobody used it yet: a send reads back the bot it just made.
+    const keep = /^bot:([\w-]{1,128})$/u.exec(item ?? "")?.[1];
+    const summary = cloudSendSummary(sources, { move: url.searchParams.get("move") === "1", leaving: !home, ...(bot ? { bot } : {}), ...(scope ? { bots: scope } : {}), ...(keep ? { keep } : {}) });
+    // A bot a copy asked this place to make is answered with what it was made with (cloud-copy-made.ts).
+    const made = keep && move ? madeOf(move.dataDir, keep) : null;
+    const items = (item === null ? summary.items : summary.items.filter((entry) => entry.key === item || (entry.kind === "skill" && item === `bot:${entry.bot}`)))
+      .map((entry) => (made && entry.key === item ? { ...entry, made } : entry));
     // `chats: 1`: this server takes chats by row. `vault: 1`: it keeps saved Vault secrets under the id they are sent with.
     return json(res, 200, { ...summary, items, vault: 1, ...(deps.chats ? { chats: 1 } : {}) });
   };

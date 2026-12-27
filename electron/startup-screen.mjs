@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import nativeText from "./native-text.cjs";
+import { pageOf } from "./place-page.mjs";
 
 const attribute = (value) => String(value).replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
 
@@ -16,12 +17,12 @@ export function startupScreenHtml(iconPath, { t = nativeText.englishText.t, lang
   button{position:absolute;right:13px;top:13px;width:30px;height:30px;display:grid;place-items:center;padding:0;color:#999da5;border:0;border-radius:7px;background:transparent;cursor:pointer;-webkit-app-region:no-drag}
   button:hover{color:#fff;background:#ffffff10}button:focus-visible{outline:2px solid #1686ff;outline-offset:2px}button svg{pointer-events:none}
   @keyframes spin{to{transform:rotate(360deg)}}@media(prefers-reduced-motion:reduce){.spinner{animation:none;border-color:#a6c9ff}}
-  </style></head><body><main><button aria-label="${attribute(t("native.common.close"))}" onclick="window.startupScreen.close()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button><img src="data:image/png;base64,${icon}" alt=""><h1>HoshAgent</h1><div class="status" role="status"><span class="spinner" aria-hidden="true"></span>Opening your workspace…</div></main></body></html>`;
+  </style></head><body><main><button aria-label="${attribute(t("native.common.close"))}" onclick="window.startupScreen.close()"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m6 6 12 12M18 6 6 18"/></svg></button><img src="data:image/png;base64,${icon}" alt=""><h1>HoshAgent</h1><div class="status" role="status"><span class="spinner" aria-hidden="true"></span>${attribute(t("native.splash.openingWorkspace"))}</div></main></body></html>`;
 }
 
 export function createStartupScreen({
   BrowserWindow, iconPath, platform = process.platform, isQuitting, onQuit,
-  onHide, isHidden = () => false, onShow, onFinished, t, lang,
+  onHide, isHidden = () => false, onShow, onFinished, onReveal, t, lang,
 }) {
   let disposed = false, revealed = false, fallback, resolveReady;
   const ready = new Promise(resolve => { resolveReady = resolve; });
@@ -80,9 +81,10 @@ export function createStartupScreen({
   void splash.loadURL("data:text/html;charset=utf-8," + encodeURIComponent(startupScreenHtml(iconPath, { t, lang })))
     .catch(resolveReady);
   const attach = (win, { maximized = false } = {}) => {
-    const reveal = () => {
+    const reveal = (via) => {
       if (revealed || win.isDestroyed() || isQuitting()) return;
       revealed = true;
+      onReveal?.(isHidden() ? "hidden" : via);
       const minimized = !splash.isDestroyed() && splash.isMinimized();
       if (isHidden()) {
         win.setSkipTaskbar(true);
@@ -95,24 +97,25 @@ export function createStartupScreen({
       }
       dispose();
     };
-    win.webContents.on("did-finish-load", () => {
+    const page = pageOf(win);
+    page.on("did-finish-load", () => {
       if (revealed || win.isDestroyed() || isQuitting()) return;
-      void win.webContents.executeJavaScript(`new Promise(resolve => {
+      void page.executeJavaScript(`new Promise(resolve => {
         const root = document.getElementById('root');
         if (!root || root.childElementCount) { resolve(); return; }
         const observer = new MutationObserver(() => {
           if (root.childElementCount) { observer.disconnect(); resolve(); }
         });
         observer.observe(root, { childList: true });
-      })`).then(reveal).catch(reveal);
+      })`).then(() => reveal("painted"), () => reveal("shown"));
     });
-    win.webContents.once("render-process-gone", reveal);
-    win.once("show", () => { if (!revealed) { revealed = true; dispose(); } });
+    page.once("render-process-gone", () => reveal("crashed"));
+    win.once("show", () => { if (!revealed) { revealed = true; onReveal?.("shown"); dispose(); } });
     win.once("closed", dispose);
-    fallback = setTimeout(reveal, 10_000);
+    fallback = setTimeout(() => reveal("timeout"), 10_000);
     fallback.unref?.();
   };
-  /** The line under the name, in place of "Opening your workspace…". */
+  /** The line under the name, in place of native.splash.openingWorkspace. */
   const status = (text) => { said = String(text); say(); };
   return { ready, attach, dispose, status, window: splash };
 }

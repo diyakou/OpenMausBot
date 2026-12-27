@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { t } from "@/lib/i18n";
 import type { Bot } from "@/state/store";
-import { narrowsNativeTools, parseToolScope } from "../../../shared/tool-scope";
-import { TOOL_SCOPE_SUPPORT } from "../../../shared/tool-scope-support";
+import { parseToolScope } from "../../../shared/tool-scope";
+import { TOOL_SCOPE_SUPPORT, toolScopeRefusal } from "../../../shared/tool-scope-support";
 import { useBotEditor } from "./BotEditorContext";
 import { inputCls } from "./field";
 import { Select } from "../Select";
@@ -31,11 +31,10 @@ export function ToolSelectionCard({ bot, engineKind }: { bot: Bot; engineKind?: 
   const parsed = parseToolScope(proposed);
   const support = TOOL_SCOPE_SUPPORT[engineKind as keyof typeof TOOL_SCOPE_SUPPORT];
   const restricted = fields.custom && (fields.onlyListed || lines(fields.deny).length > 0);
-  const unavailable = restricted && support !== "native-and-mcp"
-    && (support !== "mcp" || narrowsNativeTools(proposed));
+  const refusal = parsed.ok && restricted ? toolScopeRefusal(engineKind ?? "", parsed.scope) : undefined;
   const change = (patch: Partial<Draft>) => { setDraft({ ...fields, ...patch }); setError(null); };
   const save = async () => {
-    if (!draft || bot.busy || pending.current || !parsed.ok) return;
+    if (!draft || pending.current || !parsed.ok) return;
     pending.current = true; setSaving(true); setError(null);
     try {
       await request(`/api/bots/${bot.id}`, { method: "PATCH", body: JSON.stringify({ toolScope: parsed.scope ?? null }) });
@@ -49,7 +48,8 @@ export function ToolSelectionCard({ bot, engineKind }: { bot: Bot; engineKind?: 
   };
   const example = engineKind === "piAgent" ? "native:read\nnative:edit\nnative:write"
     : engineKind === "grokAgent" ? "native:read_file\nnative:search_replace\nnative:write"
-      : support === "mcp" ? "native:*\nmcp:mail:read_notes" : "native:ask_user\nmcp:mail:read_notes";
+      : engineKind === "grokBuild" ? "native:read\nnative:edit\nnative:generateImage"
+        : support === "mcp" || support === "native-deny-and-mcp" ? "native:*\nmcp:mail:read_notes" : "native:ask_user\nmcp:mail:read_notes";
 
   return <div className="rounded-xl bg-card p-4">
     <div className="text-[15px] font-medium text-ink">{t("botAccess.tools.title")}</div>
@@ -60,13 +60,13 @@ export function ToolSelectionCard({ bot, engineKind }: { bot: Bot; engineKind?: 
     </p>
     <label className="mt-3 block text-[13px] text-ink-secondary">
       {t("botAccess.tools.mode")}
-      <Select aria-label={t("botAccess.tools.title")} disabled={saving || !!bot.busy} value={fields.custom ? "custom" : "all"}
+      <Select aria-label={t("botAccess.tools.title")} disabled={saving} value={fields.custom ? "custom" : "all"}
         className="mt-1 w-full" onChange={event => change({ custom: event.target.value === "custom", onlyListed: fields.custom ? fields.onlyListed : true })}>
         <option value="all">{t("botAccess.tools.all")}</option>
         <option value="custom">{t("botAccess.tools.custom")}</option>
       </Select>
     </label>
-    {fields.custom && <fieldset disabled={saving || !!bot.busy} className="mt-3 flex flex-col gap-3">
+    {fields.custom && <fieldset disabled={saving} className="mt-3 flex flex-col gap-3">
       <label className="flex items-center gap-2 text-[13px] text-ink">
         <input type="checkbox" checked={fields.onlyListed} onChange={event => change({ onlyListed: event.target.checked })} />
         {t("botAccess.tools.onlyListed")}
@@ -83,14 +83,15 @@ export function ToolSelectionCard({ bot, engineKind }: { bot: Bot; engineKind?: 
       <p className="text-[12px] text-ink-secondary">{t("botAccess.tools.syntax")}</p>
       {engineKind === "grokAgent" && <p className="text-[12px] text-ink-secondary">{t("botAccess.tools.grok")}</p>}
     </fieldset>}
-    {unavailable && <p role="alert" className="mt-2 text-[12px] text-danger">
-      {t(support === "mcp" ? "botAccess.tools.nativeUnsupported" : "botAccess.tools.unsupported")}
+    {refusal && <p role="alert" className="mt-2 text-[12px] text-danger">
+      {t(refusal === "engine" ? "botAccess.tools.unsupported" : refusal === "named-native" ? "botAccess.tools.nativeNamedOnly"
+        : refusal === "native-rule" ? "botAccess.tools.nativeRule" : "botAccess.tools.nativeUnsupported")}
     </p>}
     {!parsed.ok && <p role="alert" className="mt-2 text-[12px] text-danger">{parsed.error}</p>}
     {error && <p role="alert" className="mt-2 text-[12px] text-danger">{error}</p>}
-    {bot.busy && <p className="mt-2 text-[12px] text-ink-secondary">{t("botAccess.tools.busy")}</p>}
+    {bot.busy && <p className="mt-2 text-[12px] text-ink-secondary">{t("botAccess.nextTurn")}</p>}
     <div className="mt-3 flex flex-wrap items-center gap-3">
-      <button type="button" disabled={saving || !!bot.busy || !draft || !parsed.ok} onClick={() => void save()}
+      <button type="button" disabled={saving || !draft || !parsed.ok} onClick={() => void save()}
         className="rounded-lg bg-control px-3 py-2 text-[13px] text-ink hover:bg-raised-hover disabled:opacity-50">
         {t(saving ? "botAccess.tools.saving" : "botAccess.tools.save")}
       </button>

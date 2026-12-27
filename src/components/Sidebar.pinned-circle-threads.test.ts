@@ -83,16 +83,41 @@ describe("pinned circle frame", () => {
     expect(markup).not.toContain("Expand Atlas threads");
   });
 
-  it("draws the selection ring on the same crop as the frame", () => {
+  it("keeps the crop on a selected frame and marks the selection with the row fill, not an avatar ring", () => {
     const markup = renderCircle(bot({
       avatarCrop: "rounded",
       avatarUrl: "/api/attachments/cat.webp",
     }), true);
     const clipped = frame(markup);
-    expect(clipped).toContain("ring-2");
-    expect(clipped).toContain("ring-accent");
+    expect(clipped).not.toContain("ring-2");
+    expect(clipped).not.toContain("ring-accent");
     expect(clipped).toContain("border-radius:22%");
     expect(clipped).not.toContain("rounded-full");
+    expect(markup).toMatch(/aria-current="page"[^>]*class="[^"]*\bbg-raised\b|class="[^"]*\bbg-raised\b[^"]*"[^>]*aria-current="page"/);
+  });
+
+  it("ignores archived unread threads on the circle and collapsed pinned section while marking open unread ones", () => {
+    const archivedOnly = bot({
+      unread: true,
+      tasks: [
+        { threadId: "thread-atlas", title: "Open read", createdAt: 2, unread: false },
+        { threadId: "thread-hidden", title: "Archived unread", createdAt: 1, unread: true, archivedAt: 10 },
+      ],
+    });
+    const circleMarkup = renderCircle(archivedOnly);
+    expect(circleMarkup).not.toContain('aria-label="Unread threads"');
+    expect(circleMarkup).not.toContain("Atlas · Unread");
+    expect(renderThreads(true, [archivedOnly])).not.toContain("unread");
+
+    const openUnread = bot({
+      unread: false,
+      tasks: [
+        { threadId: "thread-atlas", title: "Open read", createdAt: 2, unread: false },
+        { threadId: "thread-open", title: "Open unread", createdAt: 1, unread: true },
+      ],
+    });
+    expect(renderCircle(openUnread)).toContain('aria-label="Unread threads"');
+    expect(renderThreads(true, [openUnread])).toContain("1 unread");
   });
 });
 

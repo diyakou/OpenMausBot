@@ -1,3 +1,5 @@
+import { randomUUID } from "node:crypto";
+
 import * as boat from "../boat.ts";
 import { boatHealth } from "../boat-health.ts";
 import type { ComputerControl } from "../computer-control.ts";
@@ -13,7 +15,12 @@ import { PASS, type RouteHandler } from "./table.ts";
 /** Small enough for a wall of live screens; the bot's own turn frames stay full size. */
 export const MAP_FRAME_WIDTH = 480;
 const MAP_FRAME_QUALITY = 60;
-const MAP_FRAME_PATH = "/tmp/ogb-map-frame.jpg";
+export function mapFramePath(): string {
+  return `/tmp/ogb-map-frame-${randomUUID()}.jpg`;
+}
+/** Each capture has its own file, so earlier ones (and the old fixed-name file) are cleared before the next is taken: a
+ * minute is far past any capture's read-back, and the map refreshes often enough that a box never gathers many. */
+export const MAP_FRAME_SWEEP = "find /tmp -maxdepth 1 -name 'ogb-map-frame*.jpg' -mmin +1 -delete 2>/dev/null";
 
 export interface ComputerFramesRouteDeps {
   cfg: AppConfig;
@@ -72,23 +79,27 @@ export function frameForCaller(frame: NonNullable<ReturnType<ComputerFrames["fra
 }
 
 async function captureThumbnail(cfg: AppConfig, boxId: string, signal: AbortSignal): Promise<{ data: string; mime: string }> {
-  const command = boat.panelShotCommand({ width: MAP_FRAME_WIDTH, quality: MAP_FRAME_QUALITY, framePath: MAP_FRAME_PATH });
+  const framePath = mapFramePath();
+  const command = `${MAP_FRAME_SWEEP}; ${boat.panelShotCommand({ width: MAP_FRAME_WIDTH, quality: MAP_FRAME_QUALITY, framePath })}`;
   const out = await boat.runCommand(cfg, boxId, command, { timeoutMs: 20_000, signal });
   if (!/captured/.test(out.stdout)) throw new Error("screen capture failed on the cloud computer");
-  const data = await boat.readFileBase64(cfg, boxId, MAP_FRAME_PATH, signal);
+  const data = await boat.readFileBase64(cfg, boxId, framePath, signal);
   if (!data) throw new Error("could not read the frame back from the cloud computer");
   return { data, mime: "image/jpeg" };
 }
 
-/** GET /api/computers/frames?have=ID:VERSION,… → `{ configured, available, now, computers }`. Admin-only like every computer route. */
-export function createComputerFramesRoutes(deps: ComputerFramesRouteDeps, frames?: ComputerFrames): RouteHandler {
-  const { cfg, store, teamComputers, computerControl } = deps;
-  const teamFor = (owner: string) => teamComputers.list().find((computer) => teamComputerOwner(computer.id) === owner);
-  const working = (owner: string) => {
-    const team = teamFor(owner);
+function workingFor(deps: Pick<ComputerFramesRouteDeps, "teamComputers" | "teamComputerInUse" | "botHasActiveTurn">) {
+  return (owner: string) => {
+    const team = deps.teamComputers.list().find((computer) => teamComputerOwner(computer.id) === owner);
     return team ? deps.teamComputerInUse(team) : deps.botHasActiveTurn(owner);
   };
-  const cache = frames ?? createComputerFrames({
+}
+
+/** The Team map's cloud computers and frames, listed and captured only while a map watches. */
+export function createMapFrames(deps: ComputerFramesRouteDeps): ComputerFrames {
+  const { cfg, computerControl } = deps;
+  const working = workingFor(deps);
+  return createComputerFrames({
     listMachines: async () => {
       const inventory = await boat.listManagedBoats(cfg, deps.managedBoatOwners(), { adoptLegacy: false });
       if (!inventory.available) return null;
@@ -104,6 +115,12 @@ export function createComputerFramesRoutes(deps: ComputerFramesRouteDeps, frames
     held: (owner) => computerControl.snapshot(owner).held,
     paused: () => deps.computerProviderConfigTransitions.has("box") || !boat.boatConfigured(cfg),
   });
+}
+
+/** GET /api/computers/frames?have=ID:VERSION,… → `{ configured, available, now, computers }`. Admin-only like every computer route. */
+export function createComputerFramesRoutes(deps: ComputerFramesRouteDeps, cache: ComputerFrames = createMapFrames(deps)): RouteHandler {
+  const { cfg, store, teamComputers } = deps;
+  const working = workingFor(deps);
   return async ({ res, url, path, method, json }) => {
     if (method !== "GET" || path !== "/api/computers/frames") return PASS;
     res.setHeader("cache-control", "private, no-store");

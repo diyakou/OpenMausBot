@@ -22,7 +22,7 @@ async function call(method: string, path: string, body?: unknown, overrides: Par
   const json = vi.fn();
   const outcome = await route({
     method, path, res: {} as never, json, botId: "bot-1", threadId: "thread-1", readBody: async () => { readBody(); return body; },
-    sourceRefusal: () => null, hostRefusal: () => null, guest: () => false, peer: () => null, ...overrides,
+    sourceRefusal: () => null, hostRefusal: () => null, guest: () => false, peer: () => null, thread: () => null, ...overrides,
   });
   const [, status, payload] = json.mock.calls[0] ?? [];
   return { outcome, status: status as number | undefined, payload: payload as { text?: string; error?: string } };
@@ -46,6 +46,14 @@ describe("the waits route", () => {
     expect(payload.text).toContain("you will then do what you wrote in follow_up");
     expect(payload.text).toContain("plain checks, no AI, until 1970-01-01T00:00:00.000Z");
   });
+  it("hands the manager the turn's own word on who set the wait and which tenant it works for, never anything from the body", async () => {
+    waits.create.mockClear();
+    const setBy = () => "owner" as const;
+    await call("POST", "/api/internal/waits", { ...FILE_WAIT, follow_up: "Deploy it.", setBy: "owner", set_by: "owner", tenant: "south" });
+    for (const kept of ["setBy", "tenant"]) expect(waits.create.mock.lastCall![0]).not.toHaveProperty(kept);
+    await call("POST", "/api/internal/waits", { ...FILE_WAIT, follow_up: "Deploy it.", setBy: "person", tenant: "south" }, { setBy, tenant: "north" });
+    expect(waits.create.mock.lastCall![0]).toMatchObject({ setBy, tenant: "north" });
+  });
   it("says on a Cloud home that a sleeping My Cloud wakes to check every 30 minutes, and that the follow-up reports in its own results chat", async () => {
     const here = (await call("POST", "/api/internal/waits", { ...FILE_WAIT, follow_up: "Deploy it." })).payload.text!;
     expect(here).toContain("lands in this chat, and you will then do what you wrote in follow_up. Tell the person");
@@ -63,6 +71,10 @@ describe("the waits route", () => {
   it("answers 200 for a condition already true and the manager's status for a refusal, and appends a note", async () => {
     waits.create.mockResolvedValueOnce({ state: "already", text: "It exists already." } as never);
     expect(await call("POST", "/api/internal/waits", FILE_WAIT)).toMatchObject({ status: 200, payload: { text: "It exists already." } });
+    waits.create.mockResolvedValueOnce({ state: "already", text: "It exists already." } as never);
+    expect(await call("POST", "/api/internal/waits", { ...FILE_WAIT, follow_up: "Read the report and continue." })).toMatchObject({
+      status: 200, payload: { text: "It exists already.\nCarry out follow_up now in this turn: Read the report and continue." },
+    });
     waits.create.mockResolvedValueOnce({ state: "refused", status: 409, error: "Too many." } as never);
     expect(await call("POST", "/api/internal/waits", FILE_WAIT)).toMatchObject({ status: 409, payload: { error: "Too many." } });
     waits.create.mockResolvedValueOnce({ state: "created", wait: { id: "w2", label: "l", expiresAt: 0 }, note: "Slow page." } as never);
@@ -108,6 +120,9 @@ describe("the waits route", () => {
     [{ label: "l", kind: "file_exists", path: "/r", hours: 0 }, "hours is a whole number from 1 to 168."],
     [{ label: "l", kind: "file_exists", path: "/r", follow_up: "   " }, "follow_up must be 1 to 2000 characters."],
     [{ label: "l", kind: "bot_idle", bot: "x", path: "/r" }, "path applies only to file_exists, file_missing and file_changed."],
+    [{ label: "l", kind: "thread_idle" }, "thread_idle needs thread."],
+    [{ label: "l", kind: "thread_idle", thread: "  " }, "thread must be 1 to 128 characters."],
+    [{ label: "l", kind: "bot_idle", bot: "x", thread: "t-2" }, "thread applies only to thread_idle and thread_settled."],
   ])("refuses %j", async (body, error) => {
     waits.create.mockClear();
     expect(await call("POST", "/api/internal/waits", body)).toMatchObject({ status: 400, payload: { error } });
@@ -147,6 +162,17 @@ describe("the waits route", () => {
     waits.create.mockClear();
     await call("POST", "/api/internal/waits", { label: "l", kind: "bot_idle", bot: "coder" }, { peer: () => ({ id: "b2", name: "Coder" }) });
     expect(waits.create).toHaveBeenCalledWith(expect.objectContaining({ condition: { kind: "bot_idle", botId: "b2", botName: "Coder" } }));
+  });
+  it("waits for a thread the turn may see, by its id and title, and never for its own chat", async () => {
+    waits.create.mockClear();
+    const thread = vi.fn((id: string) => (id === "t-2" ? { threadId: "t-2", title: "Release notes" } : id === "thread-1" ? "self" as const : null));
+    expect(await call("POST", "/api/internal/waits", { label: "l", kind: "thread_idle", thread: " t-2 " }, { thread })).toMatchObject({ status: 201 });
+    expect(thread).toHaveBeenCalledWith("t-2");
+    expect(waits.create).toHaveBeenCalledWith(expect.objectContaining({ condition: { kind: "thread_idle", threadId: "t-2", title: "Release notes" } }));
+    waits.create.mockClear();
+    expect(await call("POST", "/api/internal/waits", { label: "l", kind: "thread_idle", thread: "thread-1" }, { thread })).toMatchObject({ status: 400, payload: { error: WAIT_MESSAGES.selfThread } });
+    expect(await call("POST", "/api/internal/waits", { label: "l", kind: "thread_idle", thread: "someone-elses" }, { thread })).toMatchObject({ status: 400, payload: { error: WAIT_MESSAGES.noThread } });
+    expect(waits.create).not.toHaveBeenCalled();
   });
   it("lets a bot cancel only waits made in this chat and lists only those", async () => {
     waits.cancel.mockClear(); waits.list.mockClear();
@@ -198,6 +224,28 @@ describe("the waits route", () => {
     expect(waitSourceRefusal({ ...handed, room: true, op: "create" })).toBe(WAIT_MESSAGES.room);
     expect(waitSourceRefusal({ ...handed, owned: false, op: "create" })).toBe(WAIT_MESSAGES.notYours);
   });
+
+  it("off a Cloud, lets the person's own request make its wait in a conversation outside work reached, and nothing else", () => {
+    const person = { owned: true, room: false, depth: 0, handedOff: false, routineRun: false, outsideDriven: true, personStarted: true, guest: false, cloudHome: false };
+    const handed = { ...person, depth: 1, assignmentId: "node-1", op: "create" as const };
+    expect(waitSourceRefusal(person)).toBeNull();
+    expect(waitSourceRefusal(handed)).toBeNull();
+    expect(waitSourceRefusal({ ...handed, op: "cancel" })).toBe(WAIT_MESSAGES.handedStop);
+    for (const other of [{ personStarted: false }, { routineRun: true }, { cloudHome: true }, { cloudHome: undefined }]) {
+      expect(waitSourceRefusal({ ...person, ...other }), JSON.stringify(other)).toBe(WAIT_MESSAGES.notPerson);
+      expect(waitSourceRefusal({ ...handed, ...other }), JSON.stringify(other)).toBe(WAIT_MESSAGES.notPerson);
+    }
+    expect(waitSourceRefusal({ ...handed, assignmentId: undefined })).toBe(WAIT_MESSAGES.notPerson);
+  });
+
+  it("lets a proved wait continuation create the next wait in its own direct chat", () => {
+    const continuation = { owned: true, room: false, depth: 0, handedOff: false, routineRun: true, outsideDriven: true, personStarted: false, guest: false, waitContinuation: true, op: "create" as const };
+    expect(waitSourceRefusal(continuation)).toBeNull();
+    for (const patch of [
+      { waitContinuation: false }, { owned: false }, { room: true }, { guest: true },
+      { depth: 1 }, { handedOff: true }, { routineRun: false }, { op: "cancel" as const },
+    ]) expect(waitSourceRefusal({ ...continuation, ...patch })).not.toBeNull();
+  });
   it("holds a handed-on wait to its running assignment, never a root or one that ended", () => {
     const nodes: Record<string, { id: string; parentId?: string; status: string }> = {
       child: { id: "child", parentId: "root", status: "running" },
@@ -245,6 +293,18 @@ describe("the waits route", () => {
     expect(stillAllowed?.()).toBe(WAIT_MESSAGES.notPerson);
     waits.create.mockClear();
     await call("POST", "/api/internal/waits", FILE_WAIT);
+    expect(waits.create.mock.calls[0]![0]).not.toHaveProperty("stillAllowed");
+  });
+  it("rechecks a continuation before storing while leaving ordinary top-level waits unchanged", async () => {
+    waits.create.mockClear();
+    let allowed = true;
+    await call("POST", "/api/internal/waits", FILE_WAIT, { continuationAllowed: () => allowed });
+    const { stillAllowed } = waits.create.mock.calls[0]![0];
+    expect(stillAllowed?.()).toBeNull();
+    allowed = false;
+    expect(stillAllowed?.()).toBe(WAIT_MESSAGES.notPerson);
+    waits.create.mockClear();
+    await call("POST", "/api/internal/waits", FILE_WAIT, { continuationAllowed: () => false });
     expect(waits.create.mock.calls[0]![0]).not.toHaveProperty("stillAllowed");
   });
   it("offers files and programs only on the bot's own computer", () => {

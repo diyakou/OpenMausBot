@@ -37,19 +37,23 @@ describe("the known-flaky list", () => {
     expect(retriesInCi({ CI: "true" })).toBe(true);
     expect(retriesInCi({ CI: "1" })).toBe(true);
     for (const CI of [undefined, "", "false", "0"]) expect(retriesInCi({ CI })).toBe(false);
+    // vite.config.ts gives every test its one CI retry on the same reading of CI.
+    expect(readFileSync(join(ROOT, "vite.config.ts"), "utf8")).toContain('retry: /^(1|true)$/i.test(process.env.CI ?? "") ? 1 : 0,');
+    expect(retriesInCi.toString()).toContain('/^(1|true)$/i.test(env.CI ?? "")');
   });
 
   it("matches a test by its file and its full name, nothing looser", () => {
-    const file = { filepath: join(ROOT, "server", "boat-included.test.ts") };
-    const suite = { name: "waking a sleeping computer", suite: file, filepath: undefined as unknown as string };
-    delete (suite as { filepath?: string }).filepath;
+    const entry = { file: "server/wake.test.ts", test: "a sleeping computer > forgets a server error", owner: "someone", reason: "Failed twice.", since: "2026-10-08" };
+    const file = { filepath: join(ROOT, "server", "wake.test.ts") };
+    const suite = { name: "a sleeping computer", suite: file };
     const task = (name: string, parent: object = suite) => ({ name, file, suite: parent as never });
-    const listed = testIdentity(ROOT, task("forgets a server error once a later resume is accepted"));
-    expect(listed).toEqual({ file: "server/boat-included.test.ts", test: "waking a sleeping computer > forgets a server error once a later resume is accepted" });
-    expect(findRetryEntry(list, listed)?.owner).toBeTruthy();
-    expect(findRetryEntry(list, testIdentity(ROOT, task("reports the last server error, not a bare timeout, when the wait runs out on it")))).toBeUndefined();
+    const listed = testIdentity(ROOT, task("forgets a server error"));
+    expect(listed).toEqual({ file: entry.file, test: entry.test });
+    expect(findRetryEntry([entry], listed)).toBe(entry);
+    expect(findRetryEntry([entry], { ...listed, file: "server/sleep.test.ts" })).toBeUndefined();
+    expect(findRetryEntry([entry], testIdentity(ROOT, task("reports the last server error")))).toBeUndefined();
     // the same title outside its describe block is another test
-    expect(findRetryEntry(list, testIdentity(ROOT, task("forgets a server error once a later resume is accepted", file)))).toBeUndefined();
+    expect(findRetryEntry([entry], testIdentity(ROOT, task("forgets a server error", file)))).toBeUndefined();
   });
 });
 
@@ -141,6 +145,32 @@ describe("the runner", () => {
     const { output } = await vitest(directory, { CI: "true" });
     expect(results(output)).toEqual({ first: "failed", second: "failed" });
     expect(readFileSync(join(directory, "attempts"), "utf8").trim().split("\n")).toEqual(["first", "first", "first", "second"]);
+  }, 60_000);
+
+  it("gives an unlisted test the config's one retry in CI, records it, and stops retrying a file once a test fails every attempt", async () => {
+    const directory = mkdtempSync(join(tmpdir(), "omb-ci-retry-"));
+    scratch.push(directory);
+    writeFileSync(join(directory, "mixed.test.mjs"), [
+      'import { appendFileSync, existsSync, writeFileSync } from "node:fs";',
+      'const attempt = (name) => appendFileSync(new URL("./attempts", import.meta.url), `${name}\\n`);',
+      'const marker = new URL("./attempted", import.meta.url);',
+      'it("flaky", () => { attempt("flaky"); if (!existsSync(marker)) { writeFileSync(marker, ""); throw new Error("first attempt"); } });',
+      'it("broken", () => { attempt("broken"); throw new Error("broken"); });',
+      'it("after", () => { attempt("after"); throw new Error("broken too"); });',
+      "",
+    ].join("\n"));
+    writeFileSync(join(directory, "vitest.config.mjs"), `export default { test: { globals: true, include: ["mixed.test.mjs"], retry: 1, runner: ${JSON.stringify(RUNNER)} } };\n`);
+    writeFileSync(join(directory, "list.json"), JSON.stringify({ tests: [] }));
+    const { output } = await vitest(directory, { CI: "true" });
+    expect(results(output)).toEqual({ flaky: "passed", broken: "failed", after: "failed" });
+    expect(readFileSync(join(directory, "attempts"), "utf8").trim().split("\n")).toEqual(["flaky", "flaky", "broken", "broken", "after"]);
+    const lines = readFileSync(join(directory, "retries.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(lines).toEqual([
+      { file: "mixed.test.mjs", test: "flaky", retries: 1, state: "pass", platform: process.platform },
+      { file: "mixed.test.mjs", test: "broken", retries: 1, state: "fail", platform: process.platform },
+    ]);
+    const { annotations } = retrySummary(readFileSync(join(directory, "retries.jsonl"), "utf8"), []);
+    expect(annotations[0]).toContain("flaky needed 1 retry (passed). Not in scripts/testing/ci-retry-list.json: a new flake.");
   }, 60_000);
 
   it("reads its own list in a happy-dom test file, where the global URL is the DOM's", async () => {
