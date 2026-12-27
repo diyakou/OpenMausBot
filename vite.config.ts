@@ -52,6 +52,8 @@ export default defineConfig({
     rollupOptions: {
       input: { index: page("./index.html"), ...Object.fromEntries(ENTRY_PAGES.map((name) => [name, page(`./${name}.html`)])) },
       output: {
+        // Vite 7's .[ext] leaves a trailing dot on extensionless PDF licenses, which WiX cannot open on Windows.
+        assetFileNames: "assets/[name]-[hash][extname]",
         // A cold page fetched about 200 chunks before its first conversation, half of them under 5 KB: over HTTP/1.1
         // that is a queue of round trips six at a time. Chunks under this size join a chunk loaded with them.
         experimentalMinChunkSize: 10_000,
