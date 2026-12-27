@@ -55,7 +55,7 @@ describe("a flip that began and did not finish", () => {
     afterStep3(dir);
     writeFileSync(join(dir, DATA_FORMAT_FILE), JSON.stringify({ format: 2, writtenBy: "0.1.201", writtenAt: "2026-12-08T00:00:00Z" }));
     expect(folderState(dir)).toMatchObject({ flipped: true, reason: "registry.db has layout \"flipping\"" });
-    dataFormatAtStart("stamp", dir, "0.1.200");
+    dataFormatAtStart("stamp", dir, "0.1.200", { writes: 2, reads: 3 });
     expect(readDataFormat(dir)?.format).toBe(3);
     expect(settleFlippingAtStart(dir, 2), "the files are as the flip left them: nothing to hand back").toBe(false);
     setRowTitle(dir, "t1", "Newer in the rows");
@@ -84,7 +84,7 @@ describe("a flip that began and did not finish", () => {
     afterStep3(dir);
     editTitle(dir, "Saved by the older release");
     writeFileSync(join(dir, DATA_FORMAT_FILE), JSON.stringify({ format: 2, writtenBy: "0.1.198", writtenAt: "2026-12-08T00:00:00Z" }));
-    dataFormatAtStart("stamp", dir, "0.1.200");
+    dataFormatAtStart("stamp", dir, "0.1.200", { writes: 2, reads: 3 });
     expect([folderState(dir).flipped, readDataFormat(dir)?.format]).toEqual([false, 2]);
   });
 
@@ -92,7 +92,7 @@ describe("a flip that began and did not finish", () => {
     const dir = makeDir();
     afterStep3(dir);
     writeFileSync(join(dir, DATA_FORMAT_FILE), JSON.stringify({ format: 2, writtenBy: "0.1.201", writtenAt: "2026-12-08T00:00:00Z" }));
-    dataFormatAtStart("stamp", dir, "0.1.200");
+    dataFormatAtStart("stamp", dir, "0.1.200", { writes: 2, reads: 3 });
     expect(readDataFormat(dir)?.format).toBe(3);
     expect(JSON.parse(metaOf(dir, "flip")!).marker, "the database now says the marker was written").toBe(true);
     // This release runs, and a person starts a conversation: it exists only as a row.
@@ -105,7 +105,7 @@ describe("a flip that began and did not finish", () => {
     writeFileSync(join(dir, "groups.json"), JSON.stringify([{ ...ROOM[0], name: "Room, older" }]));
     for (const marker of [3, 2]) {
       writeFileSync(join(dir, DATA_FORMAT_FILE), JSON.stringify({ format: marker, writtenBy: "0.1.201", writtenAt: "2026-12-08T00:00:00Z" }));
-      dataFormatAtStart("stamp", dir, "0.1.200");
+      dataFormatAtStart("stamp", dir, "0.1.200", { writes: 2, reads: 3 });
       expect(settleFlippingAtStart(dir, marker), `marker ${marker}`).toBe(false);
       expect([folderState(dir).flipped, readDataFormat(dir)?.format, metaOf(dir, "layout")]).toEqual([true, 3, "flipping"]);
     }
@@ -188,7 +188,7 @@ describe("a restore into a flipped folder, and what an older release leaves", ()
     writeFileSync(join(dir, DATA_FORMAT_FILE), JSON.stringify({ format: 3, writtenBy: "0.1.201", writtenAt: "2026-12-08T00:00:00Z" }));
     const state = folderState(dir);
     expect([state.flipped, state.db.kind, state.files.allInline, mayDiscardRows(dir)]).toEqual([false, "missing", true, true]);
-    dataFormatAtStart("stamp", dir, "0.1.200");
+    dataFormatAtStart("stamp", dir, "0.1.200", { writes: 2, reads: 3 });
     expect(readDataFormat(dir)?.format, "older releases stay out").toBe(3);
   });
 
@@ -213,7 +213,7 @@ describe("a restore into a flipped folder, and what an older release leaves", ()
     writeFileSync(join(dir, "bots.json"), JSON.stringify(rewritten));
     rmSync(join(dir, DATA_FORMAT_FILE), { force: true });
     expect(folderState(dir).flipped).toBe(true);
-    dataFormatAtStart("stamp", dir, "0.1.200");
+    dataFormatAtStart("stamp", dir, "0.1.200", { writes: 2, reads: 3 });
     expect(readDataFormat(dir)?.format).toBe(3);
     const { bots, reg } = load(dir);
     expect(bots[0]!.name, "settings from the file are kept").toBe("Renamed on the older release");

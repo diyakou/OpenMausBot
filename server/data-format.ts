@@ -12,7 +12,7 @@ import { folderState } from "./registry-state.ts";
  * one ahead. A change the previous release cannot read takes two releases: raise `reads` (and ship the code that reads
  * the new format) in one, raise `writes` in the next. server/data-format.test.ts fails on any other step.
  */
-export const DATA_FORMAT = { writes: 2, reads: 3 } as const;
+export const DATA_FORMAT = { writes: 1, reads: 2 } as const;
 
 export const DATA_FORMAT_FILE = "data-format.json";
 
@@ -135,20 +135,21 @@ export function dataFormatStepProblem(current: { writes: number; reads: number }
  * server's (after a pending restore, which may bring another marker). Unreadable data ends the process with the one
  * plain line, last in the log, where an updater looks for why the new version did not start.
  */
-export function dataFormatAtStart(step: "check" | "stamp", dataDir: string, version: string): void {
+export function dataFormatAtStart(step: "check" | "stamp", dataDir: string, version: string, format: { writes: number; reads: number } = DATA_FORMAT): void {
   try {
-    if (step === "check") checkDataFormat(dataDir, version);
+    if (step === "check") checkDataFormat(dataDir, version, format.reads, format.writes);
     else {
-      stampDataFormat(dataDir, version);
+      stampDataFormat(dataDir, version, format);
       // A flipped folder found with a marker below 3 has marker 3 written again before any store opens. First, while
       // the marker still says less, the one case that goes back to the JSON is decided (registry-flipping.ts): that
       // folder is unflipped again and keeps its marker, so older releases can still open it.
-      const marker = readDataFormat(dataDir, DATA_FORMAT.writes);
+      const marker = readDataFormat(dataDir, format.writes);
       const below = !marker || marker.format < 3;
       if (!(below && settleFlippingAtStart(dataDir, marker?.format ?? null)) && folderState(dataDir).flipped) {
         if (below) {
           console.warn(`[data-format] flipped folder in ${dataDir} had marker ${marker?.format ?? "none"}; re-stamping format 3`);
-          stampDataFormat(dataDir, version, { writes: 3, reads: DATA_FORMAT.reads });
+          if (format.reads < 3) throw new DataFormatError(`Cannot open the format 3 registry in ${dataDir} with version ${version}. Install a version that reads format 3.`);
+          stampDataFormat(dataDir, version, { writes: 3, reads: format.reads });
         }
         commitFlipMarker(dataDir);
       }

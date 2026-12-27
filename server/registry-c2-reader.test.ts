@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { afterEach, describe, expect, it } from "vitest";
 
-import { DATA_FORMAT, DATA_FORMAT_FILE, dataFormatAtStart, readDataFormat } from "./data-format.ts";
+import { DATA_FORMAT_FILE, dataFormatAtStart, readDataFormat } from "./data-format.ts";
 import { registryDbPath } from "./registry-db.ts";
 import { FLIPPED_BUSY_TIMEOUT_MS, hashFileText } from "./registry-flipped-io.ts";
 import { FlippedRegistry } from "./registry-flipped.ts";
@@ -37,12 +37,11 @@ afterEach(() => {
 });
 
 describe("a flipped folder loads its records from the files and its threads from rows", () => {
-  it("reads 3 and writes 2, and a flipped folder found with an older marker gets marker 3 again", () => {
-    expect(DATA_FORMAT).toEqual({ writes: 2, reads: 3 });
+  it("restores marker 3 for a flipped folder found with an older marker", () => {
     const dir = makeDir();
     seedFlipped(dir);
     writeFileSync(join(dir, DATA_FORMAT_FILE), JSON.stringify({ format: 2, writtenBy: "0.1.199", writtenAt: "2026-12-08T00:00:00Z" }));
-    dataFormatAtStart("stamp", dir, "0.1.200");
+    dataFormatAtStart("stamp", dir, "0.1.200", { writes: 2, reads: 3 });
     expect(readDataFormat(dir)?.format).toBe(3);
     expect(titles(registry(dir).loadBots()[0]), "the threads are intact").toEqual(["Hello", "Second"]);
   });
@@ -51,7 +50,7 @@ describe("a flipped folder loads its records from the files and its threads from
     const dir = makeDir();
     writeFileSync(join(dir, "bots.json"), JSON.stringify(plainBots()));
     writeFileSync(join(dir, DATA_FORMAT_FILE), JSON.stringify({ format: 2, writtenBy: "0.1.199", writtenAt: "2026-12-08T00:00:00Z" }));
-    dataFormatAtStart("stamp", dir, "0.1.200");
+    dataFormatAtStart("stamp", dir, "0.1.200", { writes: 2, reads: 3 });
     expect(readDataFormat(dir)?.format).toBe(2);
     expect(folderState(dir).flipped).toBe(false);
   });

@@ -59,7 +59,7 @@ export function createHoushiarVoiceRoutes(deps: {
         return;
       }
       ws.on("message", (data: RawData, binary: boolean) => {
-        if (!deps.signedIn(auth) || !deps.authorized(auth)) { ws.close(1008, "authorization expired"); return; }
+        if (!deps.signedIn(auth) || !authorized(auth)) { ws.close(1008, "authorization expired"); return; }
         try {
           if (binary) {
             const audio = Array.isArray(data) ? Buffer.concat(data) : Buffer.isBuffer(data) ? data : Buffer.from(data);
