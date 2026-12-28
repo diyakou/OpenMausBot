@@ -1,6 +1,6 @@
 import type { Agent, RequestInit } from "undici";
 
-let directAgent: Promise<Agent> | undefined;
+let directAgent: Agent | undefined;
 
 const networkCodes = new Set([
   "ENOTFOUND", "EAI_AGAIN", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT",
@@ -15,9 +15,9 @@ export function houshiarModelFetchFailure(error: unknown): string {
   return "request failed";
 }
 
-export function fetchHoushiarDirect(url: string, init: RequestInit): Promise<Response> {
-  // Electron 43.7.9's global fetch uses a dispatcher handler incompatible with this Undici Agent.
-  directAgent ??= import("undici").then(({ Agent }) => new Agent());
-  return directAgent.then(async (dispatcher) =>
-    (await import("undici")).fetch(url, { ...init, dispatcher, redirect: "error" }) as unknown as Response);
+export async function fetchHoushiarDirect(url: string, init: RequestInit): Promise<Response> {
+  // esbuild exposes bundled CommonJS Undici only as default. Electron's global fetch uses a different dispatcher ABI.
+  const { Agent, fetch } = (await import("undici")).default;
+  directAgent ??= new Agent();
+  return fetch(url, { ...init, dispatcher: directAgent, redirect: "error" }) as unknown as Promise<Response>;
 }

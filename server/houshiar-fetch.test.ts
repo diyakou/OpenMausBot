@@ -1,10 +1,12 @@
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, expect, it } from "vitest";
-import { EnvHttpProxyAgent, getGlobalDispatcher, setGlobalDispatcher } from "undici";
+import { afterEach, expect, it, vi } from "vitest";
+import undici from "undici";
 import { fetchHoushiarDirect } from "./houshiar-fetch.ts";
 import { directConnectionEnvironment } from "../electron/direct-network.mjs";
 
+vi.mock("undici", async (load) => ({ default: (await load<typeof import("undici")>()).default }));
+const { EnvHttpProxyAgent, getGlobalDispatcher, setGlobalDispatcher } = undici;
 const servers: Server[] = [];
 afterEach(async () => { for (const server of servers.splice(0)) { server.closeAllConnections(); await new Promise<void>((resolve) => server.close(() => resolve())); } });
 const listen = async (server: Server) => {
